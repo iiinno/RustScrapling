@@ -1276,3 +1276,1140 @@ mod exception_tests {
         assert!(capture.js_exceptions.is_empty());
     }
 }
+
+// ============================================================================
+// Zero-Browser Auto-API Learning: Passive CDP API Candidate Recorder (L4-10)
+// ============================================================================
+
+/// Default maximum number of distinct API candidates retained per navigation.
+pub const DEFAULT_MAX_API_CANDIDATES: usize = 64;
+const MAX_PENDING_API_REQUESTS: usize = 512;
+const MAX_RICHNESS_JSON_NODES: usize = 2048;
+const MAX_NDJSON_SAMPLE_LINES: usize = 16;
+
+/// A credential-safe, read-only structured API endpoint passively observed
+/// during browser navigation for downstream HTTP playbook synthesis.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CapturedApiEndpoint {
+    /// Sanitized HTTP(S) URL (userinfo, fragment, and sensitive query params removed).
+    pub url: String,
+    /// Normalized uppercase HTTP method (`"GET"` or safe read-only GraphQL `"POST"`).
+    pub method: String,
+    /// Successful 2xx HTTP status code (excluding empty 204/205).
+    pub status: u16,
+    /// Normalized MIME type (e.g. `"application/json"`, `"application/rss+xml"`).
+    pub content_type: String,
+    /// Allow-listed, credential-stripped request headers safe to replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub safe_headers: BTreeMap<String, String>,
+    /// Optional sanitized read-only GraphQL request payload for `POST` endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    /// Observed response payload size in bytes.
+    pub body_size: usize,
+    /// Structured content richness score in `0.0..=1.0`.
+    pub json_richness_score: f64,
+    /// Distinct structured field/tag count observed in the response payload.
+    pub field_count: usize,
+    /// Total meaningful text bytes extracted from the response payload.
+    pub text_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingApiRequest {
+    url: String,
+    method: String,
+    safe_headers: BTreeMap<String, String>,
+    request_content_type: Option<String>,
+    request_body: Option<String>,
+    status: Option<u16>,
+    response_content_type: Option<String>,
+    sensitive: bool,
+    eligible: bool,
+}
+
+/// Lightweight passive recorder that observes browser CDP network events (or
+/// direct request/response snapshots), filters out analytics, telemetry, ads,
+/// binary assets, errors, and credentials, and retains ranked-ready API
+/// candidates for HTTP playbook synthesis.
+#[derive(Debug, Clone)]
+pub struct ApiCandidateRecorder {
+    max_candidates: usize,
+    candidates: Vec<CapturedApiEndpoint>,
+    seen_keys: HashSet<String>,
+    pending: HashMap<String, PendingApiRequest>,
+    pending_order: VecDeque<String>,
+    total_observed: usize,
+    filtered_out: usize,
+}
+
+impl Default for ApiCandidateRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApiCandidateRecorder {
+    /// Create a recorder with the default candidate cap (`64`).
+    pub fn new() -> Self {
+        Self::with_max_candidates(DEFAULT_MAX_API_CANDIDATES)
+    }
+
+    /// Create a recorder with a custom maximum candidate capacity.
+    pub fn with_max_candidates(max_candidates: usize) -> Self {
+        Self {
+            max_candidates: max_candidates.max(1),
+            candidates: Vec::new(),
+            seen_keys: HashSet::new(),
+            pending: HashMap::new(),
+            pending_order: VecDeque::new(),
+            total_observed: 0,
+            filtered_out: 0,
+        }
+    }
+
+    /// Passively observe a raw CDP network event (`Network.requestWillBeSent`,
+    /// `Network.responseReceived`, `Network.loadingFailed`).
+    pub fn observe_cdp_event(&mut self, event: &CdpEvent) {
+        let Some(request_id) = event
+            .params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+        else {
+            return;
+        };
+
+        match event.method.as_str() {
+            "Network.requestWillBeSent" => {
+                self.total_observed = self.total_observed.saturating_add(1);
+                let Some(request) = event.params.get("request").filter(|v| v.is_object()) else {
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                };
+                let Some(raw_url) = request.get("url").and_then(Value::as_str) else {
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                };
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                let raw_headers = request
+                    .get("headers")
+                    .and_then(Value::as_object)
+                    .map(json_object_to_header_map)
+                    .unwrap_or_default();
+                let req_ct = raw_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone());
+                let raw_post_data = request
+                    .get("postData")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+
+                if is_api_noise_url(raw_url)
+                    || !is_safe_readonly_method(&method, raw_url, req_ct.as_deref(), raw_post_data)
+                {
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                }
+                let Some(clean_url) = sanitize_candidate_url(raw_url) else {
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                };
+
+                let sanitized_post =
+                    raw_post_data.and_then(|body| sanitized_request_body(body, req_ct.as_deref()));
+                if method == "POST" && raw_post_data.is_some() && sanitized_post.is_none() {
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                }
+
+                let safe_headers = strip_sensitive_headers(&raw_headers);
+                self.insert_pending(
+                    request_id.to_owned(),
+                    PendingApiRequest {
+                        url: clean_url,
+                        method,
+                        safe_headers,
+                        request_content_type: req_ct,
+                        request_body: sanitized_post,
+                        status: None,
+                        response_content_type: None,
+                        sensitive: false,
+                        eligible: false,
+                    },
+                );
+            }
+            "Network.responseReceived" => {
+                let Some(entry) = self.pending.get_mut(request_id) else {
+                    return;
+                };
+                let Some(response) = event.params.get("response").filter(|v| v.is_object()) else {
+                    entry.eligible = false;
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                };
+                let status = response
+                    .get("status")
+                    .and_then(Value::as_f64)
+                    .filter(|v| (100.0..=599.0).contains(v))
+                    .map(|v| v as u16);
+                let Some(status) = status else {
+                    entry.eligible = false;
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                };
+                if !(200..=299).contains(&status) || matches!(status, 204 | 205) {
+                    entry.eligible = false;
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                }
+
+                // Mark responses that issue auth challenges as sensitive.
+                let resp_headers = response.get("headers").and_then(Value::as_object);
+                if resp_headers.is_some_and(|hdrs| {
+                    hdrs.keys().any(|k| {
+                        k.eq_ignore_ascii_case("www-authenticate")
+                            || k.eq_ignore_ascii_case("proxy-authenticate")
+                    })
+                }) {
+                    entry.sensitive = true;
+                    entry.eligible = false;
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                }
+
+                let mime = response
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        resp_headers.and_then(|hdrs| {
+                            hdrs.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                                .and_then(|(_, v)| v.as_str())
+                        })
+                    })
+                    .unwrap_or("");
+                if !is_supported_api_content_type(mime) {
+                    entry.eligible = false;
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return;
+                }
+
+                entry.status = Some(status);
+                entry.response_content_type = Some(normalize_mime_type(mime));
+                entry.eligible = true;
+            }
+            "Network.loadingFailed" if self.pending.remove(request_id).is_some() => {
+                self.filtered_out = self.filtered_out.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Attach a response body for a previously observed CDP `request_id`.
+    /// Returns `true` if the endpoint was promoted into `candidates`.
+    pub fn record_response_body(&mut self, request_id: &str, body: &str) -> bool {
+        let Some(entry) = self.pending.remove(request_id) else {
+            return false;
+        };
+        if !entry.eligible || entry.sensitive {
+            return false;
+        }
+        let Some(status) = entry.status else {
+            return false;
+        };
+        let Some(content_type) = entry.response_content_type else {
+            return false;
+        };
+        if body.is_empty() || body.len() > MAX_NETWORK_BODY_BYTES {
+            self.filtered_out = self.filtered_out.saturating_add(1);
+            return false;
+        }
+        if entry.method == "POST"
+            && !is_safe_readonly_method(
+                &entry.method,
+                &entry.url,
+                entry.request_content_type.as_deref(),
+                entry.request_body.as_deref(),
+            )
+        {
+            self.filtered_out = self.filtered_out.saturating_add(1);
+            return false;
+        }
+        self.push_candidate(
+            entry.url,
+            entry.method,
+            status,
+            content_type,
+            entry.safe_headers,
+            entry.request_body,
+            body,
+        )
+    }
+
+    /// Directly evaluate and record a single observed request/response pair.
+    /// Returns `true` if the endpoint passed all filters and was recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_observed(
+        &mut self,
+        url: &str,
+        method: &str,
+        status: u16,
+        content_type: &str,
+        request_headers: &BTreeMap<String, String>,
+        request_body: Option<&str>,
+        response_body: &str,
+    ) -> bool {
+        self.total_observed = self.total_observed.saturating_add(1);
+
+        if !(200..=299).contains(&status) || matches!(status, 204 | 205) {
+            self.filtered_out = self.filtered_out.saturating_add(1);
+            return false;
+        }
+        if response_body.is_empty() || response_body.len() > MAX_NETWORK_BODY_BYTES {
+            self.filtered_out = self.filtered_out.saturating_add(1);
+            return false;
+        }
+        if !is_supported_api_content_type(content_type) || is_api_noise_url(url) {
+            self.filtered_out = self.filtered_out.saturating_add(1);
+            return false;
+        }
+
+        let norm_method = method.trim().to_ascii_uppercase();
+        let req_ct = request_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str());
+        if !is_safe_readonly_method(&norm_method, url, req_ct, request_body) {
+            self.filtered_out = self.filtered_out.saturating_add(1);
+            return false;
+        }
+        let Some(clean_url) = sanitize_candidate_url(url) else {
+            self.filtered_out = self.filtered_out.saturating_add(1);
+            return false;
+        };
+
+        let sanitized_post = match request_body.filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let effective_ct = req_ct.or(Some("application/json"));
+                let sanitized = sanitized_request_body(raw, effective_ct);
+                if sanitized.is_none() {
+                    self.filtered_out = self.filtered_out.saturating_add(1);
+                    return false;
+                }
+                sanitized
+            }
+            None => None,
+        };
+
+        let safe_headers = strip_sensitive_headers(request_headers);
+        let norm_ct = normalize_mime_type(content_type);
+        self.push_candidate(
+            clean_url,
+            norm_method,
+            status,
+            norm_ct,
+            safe_headers,
+            sanitized_post,
+            response_body,
+        )
+    }
+
+    /// Borrow all captured credential-safe API candidates.
+    pub fn candidates(&self) -> &[CapturedApiEndpoint] {
+        &self.candidates
+    }
+
+    /// Drain and return all captured candidates.
+    pub fn take_candidates(&mut self) -> Vec<CapturedApiEndpoint> {
+        self.seen_keys.clear();
+        std::mem::take(&mut self.candidates)
+    }
+
+    /// Reset all recorded candidates, pending state, and counters.
+    pub fn clear(&mut self) {
+        self.candidates.clear();
+        self.seen_keys.clear();
+        self.pending.clear();
+        self.pending_order.clear();
+        self.total_observed = 0;
+        self.filtered_out = 0;
+    }
+
+    /// Total number of requests observed since creation or last `clear()`.
+    pub fn total_observed(&self) -> usize {
+        self.total_observed
+    }
+
+    /// Number of observed requests rejected by noise, error, method, or MIME filters.
+    pub fn filtered_out(&self) -> usize {
+        self.filtered_out
+    }
+
+    fn insert_pending(&mut self, request_id: String, entry: PendingApiRequest) {
+        while self.pending.len() >= MAX_PENDING_API_REQUESTS {
+            let Some(oldest) = self.pending_order.pop_front() else {
+                break;
+            };
+            self.pending.remove(&oldest);
+        }
+        self.pending_order.push_back(request_id.clone());
+        self.pending.insert(request_id, entry);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_candidate(
+        &mut self,
+        url: String,
+        method: String,
+        status: u16,
+        content_type: String,
+        safe_headers: BTreeMap<String, String>,
+        request_body: Option<String>,
+        response_body: &str,
+    ) -> bool {
+        let dedup_key = format!("{method} {url}");
+        if !self.seen_keys.insert(dedup_key) {
+            return false;
+        }
+        let (score, field_count, text_bytes) =
+            score_api_payload_richness(response_body, &content_type);
+        if score <= 0.0 {
+            self.filtered_out = self.filtered_out.saturating_add(1);
+            return false;
+        }
+
+        let endpoint = CapturedApiEndpoint {
+            url,
+            method,
+            status,
+            content_type,
+            safe_headers,
+            request_body,
+            body_size: response_body.len(),
+            json_richness_score: score,
+            field_count,
+            text_bytes,
+        };
+
+        if self.candidates.len() < self.max_candidates {
+            self.candidates.push(endpoint);
+            return true;
+        }
+
+        // If full, replace the lowest-scoring candidate only when strictly richer.
+        if let Some((min_idx, min_cand)) =
+            self.candidates.iter().enumerate().min_by(|(_, a), (_, b)| {
+                a.json_richness_score
+                    .partial_cmp(&b.json_richness_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            if endpoint.json_richness_score > min_cand.json_richness_score {
+                self.candidates[min_idx] = endpoint;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn json_object_to_header_map(obj: &serde_json::Map<String, Value>) -> BTreeMap<String, String> {
+    obj.iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+        .collect()
+}
+
+fn normalize_mime_type(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Returns `true` when `content_type` is a structured JSON, NDJSON, RSS, Atom,
+/// or XML API response type suitable for playbook synthesis.
+pub fn is_supported_api_content_type(content_type: &str) -> bool {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    if mime.is_empty() {
+        return false;
+    }
+    ends_with_ascii_ignore_case(mime, "+json")
+        || ends_with_ascii_ignore_case(mime, "+xml")
+        || [
+            "application/json",
+            "text/json",
+            "application/x-ndjson",
+            "application/ndjson",
+            "application/jsonl",
+            "application/jsonlines",
+            "application/xml",
+            "text/xml",
+        ]
+        .iter()
+        .any(|allowed| mime.eq_ignore_ascii_case(allowed))
+}
+
+/// Returns `true` when a URL points to analytics, telemetry, ads, trackers,
+/// authentication endpoints, or static/binary assets rather than content APIs.
+pub fn is_api_noise_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return true;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
+    }
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    if crate::settings::is_tracker_url(url) || crate::net_guard::is_ad_domain_or_subdomain(host) {
+        return true;
+    }
+
+    const NOISE_HOST_FRAGMENTS: [&[u8]; 18] = [
+        b"analytics",
+        b"telemetry",
+        b"metrics",
+        b"beacon",
+        b"doubleclick",
+        b"googlesyndication",
+        b"googletagmanager",
+        b"google-analytics",
+        b"sentry.io",
+        b"datadoghq",
+        b"segment.io",
+        b"segment.com",
+        b"mixpanel",
+        b"amplitude.com",
+        b"hotjar",
+        b"clarity.ms",
+        b"adservice",
+        b"pagead",
+    ];
+    let host_bytes = host.as_bytes();
+    if NOISE_HOST_FRAGMENTS
+        .iter()
+        .any(|frag| contains_ascii_ignore_case(host_bytes, frag))
+    {
+        return true;
+    }
+
+    let path = parsed.path();
+    let path_bytes = path.as_bytes();
+    const NOISE_PATH_SEGMENTS: [&[u8]; 28] = [
+        b"/collect",
+        b"/beacon",
+        b"/telemetry",
+        b"/analytics",
+        b"/metrics",
+        b"/pixel",
+        b"/track",
+        b"/tracking",
+        b"/events",
+        b"/log",
+        b"/logs",
+        b"/sentry",
+        b"/heartbeat",
+        b"/ping",
+        b"/health",
+        b"/manifest.json",
+        b"/service-worker",
+        b"/sw.js",
+        b"/favicon",
+        b"/auth/",
+        b"/oauth",
+        b"/token",
+        b"/login",
+        b"/signin",
+        b"/sign-in",
+        b"/logout",
+        b"/password",
+        b"/session",
+    ];
+    if NOISE_PATH_SEGMENTS
+        .iter()
+        .any(|seg| contains_ascii_ignore_case(path_bytes, seg))
+    {
+        return true;
+    }
+
+    const BINARY_OR_STATIC_EXTS: [&str; 28] = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp", ".woff",
+        ".woff2", ".ttf", ".otf", ".eot", ".css", ".js", ".mjs", ".cjs", ".map", ".mp4", ".webm",
+        ".mp3", ".wav", ".ogg", ".pdf", ".zip", ".gz", ".wasm",
+    ];
+    BINARY_OR_STATIC_EXTS
+        .iter()
+        .any(|ext| ends_with_ascii_ignore_case(path, ext))
+}
+
+/// Returns `true` if `name` is a sensitive or credential-bearing HTTP header
+/// that MUST NEVER be stored in a synthesized playbook.
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    const SENSITIVE_FRAGMENTS: [&[u8]; 14] = [
+        b"auth",
+        b"cookie",
+        b"token",
+        b"secret",
+        b"apikey",
+        b"api-key",
+        b"api_key",
+        b"csrf",
+        b"xsrf",
+        b"session",
+        b"passwd",
+        b"password",
+        b"credential",
+        b"signature",
+    ];
+    let bytes = name.as_bytes();
+    SENSITIVE_FRAGMENTS
+        .iter()
+        .any(|frag| contains_ascii_ignore_case(bytes, frag))
+}
+
+/// Strip all sensitive/credential headers and keep only allow-listed, safe
+/// replay headers (`accept`, `accept-language`, `content-type`, `origin`,
+/// `referer`, `user-agent`, `x-requested-with`, `sec-ch-ua*`, `sec-fetch-*`,
+/// `sec-gpc`).
+pub fn strip_sensitive_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    const PLAYBOOK_SAFE_HEADERS: &[&str] = &[
+        "accept",
+        "accept-language",
+        "content-type",
+        "origin",
+        "referer",
+        "user-agent",
+        "x-requested-with",
+    ];
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            if is_sensitive_header_name(name) {
+                return None;
+            }
+            let allowed = PLAYBOOK_SAFE_HEADERS
+                .iter()
+                .any(|safe| name.eq_ignore_ascii_case(safe))
+                || starts_with_ascii_ignore_case(name, "sec-ch-ua")
+                || starts_with_ascii_ignore_case(name, "sec-fetch-")
+                || name.eq_ignore_ascii_case("sec-gpc");
+            if !allowed || value.len() > 256 {
+                return None;
+            }
+            let clean_val = if name.eq_ignore_ascii_case("referer") {
+                redact_network_url(value)
+            } else if credential_marker(value) {
+                return None;
+            } else {
+                value.clone()
+            };
+            Some((name.to_ascii_lowercase(), clean_val))
+        })
+        .collect()
+}
+
+/// Sanitize a candidate API URL: strip userinfo, fragment, and sensitive query
+/// parameters while preserving safe content query parameters for synthesis.
+pub fn sanitize_candidate_url(raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    if !url.username().is_empty() {
+        let _ = url.set_username("");
+    }
+    if url.password().is_some() {
+        let _ = url.set_password(None);
+    }
+    url.set_fragment(None);
+
+    let safe_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, v)| !is_sensitive_query_key(k) && !credential_marker(v))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if safe_pairs.is_empty() {
+        url.set_query(None);
+    } else {
+        url.query_pairs_mut().clear().extend_pairs(safe_pairs);
+    }
+
+    let out = url.to_string();
+    (out.len() <= 2048).then_some(out)
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    is_sensitive_json_key(key)
+        || [
+            "key",
+            "sig",
+            "signature",
+            "csrf",
+            "xsrf",
+            "sid",
+            "auth",
+            "access_token",
+            "refresh_token",
+        ]
+        .iter()
+        .any(|s| key.eq_ignore_ascii_case(s))
+}
+
+/// Returns `true` only for read-only `GET` requests or safe read-only GraphQL
+/// `POST` queries (explicitly rejecting GraphQL mutations/subscriptions and
+/// non-GraphQL `POST`/`PUT`/`PATCH`/`DELETE` requests).
+pub fn is_safe_readonly_method(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    request_body: Option<&str>,
+) -> bool {
+    if method.eq_ignore_ascii_case("GET") {
+        return true;
+    }
+    if !method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    let is_graphql_endpoint = contains_ascii_ignore_case(url.as_bytes(), b"/graphql")
+        || contains_ascii_ignore_case(url.as_bytes(), b"/gql")
+        || content_type
+            .is_some_and(|ct| contains_ascii_ignore_case(ct.as_bytes(), b"application/graphql"));
+    if !is_graphql_endpoint {
+        return false;
+    }
+    match request_body.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(body) => {
+            let bytes = body.as_bytes();
+            if contains_ascii_ignore_case(bytes, b"mutation")
+                || contains_ascii_ignore_case(bytes, b"subscription")
+            {
+                return false;
+            }
+            contains_ascii_ignore_case(bytes, b"query")
+                || contains_ascii_ignore_case(bytes, b"operationname")
+                || contains_ascii_ignore_case(bytes, b"persistedquery")
+        }
+        None => {
+            contains_ascii_ignore_case(url.as_bytes(), b"query=")
+                || contains_ascii_ignore_case(url.as_bytes(), b"extensions=")
+        }
+    }
+}
+
+/// Compute a structured content richness score in `0.0..=1.0`, along with
+/// `(distinct_field_count, meaningful_text_bytes)`, for JSON, NDJSON, or
+/// RSS/Atom/XML payloads.
+pub fn score_api_payload_richness(body: &str, content_type: &str) -> (f64, usize, usize) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return (0.0, 0, 0);
+    }
+    let mime = normalize_mime_type(content_type);
+    if mime.contains("ndjson") || mime.contains("jsonl") {
+        return score_ndjson_richness(trimmed);
+    }
+    if mime.contains("xml") || mime.contains("rss") || mime.contains("atom") {
+        return score_xml_feed_richness(trimmed);
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return score_json_value_richness(&value, trimmed.len());
+    }
+    (0.0, 0, 0)
+}
+
+fn score_ndjson_richness(trimmed: &str) -> (f64, usize, usize) {
+    let mut stats = JsonRichnessStats::default();
+    let mut parsed_lines = 0usize;
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if parsed_lines >= MAX_NDJSON_SAMPLE_LINES {
+            break;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(line) {
+            visit_json_richness(&val, &mut stats);
+            parsed_lines += 1;
+        }
+    }
+    if parsed_lines == 0 {
+        return (0.0, 0, 0);
+    }
+    finalize_json_richness(&stats, trimmed.len())
+}
+
+fn score_json_value_richness(value: &Value, raw_len: usize) -> (f64, usize, usize) {
+    let mut stats = JsonRichnessStats::default();
+    visit_json_richness(value, &mut stats);
+    finalize_json_richness(&stats, raw_len)
+}
+
+#[derive(Default)]
+struct JsonRichnessStats {
+    nodes: usize,
+    unique_keys: HashSet<String>,
+    text_bytes: usize,
+    prose_strings: usize,
+    content_key_hits: usize,
+    noise_key_hits: usize,
+    array_items: usize,
+}
+
+fn visit_json_richness(value: &Value, stats: &mut JsonRichnessStats) {
+    if stats.nodes >= MAX_RICHNESS_JSON_NODES {
+        return;
+    }
+    stats.nodes += 1;
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if stats.nodes >= MAX_RICHNESS_JSON_NODES {
+                    break;
+                }
+                if stats.unique_keys.len() < 128 && stats.unique_keys.insert(k.clone()) {
+                    if is_high_signal_content_key(k) {
+                        stats.content_key_hits += 1;
+                    } else if is_noise_json_key(k) {
+                        stats.noise_key_hits += 1;
+                    }
+                }
+                visit_json_richness(v, stats);
+            }
+        }
+        Value::Array(items) => {
+            stats.array_items = stats.array_items.saturating_add(items.len());
+            for item in items.iter().take(64) {
+                if stats.nodes >= MAX_RICHNESS_JSON_NODES {
+                    break;
+                }
+                visit_json_richness(item, stats);
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.len() >= 4
+                && !starts_with_ascii_ignore_case(t, "http://")
+                && !starts_with_ascii_ignore_case(t, "https://")
+            {
+                stats.text_bytes = stats.text_bytes.saturating_add(t.len());
+                if t.len() >= 24 && t.contains(' ') {
+                    stats.prose_strings += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn finalize_json_richness(stats: &JsonRichnessStats, raw_len: usize) -> (f64, usize, usize) {
+    let field_count = stats.unique_keys.len();
+    if field_count == 0 && stats.text_bytes == 0 {
+        return (0.0, 0, 0);
+    }
+    let density = (stats.text_bytes as f64 / raw_len.max(1) as f64).min(1.0);
+    let field_diversity = (field_count as f64 / 12.0).min(1.0);
+    let prose_signal = (stats.prose_strings as f64 / 4.0).min(1.0);
+    let content_key_signal = (stats.content_key_hits as f64 / 3.0).min(1.0);
+    let list_signal = if stats.array_items >= 2 { 0.1 } else { 0.0 };
+    let noise_penalty = if stats.noise_key_hits > 0 && stats.content_key_hits == 0 {
+        0.35
+    } else {
+        0.0
+    };
+
+    let raw_score = 0.30 * density
+        + 0.25 * field_diversity
+        + 0.25 * prose_signal
+        + 0.20 * content_key_signal
+        + list_signal
+        - noise_penalty;
+    let clamped = raw_score.clamp(0.0, 1.0);
+    (clamped, field_count, stats.text_bytes)
+}
+
+fn is_high_signal_content_key(key: &str) -> bool {
+    [
+        "title",
+        "headline",
+        "body",
+        "content",
+        "text",
+        "description",
+        "summary",
+        "article",
+        "articles",
+        "post",
+        "posts",
+        "item",
+        "items",
+        "entry",
+        "entries",
+        "results",
+        "records",
+        "products",
+        "comments",
+        "author",
+        "markdown",
+        "excerpt",
+        "selftext",
+    ]
+    .iter()
+    .any(|k| key.eq_ignore_ascii_case(k))
+}
+
+fn is_noise_json_key(key: &str) -> bool {
+    [
+        "error",
+        "errors",
+        "ping",
+        "pong",
+        "telemetry",
+        "analytics",
+        "experiments",
+        "feature_flags",
+        "featureflags",
+        "pixel",
+        "beacon",
+    ]
+    .iter()
+    .any(|k| key.eq_ignore_ascii_case(k))
+}
+
+fn score_xml_feed_richness(trimmed: &str) -> (f64, usize, usize) {
+    let bytes = trimmed.as_bytes();
+    let has_feed_root = contains_ascii_ignore_case(bytes, b"<rss")
+        || contains_ascii_ignore_case(bytes, b"<feed")
+        || contains_ascii_ignore_case(bytes, b"<rdf:rdf")
+        || contains_ascii_ignore_case(bytes, b"<?xml");
+    if !has_feed_root {
+        return (0.0, 0, 0);
+    }
+
+    let mut tag_hits = 0usize;
+    for tag in [
+        b"<item".as_slice(),
+        b"<entry".as_slice(),
+        b"<title".as_slice(),
+        b"<description".as_slice(),
+        b"<content".as_slice(),
+        b"<summary".as_slice(),
+        b"<link".as_slice(),
+    ] {
+        if contains_ascii_ignore_case(bytes, tag) {
+            tag_hits += 1;
+        }
+    }
+
+    let mut in_tag = false;
+    let mut text_bytes = 0usize;
+    for &b in bytes {
+        match b {
+            b'<' => in_tag = true,
+            b'>' => in_tag = false,
+            _ if !in_tag && !b.is_ascii_whitespace() => text_bytes += 1,
+            _ => {}
+        }
+    }
+    if tag_hits == 0 || text_bytes < 16 {
+        return (0.0, tag_hits, text_bytes);
+    }
+    let density = (text_bytes as f64 / trimmed.len().max(1) as f64).min(1.0);
+    let tag_score = (tag_hits as f64 / 5.0).min(1.0);
+    let score = (0.55 * tag_score + 0.45 * density).clamp(0.0, 1.0);
+    (score, tag_hits, text_bytes)
+}
+
+#[cfg(test)]
+mod api_candidate_recorder_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recorder_captures_json_and_strips_sensitive_headers() {
+        let mut recorder = ApiCandidateRecorder::new();
+        let mut headers = BTreeMap::new();
+        headers.insert("Accept".into(), "application/json".into());
+        headers.insert("Accept-Language".into(), "en-US,en;q=0.9".into());
+        headers.insert("Authorization".into(), "Bearer super-secret-jwt".into());
+        headers.insert("Cookie".into(), "session=abc123; theme=dark".into());
+        headers.insert("X-Api-Key".into(), "sk-live-12345".into());
+        headers.insert("X-Csrf-Token".into(), "csrf-xyz".into());
+        headers.insert(
+            "Referer".into(),
+            "https://example.com/posts/12345?token=secret".into(),
+        );
+
+        let body = r#"{"id":12345,"title":"Zero-Browser API Learning","author":"Ferris","body":"This article explains how passive CDP observation turns dynamic browser visits into fast HTTP playbooks."}"#;
+        let accepted = recorder.record_observed(
+            "https://example.com/api/v1/posts/12345?include=comments&api_key=leakme",
+            "GET",
+            200,
+            "application/json; charset=utf-8",
+            &headers,
+            None,
+            body,
+        );
+        assert!(accepted);
+        assert_eq!(recorder.candidates().len(), 1);
+        let cand = &recorder.candidates()[0];
+        assert_eq!(cand.method, "GET");
+        assert_eq!(cand.status, 200);
+        assert_eq!(cand.content_type, "application/json");
+        assert_eq!(
+            cand.url,
+            "https://example.com/api/v1/posts/12345?include=comments"
+        );
+        assert!(cand.json_richness_score > 0.5);
+        assert!(cand.safe_headers.contains_key("accept"));
+        assert!(cand.safe_headers.contains_key("accept-language"));
+        assert_eq!(
+            cand.safe_headers.get("referer").map(String::as_str),
+            Some("https://example.com/posts/12345")
+        );
+        for forbidden in [
+            "authorization",
+            "cookie",
+            "x-api-key",
+            "x-csrf-token",
+            "Authorization",
+            "Cookie",
+            "X-Api-Key",
+            "X-Csrf-Token",
+        ] {
+            assert!(
+                !cand.safe_headers.contains_key(forbidden),
+                "sensitive header {forbidden} leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn recorder_filters_analytics_ads_binaries_errors_and_mutations() {
+        let mut recorder = ApiCandidateRecorder::new();
+        let headers = BTreeMap::new();
+        let rich = r#"{"title":"Hello World","body":"Some rich article prose with enough words to score well."}"#;
+
+        // Analytics / tracking / ads
+        assert!(!recorder.record_observed(
+            "https://www.google-analytics.com/g/collect?v=2",
+            "GET",
+            200,
+            "application/json",
+            &headers,
+            None,
+            rich,
+        ));
+        assert!(!recorder.record_observed(
+            "https://example.com/telemetry/events",
+            "GET",
+            200,
+            "application/json",
+            &headers,
+            None,
+            rich,
+        ));
+        // Binary asset / wrong MIME
+        assert!(!recorder.record_observed(
+            "https://example.com/assets/hero.png",
+            "GET",
+            200,
+            "image/png",
+            &headers,
+            None,
+            rich,
+        ));
+        // Error response
+        assert!(!recorder.record_observed(
+            "https://example.com/api/v1/posts/404",
+            "GET",
+            404,
+            "application/json",
+            &headers,
+            None,
+            rich,
+        ));
+        // Non-GraphQL POST
+        assert!(!recorder.record_observed(
+            "https://example.com/api/v1/posts",
+            "POST",
+            200,
+            "application/json",
+            &headers,
+            Some(r#"{"title":"New"}"#),
+            rich,
+        ));
+        // GraphQL mutation POST must be rejected
+        assert!(!recorder.record_observed(
+            "https://example.com/graphql",
+            "POST",
+            200,
+            "application/json",
+            &headers,
+            Some(r#"{"query":"mutation DeletePost { deletePost(id: 1) }"}"#),
+            rich,
+        ));
+        // GraphQL read-only query POST must be accepted
+        assert!(recorder.record_observed(
+            "https://example.com/graphql",
+            "POST",
+            200,
+            "application/json",
+            &headers,
+            Some(r#"{"operationName":"GetPost","query":"query GetPost($id: ID!) { post(id: $id) { title body } }","variables":{"id":"12345"}}"#),
+            rich,
+        ));
+        assert_eq!(recorder.candidates().len(), 1);
+        assert_eq!(recorder.filtered_out(), 6);
+    }
+
+    #[test]
+    fn recorder_handles_cdp_event_lifecycle_and_rss_xml() {
+        let mut recorder = ApiCandidateRecorder::new();
+        recorder.observe_cdp_event(&CdpEvent {
+            method: "Network.requestWillBeSent".into(),
+            session_id: Some("s1".into()),
+            params: json!({
+                "requestId": "req-1",
+                "type": "Fetch",
+                "request": {
+                    "url": "https://blog.example.org/feed.rss",
+                    "method": "GET",
+                    "headers": {
+                        "Accept": "application/rss+xml",
+                        "X-Api-Key": "secret-key",
+                        "Cookie": "sid=xyz"
+                    }
+                }
+            }),
+        });
+        recorder.observe_cdp_event(&CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("s1".into()),
+            params: json!({
+                "requestId": "req-1",
+                "type": "Fetch",
+                "response": {
+                    "url": "https://blog.example.org/feed.rss",
+                    "status": 200,
+                    "mimeType": "application/rss+xml",
+                    "headers": { "content-type": "application/rss+xml; charset=utf-8" }
+                }
+            }),
+        });
+        let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Tech Blog</title><item><title>Fast Scraping</title><description>Bypassing browsers with synthesized playbooks.</description></item></channel></rss>"#;
+        assert!(recorder.record_response_body("req-1", rss));
+        let cands = recorder.take_candidates();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].content_type, "application/rss+xml");
+        assert!(cands[0].json_richness_score > 0.4);
+        assert!(!cands[0].safe_headers.contains_key("x-api-key"));
+        assert!(!cands[0].safe_headers.contains_key("cookie"));
+    }
+}
