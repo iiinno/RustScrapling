@@ -164,6 +164,15 @@ fn all_six_waf_cases() -> Vec<WafCase<'static>> {
             &[("Content-Type", "text/html")],
             "<html><body>Request unsuccessful. Incapsula incident ID: 42</body></html>",
         ),
+        (
+            WafVendor::Vercel,
+            "429 Too Many Requests",
+            &[
+                ("Content-Type", "text/html"),
+                ("x-vercel-mitigated", "challenge"),
+            ],
+            "<html><title>Vercel Security Checkpoint</title><body>We're verifying your browser</body></html>",
+        ),
     ]
 }
 

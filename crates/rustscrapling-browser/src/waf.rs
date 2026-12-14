@@ -27,6 +27,7 @@ pub enum WafChallengeVendor {
     PerimeterX,
     AwsWaf,
     Incapsula,
+    Vercel,
 }
 
 /// Per-vendor Chrome challenge wait/interaction bounds (#129).
@@ -45,13 +46,14 @@ pub struct WafSolveStrategy {
 }
 
 impl WafChallengeVendor {
-    pub const ALL: [WafChallengeVendor; 6] = [
+    pub const ALL: [WafChallengeVendor; 7] = [
         Self::Cloudflare,
         Self::DataDome,
         Self::Akamai,
         Self::PerimeterX,
         Self::AwsWaf,
         Self::Incapsula,
+        Self::Vercel,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -62,6 +64,7 @@ impl WafChallengeVendor {
             Self::PerimeterX => "perimeterx",
             Self::AwsWaf => "aws_waf",
             Self::Incapsula => "incapsula",
+            Self::Vercel => "vercel",
         }
     }
 
@@ -104,6 +107,13 @@ impl WafChallengeVendor {
                 poll_interval_ms: 100,
             },
             Self::Incapsula => WafSolveStrategy {
+                run_cloudflare_solver: false,
+                challenge_settle_timeout_ms: 12_000,
+                passive_wait_ms: 1_500,
+                max_settle_cycles: 2,
+                poll_interval_ms: 100,
+            },
+            Self::Vercel => WafSolveStrategy {
                 run_cloudflare_solver: false,
                 challenge_settle_timeout_ms: 12_000,
                 passive_wait_ms: 1_500,
@@ -202,6 +212,14 @@ pub fn detect_waf_body(html: &str) -> Option<WafChallengeVendor> {
         || is_akamai_error_reference_html(html)
     {
         return Some(WafChallengeVendor::Akamai);
+    }
+
+    // 7. Vercel Security Checkpoint
+    if lower.contains("vercel security checkpoint")
+        || lower.contains("/.well-known/vercel/security/")
+        || (lower.contains("_vc_rcs") && lower.contains("vercel"))
+    {
+        return Some(WafChallengeVendor::Vercel);
     }
 
     None
@@ -597,7 +615,7 @@ mod tests {
 
     #[test]
     fn default_strategies_cover_all_six_waf_vendors() {
-        assert_eq!(WafChallengeVendor::ALL.len(), 6);
+        assert_eq!(WafChallengeVendor::ALL.len(), 7);
         for vendor in WafChallengeVendor::ALL {
             let strategy = vendor.default_strategy();
             assert!(strategy.challenge_settle_timeout_ms > 0);

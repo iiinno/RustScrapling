@@ -1532,6 +1532,7 @@ fn browser_waf_config(vendor: WafVendor) -> (WafChallengeVendor, WafSolveStrateg
         WafVendor::PerimeterX => WafChallengeVendor::PerimeterX,
         WafVendor::AwsWaf => WafChallengeVendor::AwsWaf,
         WafVendor::Incapsula => WafChallengeVendor::Incapsula,
+        WafVendor::Vercel => WafChallengeVendor::Vercel,
         WafVendor::Google => WafChallengeVendor::Cloudflare,
     };
     let fetch_strategy = vendor.strategy();
