@@ -47,10 +47,10 @@ fn run_request_with_markdown_preference(
         inject_page_links(&mut document, &body);
     }
     if options.output_controls.tables && decoded.binary.is_none() {
-        inject_extracted_tables(&mut document, &body, None)?;
+        inject_extracted_tables(&mut document, &body, None, Some(&decoded.source))?;
     }
     if options.output_controls.charts && decoded.binary.is_none() {
-        inject_extracted_charts(&mut document, &body)?;
+        inject_extracted_charts(&mut document, &body, Some(&decoded.source))?;
     }
     emit_output(
         document,
@@ -72,10 +72,10 @@ pub(crate) fn fetch_request_document_with_rate_limiter(
         inject_page_links(&mut document, &body);
     }
     if options.output_controls.tables && decoded.binary.is_none() {
-        inject_extracted_tables(&mut document, &body, None)?;
+        inject_extracted_tables(&mut document, &body, None, Some(&decoded.source))?;
     }
     if options.output_controls.charts && decoded.binary.is_none() {
-        inject_extracted_charts(&mut document, &body)?;
+        inject_extracted_charts(&mut document, &body, Some(&decoded.source))?;
     }
     if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(
@@ -460,10 +460,10 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         inject_page_links(&mut document, &body);
     }
     if options.output_controls.tables && decoded.binary.is_none() {
-        inject_extracted_tables(&mut document, &body, None)?;
+        inject_extracted_tables(&mut document, &body, None, Some(&decoded.source))?;
     }
     if options.output_controls.charts && decoded.binary.is_none() {
-        inject_extracted_charts(&mut document, &body)?;
+        inject_extracted_charts(&mut document, &body, Some(&decoded.source))?;
     }
     if options.use_brain {
         crate::brain::index_cli_document(
@@ -493,10 +493,10 @@ pub(crate) fn fetch_tier_document_with_rate_limiter(
         inject_page_links(&mut document, &body);
     }
     if options.output_controls.tables && decoded.binary.is_none() {
-        inject_extracted_tables(&mut document, &body, None)?;
+        inject_extracted_tables(&mut document, &body, None, Some(&decoded.source))?;
     }
     if options.output_controls.charts && decoded.binary.is_none() {
-        inject_extracted_charts(&mut document, &body)?;
+        inject_extracted_charts(&mut document, &body, Some(&decoded.source))?;
     }
     if options.use_brain {
         crate::brain::index_cli_document(
@@ -567,35 +567,117 @@ pub(crate) enum AutoHttpEscalation {
 /// the HTTP tier without running a secondary DOM extraction pass (#386).
 const AUTO_FAST_ACCEPT_VISIBLE_CHARS: usize = 1_200;
 
+#[inline]
+fn starts_with_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack.len() >= needle_lower.len()
+        && haystack[..needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let end = haystack.len() - nlen + 1;
+    let mut i = 0usize;
+    if first_lo == first_hi {
+        while i < end {
+            let Some(rel) = haystack[i..end].iter().position(|&b| b == first_lo) else {
+                return false;
+            };
+            let pos = i + rel;
+            if haystack[pos..pos + nlen].eq_ignore_ascii_case(needle_lower) {
+                return true;
+            }
+            i = pos + 1;
+        }
+    } else {
+        while i < end {
+            let Some(rel) = haystack[i..end]
+                .iter()
+                .position(|&b| b == first_lo || b == first_hi)
+            else {
+                return false;
+            };
+            let pos = i + rel;
+            if haystack[pos..pos + nlen].eq_ignore_ascii_case(needle_lower) {
+                return true;
+            }
+            i = pos + 1;
+        }
+    }
+    false
+}
+
 fn body_looks_html(body: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(&body[..body.len().min(65_536)]).to_ascii_lowercase();
-    let bytes = head.as_bytes();
-    bytes.windows(5).any(|w| w == b"<html")
-        || bytes.windows(9).any(|w| w == b"<!doctype")
-        || bytes.windows(5).any(|w| w == b"<body")
-        || (bytes.windows(4).any(|w| w == b"<div") && bytes.windows(5).any(|w| w == b"</div"))
+    let bytes = &body[..body.len().min(65_536)];
+    let mut saw_div_open = false;
+    let mut saw_div_close = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let pos = i + rel;
+        let rest = &bytes[pos..];
+        if starts_with_ascii_ci(rest, b"<html")
+            || starts_with_ascii_ci(rest, b"<!doctype")
+            || starts_with_ascii_ci(rest, b"<body")
+        {
+            return true;
+        }
+        if !saw_div_open && starts_with_ascii_ci(rest, b"<div") {
+            saw_div_open = true;
+            if saw_div_close {
+                return true;
+            }
+        } else if !saw_div_close && starts_with_ascii_ci(rest, b"</div") {
+            saw_div_close = true;
+            if saw_div_open {
+                return true;
+            }
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 fn body_has_meta_refresh(body: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(&body[..body.len().min(8_192)]).to_ascii_lowercase();
-    head.contains("http-equiv") && head.contains("refresh")
+    let head = &body[..body.len().min(8_192)];
+    with_lowercased_prefix(head, |head_lc| {
+        head_lc.contains("http-equiv") && head_lc.contains("refresh")
+    })
 }
 
 fn body_mentions_frameset(body: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(&body[..body.len().min(32_768)]).to_ascii_lowercase();
-    head.contains("<frameset")
+    let head = &body[..body.len().min(32_768)];
+    let mut i = 0usize;
+    while i < head.len() {
+        let Some(rel) = head[i..].iter().position(|&b| b == b'<') else {
+            return false;
+        };
+        let pos = i + rel;
+        if starts_with_ascii_ci(&head[pos..], b"<frameset") {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
-fn fast_html_visible_chars(body: &[u8]) -> usize {
-    let source = String::from_utf8_lossy(body);
-    let bytes = source.as_bytes();
-    let mut count = 0usize;
-    let mut skipping: u8 = 0; // 1 = tag, 2 = script, 3 = style
-    let mut i = 0usize;
-    let mut text_start = 0usize;
-    let add_slice = |slice: &str, total: &mut usize| {
-        *total += slice
-            .chars()
+#[inline]
+fn count_visible_bytes(slice: &[u8]) -> usize {
+    if slice.is_ascii() {
+        slice.iter().filter(|&&b| !b.is_ascii_whitespace()).count()
+    } else {
+        let text = String::from_utf8_lossy(slice);
+        text.chars()
             .filter(|&ch| {
                 !ch.is_whitespace()
                     && !matches!(
@@ -603,96 +685,112 @@ fn fast_html_visible_chars(body: &[u8]) -> usize {
                         '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}' | '\u{180e}'
                     )
             })
-            .count();
-    };
-    while i < bytes.len() {
-        let rest = &bytes[i..];
-        let starts_ci = |needle: &[u8]| {
-            rest.len() >= needle.len() && rest[..needle.len()].eq_ignore_ascii_case(needle)
-        };
-        if starts_ci(b"<script") {
-            if skipping == 0 && text_start < i {
-                add_slice(&source[text_start..i], &mut count);
-                if count >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
-                    return count;
-                }
-            }
-            skipping = 2;
-            i += 7;
-            text_start = i;
-            continue;
-        }
-        if starts_ci(b"</script") {
-            skipping = 0;
-            i += 8;
-            text_start = i;
-            continue;
-        }
-        if starts_ci(b"<style") {
-            if skipping == 0 && text_start < i {
-                add_slice(&source[text_start..i], &mut count);
-                if count >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
-                    return count;
-                }
-            }
-            skipping = 3;
-            i += 6;
-            text_start = i;
-            continue;
-        }
-        if starts_ci(b"</style") {
-            skipping = 0;
-            i += 7;
-            text_start = i;
-            continue;
-        }
-        if skipping == 2 || skipping == 3 {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'<' {
-            if skipping == 0 && text_start < i {
-                add_slice(&source[text_start..i], &mut count);
-                if count >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
-                    return count;
-                }
-            }
-            skipping = 1;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'>' && skipping == 1 {
-            skipping = 0;
-            i += 1;
-            text_start = i;
-            continue;
-        }
-        i += 1;
+            .count()
     }
-    if skipping == 0 && text_start < bytes.len() {
-        add_slice(&source[text_start..], &mut count);
+}
+
+fn fast_html_visible_chars(body: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut skipping: u8 = 0; // 0 = text, 1 = tag, 2 = script, 3 = style
+    let mut i = 0usize;
+    while i < body.len() {
+        match skipping {
+            0 => {
+                // Jump straight to the next '<' byte instead of checking every byte.
+                let next_lt = body[i..]
+                    .iter()
+                    .position(|&b| b == b'<')
+                    .map_or(body.len(), |rel| i + rel);
+                if next_lt > i {
+                    count += count_visible_bytes(&body[i..next_lt]);
+                    if count >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
+                        return count;
+                    }
+                }
+                if next_lt == body.len() {
+                    break;
+                }
+                let rest = &body[next_lt..];
+                if starts_with_ascii_ci(rest, b"<script") {
+                    skipping = 2;
+                    i = next_lt + 7;
+                } else if starts_with_ascii_ci(rest, b"<style") {
+                    skipping = 3;
+                    i = next_lt + 6;
+                } else {
+                    skipping = 1;
+                    i = next_lt + 1;
+                }
+            }
+            1 => {
+                // Inside a tag: jump straight to '>'.
+                let Some(rel) = body[i..].iter().position(|&b| b == b'>') else {
+                    break;
+                };
+                skipping = 0;
+                i += rel + 1;
+            }
+            2 => {
+                // Inside <script>: jump directly between '<' bytes until </script.
+                let Some(rel) = body[i..].iter().position(|&b| b == b'<') else {
+                    break;
+                };
+                let pos = i + rel;
+                if starts_with_ascii_ci(&body[pos..], b"</script") {
+                    // Advance past closing '>' if present (matches original tag-skip behavior).
+                    skipping = 1;
+                    i = pos + 8;
+                } else {
+                    i = pos + 1;
+                }
+            }
+            _ => {
+                // Inside <style>: jump directly between '<' bytes until </style.
+                let Some(rel) = body[i..].iter().position(|&b| b == b'<') else {
+                    break;
+                };
+                let pos = i + rel;
+                if starts_with_ascii_ci(&body[pos..], b"</style") {
+                    skipping = 1;
+                    i = pos + 7;
+                } else {
+                    i = pos + 1;
+                }
+            }
+        }
     }
     count
 }
 
-fn html_has_executable_script(source: &str) -> bool {
-    let lower = source.to_ascii_lowercase();
-    let mut search = lower.as_str();
-    while let Some(pos) = search.find("<script") {
-        let after = &search[pos + 7..];
-        let end = after.find('>').unwrap_or(after.len());
-        let attrs = &after[..end];
-        let is_non_exec = attrs.contains("application/ld+json")
-            || attrs.contains("application/json")
-            || attrs.contains("text/template")
-            || attrs.contains("text/html")
-            || attrs.contains("importmap");
-        if !is_non_exec {
-            return true;
+fn html_has_executable_script_bytes(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            return false;
+        };
+        let pos = i + rel;
+        if starts_with_ascii_ci(&bytes[pos..], b"<script") {
+            let after = &bytes[pos + 7..];
+            let end = after.iter().position(|&b| b == b'>').unwrap_or(after.len());
+            let attrs = &after[..end];
+            let is_non_exec = contains_ascii_ci(attrs, b"application/ld+json")
+                || contains_ascii_ci(attrs, b"application/json")
+                || contains_ascii_ci(attrs, b"text/template")
+                || contains_ascii_ci(attrs, b"text/html")
+                || contains_ascii_ci(attrs, b"importmap");
+            if !is_non_exec {
+                return true;
+            }
+            i = pos + 7 + end;
+        } else {
+            i = pos + 1;
         }
-        search = &after[end..];
     }
     false
+}
+
+fn html_has_executable_script(source: &str) -> bool {
+    html_has_executable_script_bytes(source.as_bytes())
 }
 
 fn has_nonempty_header(headers: &[(String, String)], name: &str) -> bool {
@@ -702,26 +800,140 @@ fn has_nonempty_header(headers: &[(String, String)], name: &str) -> bool {
 }
 
 fn has_header_prefix(headers: &[(String, String)], prefix: &str) -> bool {
-    let prefix_lower = prefix.to_ascii_lowercase();
-    headers
-        .iter()
-        .any(|(k, v)| k.to_ascii_lowercase().starts_with(&prefix_lower) && !v.trim().is_empty())
-}
-
-fn has_header_containing(headers: &[(String, String)], name: &str, needle: &str) -> bool {
-    let needle_lower = needle.to_ascii_lowercase();
+    let prefix_bytes = prefix.as_bytes();
     headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case(name) && v.to_ascii_lowercase().contains(&needle_lower)
+        k.len() >= prefix_bytes.len()
+            && k.as_bytes()[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+            && !v.trim().is_empty()
     })
 }
 
+fn has_header_containing(headers: &[(String, String)], name: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(name) && contains_ascii_ci(v.as_bytes(), needle))
+}
+
 fn is_root_path_url(raw_url: &str) -> bool {
-    url::Url::parse(raw_url)
-        .map(|u| {
-            let p = u.path();
-            p.is_empty() || p == "/"
-        })
-        .unwrap_or(false)
+    let bytes = raw_url.as_bytes();
+    let after_scheme = if starts_with_ascii_ci(bytes, b"https://") {
+        &bytes[8..]
+    } else if starts_with_ascii_ci(bytes, b"http://") {
+        &bytes[7..]
+    } else {
+        return url::Url::parse(raw_url)
+            .map(|u| {
+                let p = u.path();
+                p.is_empty() || p == "/"
+            })
+            .unwrap_or(false);
+    };
+    if after_scheme.is_empty() {
+        return false;
+    }
+    match after_scheme
+        .iter()
+        .position(|&b| b == b'/' || b == b'?' || b == b'#')
+    {
+        None => true,
+        Some(pos) => {
+            if after_scheme[pos] != b'/' {
+                return true;
+            }
+            let rest = &after_scheme[pos + 1..];
+            rest.is_empty() || rest[0] == b'?' || rest[0] == b'#'
+        }
+    }
+}
+
+/// Lowercases an up-to-32KB prefix on the stack (zero heap allocation for valid UTF-8)
+/// so callers can use stdlib's SIMD-accelerated `str::contains` (Two-Way / memchr).
+#[inline]
+fn with_lowercased_prefix<R>(body_prefix: &[u8], f: impl FnOnce(&str) -> R) -> R {
+    let n = body_prefix.len();
+    if n <= 4_096 {
+        let mut buf = [0u8; 4_096];
+        buf[..n].copy_from_slice(body_prefix);
+        buf[..n].make_ascii_lowercase();
+        if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+            return f(s);
+        }
+    } else if n <= 32 * 1024 {
+        let mut buf = [0u8; 32 * 1024];
+        buf[..n].copy_from_slice(body_prefix);
+        buf[..n].make_ascii_lowercase();
+        if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+            return f(s);
+        }
+    }
+    let owned = String::from_utf8_lossy(body_prefix).to_ascii_lowercase();
+    f(&owned)
+}
+
+/// Grouped SIMD-friendly `str::contains` scanner for standalone WAF / bot-wall markers
+/// in an already-lowercased 32KB prefix of a 404 body.
+fn body_has_soft_404_bot_marker_lc(body_lc: &str) -> bool {
+    if body_lc.contains("cf-")
+        && (body_lc.contains("cf-chl-widget")
+            || body_lc.contains("cf-browser-verification")
+            || body_lc.contains("cf-chl-bypass"))
+    {
+        return true;
+    }
+    if body_lc.contains("captcha")
+        && (body_lc.contains("complete the captcha")
+            || body_lc.contains("captcha-delivery.com")
+            || body_lc.contains("px-captcha"))
+    {
+        return true;
+    }
+    if body_lc.contains("vercel")
+        && (body_lc.contains("_vercel/security") || body_lc.contains("vercel security checkpoint"))
+    {
+        return true;
+    }
+    if body_lc.contains("incapsula")
+        && (body_lc.contains("_incapsula_resource") || body_lc.contains("incapsula incident id"))
+    {
+        return true;
+    }
+    if body_lc.contains("ddos")
+        && (body_lc.contains("ddos-guard") || body_lc.contains("ddos protection by"))
+    {
+        return true;
+    }
+    if body_lc.contains("anubis")
+        && (body_lc.contains("anubis_challenge") || body_lc.contains("techaro.lol/anubis"))
+    {
+        return true;
+    }
+    if body_lc.contains("your browser")
+        && (body_lc.contains("checking your browser before accessing")
+            || body_lc.contains("we're verifying your browser")
+            || body_lc.contains("we\u{2019}re verifying your browser"))
+    {
+        return true;
+    }
+    if body_lc.contains("you are human")
+        && (body_lc.contains("verify you are human") || body_lc.contains("verifying you are human"))
+    {
+        return true;
+    }
+    if body_lc.contains("not a bot")
+        && (body_lc.contains("making sure you're not a bot")
+            || body_lc.contains("making sure you\u{2019}re not a bot"))
+    {
+        return true;
+    }
+    body_lc.contains("/cdn-cgi/challenge-platform/")
+        || body_lc.contains("cf_chl_opt")
+        || body_lc.contains("challenges.cloudflare.com/turnstile")
+        || body_lc.contains("bot verification required")
+        || body_lc.contains("enable javascript and cookies to continue")
+        || body_lc.contains("proof-of-work challenge")
+        || (body_lc.contains("just a moment...")
+            && (body_lc.contains("<title>") || body_lc.contains("<html")))
 }
 
 /// Detect whether an HTTP 404 response is actually a CDN/WAF soft-404 bot wall
@@ -749,125 +961,92 @@ pub(crate) fn is_soft_404_bot_wall(
     }
 
     let body_prefix = &body[..body.len().min(32 * 1024)];
-    let body_lower = String::from_utf8_lossy(body_prefix).to_ascii_lowercase();
 
-    // 2. Concrete standalone WAF / bot-wall / JS-challenge body markers.
-    const SOFT_404_BOT_MARKERS: &[&str] = &[
-        "cf-chl-widget",
-        "cf_chl_opt",
-        "cf-browser-verification",
-        "cf-chl-bypass",
-        "/cdn-cgi/challenge-platform/",
-        "challenges.cloudflare.com/turnstile",
-        "checking your browser before accessing",
-        "enable javascript and cookies to continue",
-        "verify you are human",
-        "verifying you are human",
-        "bot verification required",
-        "proof-of-work challenge",
-        "complete the captcha",
-        "vercel security checkpoint",
-        "_vercel/security",
-        "we're verifying your browser",
-        "we\u{2019}re verifying your browser",
-        "anubis_challenge",
-        "techaro.lol/anubis",
-        "making sure you're not a bot",
-        "making sure you\u{2019}re not a bot",
-        "geo.captcha-delivery.com",
-        "captcha-delivery.com",
-        "px-captcha",
-        "_incapsula_resource",
-        "incapsula incident id",
-        "ddos-guard",
-        "ddos protection by",
-    ];
-    if SOFT_404_BOT_MARKERS
-        .iter()
-        .any(|marker| body_lower.contains(marker))
-    {
-        return true;
-    }
-    if body_lower.contains("just a moment...")
-        && (body_lower.contains("<title>") || body_lower.contains("<html"))
-    {
-        return true;
-    }
-
-    // 3. CDN header + challenge/JS-check body combinations (CDN header alone is NOT sufficient).
-    let is_cloudflare = has_nonempty_header(headers, "cf-ray")
-        || has_header_containing(headers, "server", "cloudflare");
-    if is_cloudflare
-        && (body_lower.contains("just a moment")
-            || body_lower.contains("checking your browser")
-            || body_lower.contains("attention required")
-            || body_lower.contains("cf-error")
-            || body_lower.contains("cf-chl")
-            || body_lower.contains("enable javascript")
-            || body_lower.contains("turnstile")
-            || body_lower.contains("security check"))
-    {
-        return true;
-    }
-
-    let is_vercel = has_nonempty_header(headers, "x-vercel-id")
-        || has_nonempty_header(headers, "x-vercel-error")
-        || has_header_containing(headers, "server", "vercel");
-    if is_vercel
-        && (has_header_containing(headers, "x-vercel-error", "mitigated")
-            || has_header_containing(headers, "x-vercel-error", "challenge")
-            || has_header_containing(headers, "x-vercel-error", "blocked")
-            || body_lower.contains("security checkpoint")
-            || body_lower.contains("verifying your browser")
-            || body_lower.contains("checking your browser")
-            || body_lower.contains("bot protection")
-            || body_lower.contains("js challenge"))
-    {
-        return true;
-    }
-
-    let is_aws_cf = has_nonempty_header(headers, "x-amz-cf-id")
-        || has_nonempty_header(headers, "x-amzn-requestid");
-    if is_aws_cf
-        && (body_lower.contains("awswaf")
-            || body_lower.contains("challenge.js")
-            || body_lower.contains("gokuprops")
-            || body_lower.contains("human verification"))
-    {
-        return true;
-    }
-
-    let is_akamai = has_nonempty_header(headers, "akamai-grn")
-        || has_nonempty_header(headers, "x-akamai-transformed")
-        || has_header_containing(headers, "server", "akamai");
-    if is_akamai && body_lower.contains("access denied") && body_lower.contains("reference #") {
-        return true;
-    }
-
-    // 4. Root-path CDN soft-404 with empty body, meta-refresh, or JS-only interstitial
-    //    (e.g. fingerprint-gated 404 on https://react.dev/ while real 404s carry "404"/"not found").
-    let has_cdn_edge = is_cloudflare
-        || is_vercel
-        || is_aws_cf
-        || is_akamai
-        || has_nonempty_header(headers, "x-fastly-request-id")
-        || has_header_containing(headers, "server", "fastly");
-    if has_cdn_edge && is_root_path_url(final_url) {
-        let trimmed_empty = body.iter().all(|b| b.is_ascii_whitespace());
-        if trimmed_empty || body_has_meta_refresh(body) {
+    with_lowercased_prefix(body_prefix, |body_lc| {
+        // 2. Concrete standalone WAF / bot-wall / JS-challenge body markers.
+        if body_has_soft_404_bot_marker_lc(body_lc) {
             return true;
         }
-        let looks_genuine_404 = body_lower.contains("not found") || body_lower.contains("404");
-        if !looks_genuine_404
-            && body_looks_html(body)
-            && fast_html_visible_chars(body) < 80
-            && html_has_executable_script(&body_lower)
+
+        // 3. CDN header + challenge/JS-check body combinations (CDN header alone is NOT sufficient).
+        let is_cloudflare = has_nonempty_header(headers, "cf-ray")
+            || has_header_containing(headers, "server", "cloudflare");
+        if is_cloudflare
+            && (body_lc.contains("just a moment")
+                || body_lc.contains("checking your browser")
+                || body_lc.contains("attention required")
+                || body_lc.contains("cf-error")
+                || body_lc.contains("cf-chl")
+                || body_lc.contains("enable javascript")
+                || body_lc.contains("turnstile")
+                || body_lc.contains("security check"))
         {
             return true;
         }
-    }
 
-    false
+        let is_vercel = has_nonempty_header(headers, "x-vercel-id")
+            || has_nonempty_header(headers, "x-vercel-error")
+            || has_header_containing(headers, "server", "vercel");
+        if is_vercel
+            && (has_header_containing(headers, "x-vercel-error", "mitigated")
+                || has_header_containing(headers, "x-vercel-error", "challenge")
+                || has_header_containing(headers, "x-vercel-error", "blocked")
+                || body_lc.contains("security checkpoint")
+                || body_lc.contains("verifying your browser")
+                || body_lc.contains("checking your browser")
+                || body_lc.contains("bot protection")
+                || body_lc.contains("js challenge"))
+        {
+            return true;
+        }
+
+        let is_aws_cf = has_nonempty_header(headers, "x-amz-cf-id")
+            || has_nonempty_header(headers, "x-amzn-requestid");
+        if is_aws_cf
+            && (body_lc.contains("awswaf")
+                || body_lc.contains("challenge.js")
+                || body_lc.contains("gokuprops")
+                || body_lc.contains("human verification"))
+        {
+            return true;
+        }
+
+        let is_akamai = has_nonempty_header(headers, "akamai-grn")
+            || has_nonempty_header(headers, "x-akamai-transformed")
+            || has_header_containing(headers, "server", "akamai");
+        if is_akamai && body_lc.contains("access denied") && body_lc.contains("reference #") {
+            return true;
+        }
+
+        // 4. Root-path CDN soft-404 with empty body, meta-refresh, or JS-only interstitial
+        //    (e.g. fingerprint-gated 404 on https://react.dev/ while real 404s carry "404"/"not found").
+        let has_cdn_edge = is_cloudflare
+            || is_vercel
+            || is_aws_cf
+            || is_akamai
+            || has_nonempty_header(headers, "x-fastly-request-id")
+            || has_header_containing(headers, "server", "fastly");
+        if has_cdn_edge && is_root_path_url(final_url) {
+            let trimmed_empty = body.iter().all(|b| b.is_ascii_whitespace());
+            if trimmed_empty {
+                return true;
+            }
+            let head_lc = &body_lc[..body_lc.len().min(8_192)];
+            if head_lc.contains("http-equiv") && head_lc.contains("refresh") {
+                return true;
+            }
+            let looks_genuine_404 = body_lc.contains("not found") || body_lc.contains("404");
+            if !looks_genuine_404
+                && body_looks_html(body)
+                && fast_html_visible_chars(body) < 80
+                && html_has_executable_script_bytes(body_prefix)
+            {
+                return true;
+            }
+        }
+
+        false
+    })
 }
 
 /// Classify whether a `FetchTier::Auto` HTTP response can return immediately on
@@ -902,7 +1081,8 @@ pub(crate) fn classify_auto_http_response(
     if body_has_meta_refresh(body) {
         return AutoHttpEscalation::EscalateBrowser("client_redirect");
     }
-    if fast_html_visible_chars(body) >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
+    let visible = fast_html_visible_chars(body);
+    if visible >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
         return AutoHttpEscalation::StayHttp;
     }
     let decoded = ContentInput::new(status, headers, body, FetchTier::Http, final_url)
@@ -912,6 +1092,10 @@ pub(crate) fn classify_auto_http_response(
         .as_deref()
         .map(std::borrow::Cow::Borrowed)
         .unwrap_or_else(|| String::from_utf8_lossy(body));
+    // Short-circuit before expensive full HTML5 DOM extraction when no executable <script> exists.
+    if !html_has_executable_script(&source) {
+        return AutoHttpEscalation::StayHttp;
+    }
     let (score, threshold) = extract(&source, ExtractOptions::default())
         .map(|page| {
             let weighted = effective_text_score(&page.markdown);
@@ -919,8 +1103,8 @@ pub(crate) fn classify_auto_http_response(
             let threshold = useful_text_threshold(&page.markdown);
             (score, threshold)
         })
-        .unwrap_or((fast_html_visible_chars(body), 120));
-    if score < threshold && html_has_executable_script(&source) {
+        .unwrap_or((visible, 120));
+    if score < threshold {
         AutoHttpEscalation::EscalateBrowser("js_shell")
     } else {
         AutoHttpEscalation::StayHttp
@@ -1622,6 +1806,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         std::fs::read(target).map_err(|e| error("io", &e.to_string(), "Check the source file"))?
     };
     let extract_started = Instant::now();
+    let mut decoded_html_for_inject: Option<String> = None;
     let parsed = if is_pdf(None, &raw) {
         extract_pdf_page(
             &raw,
@@ -1636,7 +1821,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
     } else {
         let hint = if target == "-" { "" } else { target };
         let (html, _) = rustscrapling_http::decode_body_owned(&[], raw.clone(), hint);
-        extract(
+        let res = extract(
             &html,
             ExtractOptions {
                 page_url: None,
@@ -1644,7 +1829,11 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
                 content_language: None,
             },
         )
-        .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
+        .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?;
+        if options.output_controls.tables || options.output_controls.charts {
+            decoded_html_for_inject = Some(html);
+        }
+        res
     };
     let extract_ms = extract_started.elapsed().as_millis() as u64;
     let mut document = json!({
@@ -1667,10 +1856,15 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         },
     });
     if options.output_controls.tables {
-        inject_extracted_tables(&mut document, &raw, None)?;
+        inject_extracted_tables(
+            &mut document,
+            &raw,
+            None,
+            decoded_html_for_inject.as_deref(),
+        )?;
     }
     if options.output_controls.charts {
-        inject_extracted_charts(&mut document, &raw)?;
+        inject_extracted_charts(&mut document, &raw, decoded_html_for_inject.as_deref())?;
     }
     emit_output(document, options, Some(&parsed), None)
 }

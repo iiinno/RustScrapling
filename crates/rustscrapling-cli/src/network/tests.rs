@@ -726,3 +726,134 @@ fn auto_soft_404_with_bot_wall_markers_escalates_to_browser() {
         AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
     );
 }
+
+#[test]
+#[ignore]
+fn network_brain_ledger_bench() {
+    use std::time::Instant;
+
+    // --- (a) brain.rs ---
+    let (brain_lookups_ms, brain_search_ms, brain_updates_ms, brain_persist_ms) =
+        crate::brain::bench_brain_workload();
+
+    // --- (b) ledger.rs ---
+    let (ledger_append_ms, ledger_query_ms, ledger_diff_ms) =
+        crate::ledger::bench_ledger_workload();
+
+    // --- (c) network/ classification on 300KB HTML bodies ---
+    let style_pad = "/* css rule */ .box { margin: 0; padding: 4px; color: #222; }\n".repeat(450);
+    let script_pad = "var _chunk = 'abcdefghijklmnopqrstuvwxyz0123456789';\n".repeat(500);
+    let article_para = "<p>RustScrapling delivers deterministic high-throughput web acquisition and structured Markdown extraction for local AI agents.</p>\n";
+
+    let mut clean_300kb = String::with_capacity(320_000);
+    clean_300kb
+        .push_str("<!DOCTYPE html><html lang=\"en\"><head><title>Large Article</title><style>");
+    clean_300kb.push_str(&style_pad);
+    clean_300kb.push_str("</style><script type=\"application/ld+json\">{\"@type\":\"Article\"}</script></head><body><main>");
+    while clean_300kb.len() < 305_000 {
+        clean_300kb.push_str(article_para);
+    }
+    clean_300kb.push_str("</main></body></html>");
+
+    let mut js_shell_300kb = String::with_capacity(320_000);
+    js_shell_300kb.push_str("<!DOCTYPE html><html><head><title>SPA App</title><style>");
+    js_shell_300kb.push_str(&style_pad);
+    js_shell_300kb.push_str("</style></head><body><div id=\"root\">Loading...</div><script>");
+    while js_shell_300kb.len() < 305_000 {
+        js_shell_300kb.push_str(&script_pad);
+    }
+    js_shell_300kb.push_str("</script></body></html>");
+
+    let mut genuine_404_300kb = String::with_capacity(320_000);
+    genuine_404_300kb.push_str("<!DOCTYPE html><html><head><title>404 Not Found</title><style>");
+    genuine_404_300kb.push_str(&style_pad);
+    genuine_404_300kb.push_str("</style></head><body><h1>404 Page Not Found</h1><p>The page you requested could not be found.</p>");
+    while genuine_404_300kb.len() < 305_000 {
+        genuine_404_300kb.push_str("<!-- padding block for realistic 300KB document size -->\n");
+    }
+    genuine_404_300kb.push_str("</body></html>");
+
+    let mut soft_404_300kb = String::with_capacity(320_000);
+    soft_404_300kb.push_str("<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><div id=\"cf-chl-widget\">Checking your browser before accessing...</div>");
+    while soft_404_300kb.len() < 305_000 {
+        soft_404_300kb.push_str("<!-- padding block for realistic 300KB document size -->\n");
+    }
+    soft_404_300kb.push_str("</body></html>");
+
+    let html_headers = vec![(
+        "Content-Type".to_string(),
+        "text/html; charset=utf-8".to_string(),
+    )];
+    let cf_headers = vec![
+        (
+            "Content-Type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("CF-Ray".to_string(), "8ab123456789-NRT".to_string()),
+        ("Server".to_string(), "cloudflare".to_string()),
+    ];
+
+    let t_net_clean = Instant::now();
+    for _ in 0..500 {
+        let res = classify_auto_http_response(
+            200,
+            &html_headers,
+            clean_300kb.as_bytes(),
+            "https://example.com/article",
+        );
+        assert_eq!(res, AutoHttpEscalation::StayHttp);
+    }
+    let net_clean_ms = t_net_clean.elapsed().as_secs_f64() * 1000.0;
+
+    let t_net_404 = Instant::now();
+    for _ in 0..500 {
+        let res = classify_auto_http_response(
+            404,
+            &cf_headers,
+            genuine_404_300kb.as_bytes(),
+            "https://example.com/missing",
+        );
+        assert_eq!(res, AutoHttpEscalation::StayHttp);
+    }
+    let net_404_ms = t_net_404.elapsed().as_secs_f64() * 1000.0;
+
+    let t_net_soft404 = Instant::now();
+    for _ in 0..500 {
+        assert!(!super::execute::is_soft_404_bot_wall(
+            &cf_headers,
+            genuine_404_300kb.as_bytes(),
+            "https://example.com/missing",
+        ));
+        assert!(super::execute::is_soft_404_bot_wall(
+            &cf_headers,
+            soft_404_300kb.as_bytes(),
+            "https://example.com/",
+        ));
+    }
+    let net_soft404_ms = t_net_soft404.elapsed().as_secs_f64() * 1000.0;
+
+    let t_net_jsshell = Instant::now();
+    for _ in 0..50 {
+        let res = classify_auto_http_response(
+            200,
+            &html_headers,
+            js_shell_300kb.as_bytes(),
+            "https://spa.example.com/app",
+        );
+        assert_eq!(res, AutoHttpEscalation::EscalateBrowser("js_shell"));
+    }
+    let net_jsshell_ms = t_net_jsshell.elapsed().as_secs_f64() * 1000.0;
+
+    println!("=== LB2-06 BENCHMARK ===");
+    println!("brain_lookups_10k_ms:   {brain_lookups_ms:.3}");
+    println!("brain_search_100_ms:    {brain_search_ms:.3}");
+    println!("brain_updates_1k_ms:    {brain_updates_ms:.3}");
+    println!("brain_persist_10x_ms:   {brain_persist_ms:.3}");
+    println!("ledger_append_500_ms:   {ledger_append_ms:.3}");
+    println!("ledger_query_ms:        {ledger_query_ms:.3}");
+    println!("ledger_diff_200_ms:     {ledger_diff_ms:.3}");
+    println!("net_clean_300kb_500_ms: {net_clean_ms:.3}");
+    println!("net_404_300kb_500_ms:   {net_404_ms:.3}");
+    println!("net_soft404_500_ms:     {net_soft404_ms:.3}");
+    println!("net_jsshell_50_ms:      {net_jsshell_ms:.3}");
+}
