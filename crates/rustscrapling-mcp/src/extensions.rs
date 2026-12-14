@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use rmcp::model::{CallToolResult, ContentBlock, Tool, ToolAnnotations};
+use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use rustscrapling_extract::outline::{
     estimate_tokens, extract_outline, parse_markdown_sections, select_section, SectionSelectError,
 };
@@ -24,10 +24,7 @@ use crate::backend::BackendError;
 pub const ALLOW_AUTH_ACTIONS_ENV: &str = "RUSTSCRAPLING_ALLOW_AUTH_ACTIONS";
 
 fn structured_result(value: Value) -> CallToolResult {
-    let text = value.to_string();
-    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = Some(value);
-    result
+    crate::structured_json_result(value)
 }
 
 fn build_tool(
@@ -146,6 +143,52 @@ pub fn extension_tools() -> &'static [Tool] {
     })
 }
 
+/// Single-pass zero-copy character cap: returns `(sliced, char_count, truncated)`
+/// using an O(1) fast path when the input is ASCII.
+fn cap_str(content: &str, max_chars: Option<usize>) -> (&str, usize, bool) {
+    if content.is_ascii() {
+        let len = content.len();
+        if let Some(limit) = max_chars {
+            if len > limit {
+                return (&content[..limit], limit, true);
+            }
+        }
+        return (content, len, false);
+    }
+    match max_chars {
+        Some(limit) => {
+            let mut count = 0usize;
+            for (byte_idx, _) in content.char_indices() {
+                if count == limit {
+                    return (&content[..byte_idx], limit, true);
+                }
+                count += 1;
+            }
+            (content, count, false)
+        }
+        None => (content, content.chars().count(), false),
+    }
+}
+
+fn wrap_content(content: &str, final_url: &str, wrap_untrusted: bool) -> String {
+    if wrap_untrusted {
+        const PREFIX: &str = "<<<RUSTSCRAPLING_UNTRUSTED_CONTENT source=\"";
+        const MID: &str = "\">>>\n";
+        const SUFFIX: &str = "\n<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT>>>";
+        let mut out = String::with_capacity(
+            PREFIX.len() + final_url.len() + MID.len() + content.len() + SUFFIX.len(),
+        );
+        out.push_str(PREFIX);
+        out.push_str(final_url);
+        out.push_str(MID);
+        out.push_str(content);
+        out.push_str(SUFFIX);
+        out
+    } else {
+        content.to_owned()
+    }
+}
+
 /// Format an extracted page according to `auto_fetch` progressive modes (#265).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format_auto_fetch_output(
@@ -164,26 +207,6 @@ pub(crate) fn format_auto_fetch_output(
         "section"
     } else {
         mode
-    };
-
-    let wrap = |content: &str| -> String {
-        if wrap_untrusted {
-            format!(
-                "<<<RUSTSCRAPLING_UNTRUSTED_CONTENT source=\"{final_url}\">>>\n{content}\n<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT>>>"
-            )
-        } else {
-            content.to_owned()
-        }
-    };
-
-    let apply_cap = |content: &str| -> (String, bool) {
-        if let Some(limit) = max_chars {
-            if content.chars().count() > limit {
-                let truncated: String = content.chars().take(limit).collect();
-                return (truncated, true);
-            }
-        }
-        (content.to_owned(), false)
     };
 
     match effective_mode {
@@ -245,7 +268,7 @@ pub(crate) fn format_auto_fetch_output(
                     final_url: Some(final_url.to_owned()),
                 },
             })?;
-            let (capped, truncated) = apply_cap(&matched.content);
+            let (capped, _, truncated) = cap_str(&matched.content, max_chars);
             Ok(structured_result(json!({
                 "schema_version": 1,
                 "url": url,
@@ -263,11 +286,12 @@ pub(crate) fn format_auto_fetch_output(
                     "chars": matched.chars,
                     "estimated_tokens": matched.estimated_tokens,
                 },
-                "markdown": wrap(&capped),
+                "markdown": wrap_content(capped, final_url, wrap_untrusted),
             })))
         }
         _ => {
-            let (capped, truncated) = apply_cap(markdown);
+            let (capped, char_count, truncated) = cap_str(markdown, max_chars);
+            let tokens = estimate_tokens(capped);
             Ok(structured_result(json!({
                 "schema_version": 1,
                 "url": url,
@@ -276,10 +300,10 @@ pub(crate) fn format_auto_fetch_output(
                 "tier": tier,
                 "mode": "markdown",
                 "title": title,
-                "chars": capped.chars().count(),
-                "estimated_tokens": estimate_tokens(&capped),
+                "chars": char_count,
+                "estimated_tokens": tokens,
                 "truncated": truncated,
-                "markdown": wrap(&capped),
+                "markdown": wrap_content(capped, final_url, wrap_untrusted),
             })))
         }
     }
@@ -536,5 +560,16 @@ mod tests {
             "rustscrapling auth add notion.so --via google --session work"
         );
         assert_eq!(body["elicitation"]["mode"], "user_command");
+    }
+
+    #[test]
+    fn cap_str_handles_ascii_and_multibyte_utf8_single_pass() {
+        assert_eq!(cap_str("abcdef", Some(4)), ("abcd", 4, true));
+        assert_eq!(cap_str("abcdef", Some(6)), ("abcdef", 6, false));
+        assert_eq!(cap_str("abcdef", None), ("abcdef", 6, false));
+        let jp = "日本語テスト🚀";
+        assert_eq!(cap_str(jp, Some(3)), ("日本語", 3, true));
+        assert_eq!(cap_str(jp, Some(7)), (jp, 7, false));
+        assert_eq!(cap_str(jp, None), (jp, 7, false));
     }
 }
