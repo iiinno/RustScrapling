@@ -10,6 +10,7 @@ use url::Url;
 
 use super::http_and_nitter::*;
 use super::parsers::*;
+use super::yahoo_realtime::*;
 use super::*;
 use crate::sources_common::{now_unix_secs as now_epoch_secs, typed_error, SourceErrorKind};
 
@@ -1373,6 +1374,66 @@ pub(super) async fn run_profile(
         return Ok(Value::Object(payload));
     }
 
+    // 1b. Yahoo! Realtime Search `ID:<handle>` timeline retrieval leg
+    {
+        let yahoo_query = format!("ID:{handle}");
+        let yahoo_leg = run_yahoo_realtime_timeline_leg(
+            cfg,
+            &yahoo_query,
+            count,
+            false,
+            "yahoo_realtime_profile",
+        )
+        .await;
+        attempts.extend(yahoo_leg.attempts);
+        let mut y_posts: Vec<XPost> = yahoo_leg
+            .posts
+            .into_iter()
+            .filter(|p| {
+                p.author_handle
+                    .as_deref()
+                    .is_none_or(|h| h.eq_ignore_ascii_case(&handle))
+                    && (with_replies || p.in_reply_to_id.is_none())
+            })
+            .collect();
+        y_posts.sort_by(|a, b| {
+            b.created_epoch
+                .unwrap_or(0)
+                .cmp(&a.created_epoch.unwrap_or(0))
+                .then_with(|| b.likes.unwrap_or(0).cmp(&a.likes.unwrap_or(0)))
+        });
+        y_posts.truncate(count);
+        if !y_posts.is_empty() {
+            let freshness = compute_freshness(&y_posts);
+            let mut escaped = 0usize;
+            if let Some(ref mut prof) = profile_meta {
+                escaped += sanitize_profile(prof, cfg.wrap_untrusted);
+            }
+            for p in &mut y_posts {
+                escaped += sanitize_post(p, cfg.wrap_untrusted);
+            }
+            let mut payload = Map::new();
+            payload.insert("schema_version".to_owned(), json!(1));
+            payload.insert("command".to_owned(), json!("x.profile"));
+            payload.insert("handle".to_owned(), json!(handle));
+            payload.insert("channel".to_owned(), json!("yahoo_realtime_profile"));
+            payload.insert(
+                "elapsed_ms".to_owned(),
+                json!(total_start.elapsed().as_millis() as u64),
+            );
+            payload.insert("freshness".to_owned(), json!(freshness));
+            payload.insert("untrusted_wrapped".to_owned(), json!(cfg.wrap_untrusted));
+            payload.insert("untrusted_markers_escaped".to_owned(), json!(escaped));
+            if let Some(prof) = profile_meta {
+                payload.insert("profile".to_owned(), prof.to_json());
+            }
+            payload.insert("post_count".to_owned(), json!(y_posts.len()));
+            payload.insert("posts".to_owned(), posts_to_json(&y_posts));
+            payload.insert("attempts".to_owned(), attempts_to_json(&attempts));
+            return Ok(Value::Object(payload));
+        }
+    }
+
     // 2. Fast path: return hydrated local search results immediately without waiting on Nitter
     if let Some((leg, _hydrated_total)) = local_hit {
         attempts.extend(leg.attempts);
@@ -2281,93 +2342,151 @@ pub(super) async fn run_search(
             .or_else(|| env_non_empty("RUSTSCRAPLING_SEARCH_PROVIDER_URL"))
     };
 
-    // Auto-enable broad multi-query fan-out when --broad is set or limit > 10 with local RustXNG.
-    let use_broad = local_provider.is_some() && (opts.broad || limit > 10);
+    let use_yahoo_primary = is_japanese_search(trimmed_query, lang_filter.as_deref());
+    let media_image = opts.media.is_some_and(|m| {
+        let low = m.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "image" | "images" | "photo" | "photos")
+    }) || trimmed_query.to_ascii_lowercase().contains("filter:images");
 
-    // Execute Nitter rotation || local site:x.com search in parallel.
-    let local_single_query = if let Some(ref handle) = from_filter {
-        format!("site:x.com/{handle}/status {trimmed_query}")
-    } else if opts.posts_only && !trimmed_query.to_ascii_lowercase().contains("site:x.com") {
-        format!("site:x.com \"status\" {trimmed_query}")
-    } else {
-        trimmed_query.to_owned()
-    };
-    let broad_queries = if use_broad {
-        build_broad_local_queries(trimmed_query, opts.posts_only, opts.from, opts.exclude)
-    } else {
-        Vec::new()
-    };
+    let mut attempts: Vec<ChannelAttempt> = Vec::new();
+    let mut merged: Vec<XPost> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut used_yahoo = false;
+    let mut yahoo_succeeded = false;
 
-    let (nitter_leg, local_leg) = match &local_provider {
-        Some(provider) if !cfg.nitter_explicit => {
-            // Fast-skip dead/bot-walled public Nitter mirrors when local RustXNG is configured
-            // and the user did not explicitly specify `--nitter-instances`.
-            let l = if use_broad {
-                run_local_site_x_fanout(cfg, provider, broad_queries, limit).await
-            } else {
-                run_local_site_x_leg(cfg, provider, &local_single_query, limit).await
-            };
-            let n = if l.posts.is_empty() {
-                run_nitter_search_leg(cfg, &plan, !opts.no_decompose).await
-            } else {
-                SearchLegOutcome {
-                    posts: Vec::new(),
-                    succeeded: false,
-                    instance: None,
-                    query_decomposed: false,
-                    sub_queries_used: Vec::new(),
-                    attempts: Vec::new(),
-                }
-            };
-            (n, Some(l))
-        }
-        Some(provider) => {
-            let nitter_fut = run_nitter_search_leg(cfg, &plan, !opts.no_decompose);
-            let local_fut = async {
-                if use_broad {
-                    run_local_site_x_fanout(cfg, provider, broad_queries, limit).await
+    // For Japanese queries (`--lang ja` or Japanese script in query), run Yahoo!
+    // Realtime Search as the primary discovery leg; fall back to existing legs on
+    // failure or empty results while recording every leg in `attempts`.
+    if use_yahoo_primary {
+        let yahoo_query = if let Some(ref handle) = from_filter {
+            format!("ID:{handle} {trimmed_query}")
+        } else {
+            trimmed_query.to_owned()
+        };
+        let yahoo_leg = run_yahoo_realtime_timeline_leg(
+            cfg,
+            &yahoo_query,
+            limit,
+            media_image,
+            "yahoo_realtime",
+        )
+        .await;
+        attempts.extend(yahoo_leg.attempts);
+        yahoo_succeeded = yahoo_leg.succeeded;
+        if !yahoo_leg.posts.is_empty() {
+            used_yahoo = true;
+            for p in yahoo_leg.posts {
+                let key = if p.id.is_empty() {
+                    p.url.clone()
                 } else {
-                    run_local_site_x_leg(cfg, provider, &local_single_query, limit).await
-                }
-            };
-            tokio::pin!(nitter_fut);
-            tokio::pin!(local_fut);
-            tokio::select! {
-                l = &mut local_fut => {
-                    // When local search already returned hits, allow Nitter only a brief grace
-                    // window so slow/rate-limited mirrors never stall `x search` for 5-10s.
-                    let n = if !l.posts.is_empty() {
-                        match tokio::time::timeout(Duration::from_millis(500), &mut nitter_fut).await {
-                            Ok(n_res) => n_res,
-                            Err(_) => SearchLegOutcome {
-                                posts: Vec::new(),
-                                succeeded: false,
-                                instance: None,
-                                query_decomposed: false,
-                                sub_queries_used: Vec::new(),
-                                attempts: Vec::new(),
-                            },
-                        }
-                    } else {
-                        nitter_fut.await
-                    };
-                    (n, Some(l))
-                }
-                n = &mut nitter_fut => {
-                    let l = local_fut.await;
-                    (n, Some(l))
+                    p.id.clone()
+                };
+                if seen_keys.insert(key) {
+                    merged.push(p);
                 }
             }
         }
-        None => (
-            run_nitter_search_leg(cfg, &plan, !opts.no_decompose).await,
+    }
+
+    // Auto-enable broad multi-query fan-out when --broad is set or limit > 10 with local RustXNG.
+    let use_broad = !used_yahoo && local_provider.is_some() && (opts.broad || limit > 10);
+
+    // Execute Nitter rotation || local site:x.com search when Yahoo was not used or returned 0 posts.
+    let (nitter_leg, local_leg) = if used_yahoo {
+        (
+            SearchLegOutcome {
+                posts: Vec::new(),
+                succeeded: false,
+                instance: None,
+                query_decomposed: false,
+                sub_queries_used: Vec::new(),
+                attempts: Vec::new(),
+            },
             None,
-        ),
+        )
+    } else {
+        let local_single_query = if let Some(ref handle) = from_filter {
+            format!("site:x.com/{handle}/status {trimmed_query}")
+        } else if opts.posts_only && !trimmed_query.to_ascii_lowercase().contains("site:x.com") {
+            format!("site:x.com \"status\" {trimmed_query}")
+        } else {
+            trimmed_query.to_owned()
+        };
+        let broad_queries = if use_broad {
+            build_broad_local_queries(trimmed_query, opts.posts_only, opts.from, opts.exclude)
+        } else {
+            Vec::new()
+        };
+
+        match &local_provider {
+            Some(provider) if !cfg.nitter_explicit => {
+                // Fast-skip dead/bot-walled public Nitter mirrors when local RustXNG is configured
+                // and the user did not explicitly specify `--nitter-instances`.
+                let l = if use_broad {
+                    run_local_site_x_fanout(cfg, provider, broad_queries, limit).await
+                } else {
+                    run_local_site_x_leg(cfg, provider, &local_single_query, limit).await
+                };
+                let n = if l.posts.is_empty() {
+                    run_nitter_search_leg(cfg, &plan, !opts.no_decompose).await
+                } else {
+                    SearchLegOutcome {
+                        posts: Vec::new(),
+                        succeeded: false,
+                        instance: None,
+                        query_decomposed: false,
+                        sub_queries_used: Vec::new(),
+                        attempts: Vec::new(),
+                    }
+                };
+                (n, Some(l))
+            }
+            Some(provider) => {
+                let nitter_fut = run_nitter_search_leg(cfg, &plan, !opts.no_decompose);
+                let local_fut = async {
+                    if use_broad {
+                        run_local_site_x_fanout(cfg, provider, broad_queries, limit).await
+                    } else {
+                        run_local_site_x_leg(cfg, provider, &local_single_query, limit).await
+                    }
+                };
+                tokio::pin!(nitter_fut);
+                tokio::pin!(local_fut);
+                tokio::select! {
+                    l = &mut local_fut => {
+                        // When local search already returned hits, allow Nitter only a brief grace
+                        // window so slow/rate-limited mirrors never stall `x search` for 5-10s.
+                        let n = if !l.posts.is_empty() {
+                            match tokio::time::timeout(Duration::from_millis(500), &mut nitter_fut).await {
+                                Ok(n_res) => n_res,
+                                Err(_) => SearchLegOutcome {
+                                    posts: Vec::new(),
+                                    succeeded: false,
+                                    instance: None,
+                                    query_decomposed: false,
+                                    sub_queries_used: Vec::new(),
+                                    attempts: Vec::new(),
+                                },
+                            }
+                        } else {
+                            nitter_fut.await
+                        };
+                        (n, Some(l))
+                    }
+                    n = &mut nitter_fut => {
+                        let l = local_fut.await;
+                        (n, Some(l))
+                    }
+                }
+            }
+            None => (
+                run_nitter_search_leg(cfg, &plan, !opts.no_decompose).await,
+                None,
+            ),
+        }
     };
 
-    let mut attempts = nitter_leg.attempts;
-    let mut merged: Vec<XPost> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    attempts.extend(nitter_leg.attempts);
     let mut used_nitter = !nitter_leg.posts.is_empty();
     let mut used_local = false;
 
@@ -2402,14 +2521,18 @@ pub(super) async fn run_search(
         false
     };
 
-    let mut channel_name = match (used_nitter, used_local) {
-        (true, true) => "nitter+local_search".to_owned(),
-        (true, false) => "nitter_search".to_owned(),
-        (false, true) => "local_search_site_x".to_owned(),
-        (false, false) => String::new(),
+    let mut channel_name = if used_yahoo {
+        "yahoo_realtime".to_owned()
+    } else {
+        match (used_nitter, used_local) {
+            (true, true) => "nitter+local_search".to_owned(),
+            (true, false) => "nitter_search".to_owned(),
+            (false, true) => "local_search_site_x".to_owned(),
+            (false, false) => String::new(),
+        }
     };
 
-    let mut any_leg_succeeded = nitter_leg.succeeded || local_succeeded;
+    let mut any_leg_succeeded = yahoo_succeeded || nitter_leg.succeeded || local_succeeded;
 
     // Fallback to FxEmbed v2 search when neither parallel leg returned posts
     if merged.is_empty() {
@@ -2515,7 +2638,9 @@ pub(super) async fn run_search(
     }
 
     if channel_name.is_empty() {
-        channel_name = if nitter_leg.succeeded {
+        channel_name = if yahoo_succeeded {
+            "yahoo_realtime".to_owned()
+        } else if nitter_leg.succeeded {
             "nitter_search".to_owned()
         } else if local_succeeded {
             "local_search_site_x".to_owned()
@@ -2612,15 +2737,53 @@ pub(super) async fn run_search(
 // Capability 5: `trends` (FxEmbed v2 `/2/trends`, no login required)
 // ---------------------------------------------------------------------------
 
-pub(super) async fn run_trends(cfg: &XConfig, limit: usize) -> Result<Value, String> {
+pub(super) async fn run_trends(
+    cfg: &XConfig,
+    limit: usize,
+    lang: Option<&str>,
+    region: Option<&str>,
+) -> Result<Value, String> {
     let total_start = Instant::now();
     let limit = limit.max(1);
     let client = build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes)?;
-    let url = format!("{}/2/trends", cfg.fx_base_url);
     let mut attempts = Vec::new();
+    let mut any_ok = false;
+
+    // Route Japanese trends (`--lang ja` or Japanese `--region`) to Yahoo! Realtime
+    // Search `buzzTrend` first, falling back to FxEmbed v2 `/2/trends` on failure/empty.
+    if is_japanese_trends(lang, region) {
+        let (yahoo_res, yahoo_attempt) = fetch_yahoo_realtime_trends(&client, cfg, limit).await;
+        attempts.push(yahoo_attempt);
+        if let Ok((y_trends, buzz_ts, buzz_iso, y_escaped)) = yahoo_res {
+            any_ok = true;
+            if !y_trends.is_empty() {
+                let mut payload = Map::new();
+                payload.insert("schema_version".to_owned(), json!(1));
+                payload.insert("command".to_owned(), json!("x.trends"));
+                payload.insert("channel".to_owned(), json!("yahoo_realtime_trends"));
+                payload.insert(
+                    "elapsed_ms".to_owned(),
+                    json!(total_start.elapsed().as_millis() as u64),
+                );
+                if let Some(iso) = buzz_iso {
+                    payload.insert("freshness".to_owned(), json!(iso));
+                }
+                if let Some(ts) = buzz_ts {
+                    payload.insert("buzz_timestamp".to_owned(), json!(ts));
+                }
+                payload.insert("untrusted_wrapped".to_owned(), json!(cfg.wrap_untrusted));
+                payload.insert("untrusted_markers_escaped".to_owned(), json!(y_escaped));
+                payload.insert("trend_count".to_owned(), json!(y_trends.len()));
+                payload.insert("trends".to_owned(), Value::Array(y_trends));
+                payload.insert("attempts".to_owned(), attempts_to_json(&attempts));
+                return Ok(Value::Object(payload));
+            }
+        }
+    }
+
+    let url = format!("{}/2/trends", cfg.fx_base_url);
     let mut trends_out = Vec::new();
     let mut escaped = 0usize;
-    let mut any_ok = false;
 
     // FxEmbed v2 `/2/trends` occasionally returns an empty list on a cold guest token;
     // retry once after 250ms if HTTP 200 yields 0 items.
@@ -2775,6 +2938,7 @@ pub(super) fn pick_aggregate_error_kind(attempts: &[ChannelAttempt]) -> &'static
     let mut saw_bot_wall = false;
     let mut saw_rate_limited = false;
     let mut saw_forbidden = false;
+    let mut saw_schema_drift = false;
     let mut saw_not_found = false;
     let mut saw_transport = false;
     let mut saw_empty = false;
@@ -2784,6 +2948,7 @@ pub(super) fn pick_aggregate_error_kind(attempts: &[ChannelAttempt]) -> &'static
             Some("bot_wall") | Some("redirect_blocked") => saw_bot_wall = true,
             Some("rate_limited") => saw_rate_limited = true,
             Some("forbidden") => saw_forbidden = true,
+            Some("schema_drift") | Some("parse_error") => saw_schema_drift = true,
             Some("not_found") => saw_not_found = true,
             Some("transport") | Some("upstream_error") => saw_transport = true,
             Some("empty") => saw_empty = true,
@@ -2797,6 +2962,8 @@ pub(super) fn pick_aggregate_error_kind(attempts: &[ChannelAttempt]) -> &'static
         ChannelFailureKind::RateLimited.cli_error_kind()
     } else if saw_forbidden {
         ChannelFailureKind::Forbidden.cli_error_kind()
+    } else if saw_schema_drift {
+        ChannelFailureKind::SchemaDrift.cli_error_kind()
     } else if saw_transport {
         ChannelFailureKind::Transport.cli_error_kind()
     } else if saw_not_found {

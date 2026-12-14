@@ -135,6 +135,16 @@ pub(super) fn sanitize_post(post: &mut XPost, wrap: bool) -> usize {
         post.author_handle = Some(clean_handle);
         escaped += n3;
     }
+    for m in &mut post.mentions {
+        let (clean, nm) = escape_untrusted_markers(&strip_control_chars(m));
+        *m = clean;
+        escaped += nm;
+    }
+    for h in &mut post.hashtags {
+        let (clean, nh) = escape_untrusted_markers(&strip_control_chars(h));
+        *h = clean;
+        escaped += nh;
+    }
     if let Some(quote) = post.quote.as_deref_mut() {
         escaped += sanitize_post(quote, wrap);
     }
