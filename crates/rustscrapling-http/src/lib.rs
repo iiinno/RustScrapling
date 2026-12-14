@@ -421,6 +421,30 @@ pub fn internal_hostname_category(host: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether two HTTP(S) URLs share the exact same origin (scheme, normalized
+/// host, and effective port). Returns `false` for non-HTTP(S) schemes or
+/// hostless URLs.
+pub fn is_same_origin(a: &Url, b: &Url) -> bool {
+    if !matches!(a.scheme(), "http" | "https") || a.scheme() != b.scheme() {
+        return false;
+    }
+    let (Some(host_a), Some(host_b)) = (a.host_str(), b.host_str()) else {
+        return false;
+    };
+    a.port_or_known_default() == b.port_or_known_default()
+        && guard::normalize_host(host_a) == guard::normalize_host(host_b)
+}
+
+/// Strip credential-bearing headers (`Authorization`, `Proxy-Authorization`,
+/// `Cookie`) when a redirect crosses origins.
+pub fn strip_cross_origin_headers(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|name, _| {
+        !name.eq_ignore_ascii_case("authorization")
+            && !name.eq_ignore_ascii_case("proxy-authorization")
+            && !name.eq_ignore_ascii_case("cookie")
+    });
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
     pub method: String,
@@ -829,6 +853,17 @@ impl HttpClient {
         let url = Url::parse(url)
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
         self.check_hop(&url, false).await
+    }
+
+    /// Resolve a redirect target `url`'s host, enforce both `safe_redirects`
+    /// and `block_internal_destinations` (including reserved internal hostnames
+    /// such as `localhost`, `*.internal`, `*.local`, `*.home.arpa`), and pin
+    /// the checked addresses so the follow-up request cannot suffer DNS
+    /// rebinding.
+    pub async fn check_redirect_destination(&self, url: &str) -> Result<(), HttpError> {
+        let url = Url::parse(url)
+            .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
+        self.check_hop(&url, true).await
     }
 
     /// Whether this client routes `url` through a configured or environment

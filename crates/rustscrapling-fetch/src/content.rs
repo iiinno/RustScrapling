@@ -1321,7 +1321,7 @@ pub fn useful_text_threshold(text: &str) -> usize {
 /// Detect an immediate/short-delay (`<= 5s`) `<meta http-equiv="refresh">` or
 /// trivial redirect-only `<script>` stub on an HTML page with no real body
 /// text, returning the raw target URL string to resolve against the page URL.
-pub(crate) fn detect_client_redirect(
+pub fn detect_client_redirect(
     headers: &[(String, String)],
     body: &[u8],
     url: &str,
@@ -1330,80 +1330,284 @@ pub(crate) fn detect_client_redirect(
     if !input.html_document() {
         return None;
     }
-    let source = input.decode_source().ok()?;
-    if is_interstitial(&source) {
-        return None;
-    }
-    // Only follow client-side redirects on stub pages without substantive body text.
+    let source = input.decode_source_cow().ok()?;
+    // Only follow client-side redirects on stub pages without substantive body
+    // text. Checking the bounded body text first short-circuits large clean
+    // articles after ~256 visible chars without scanning the entire document.
     let (body_text, has_real_body) = extract_collapsed_body_text(&source, 256);
     if has_real_body || effective_text_score(&body_text) > CLIENT_REDIRECT_MAX_BODY_SCORE {
         return None;
     }
-
-    let dom = parse_html(&source, &Html5Options::default()).ok()?;
-    // 1. Check `<meta http-equiv="refresh" content="...;url=...">` outside `<noscript>`.
-    for id in dom.descendants_or_self(dom.root) {
-        if dom.node(id).tag != "meta" || has_ancestor_tag(&dom, id, "noscript") {
-            continue;
-        }
-        let is_refresh = dom
-            .attr(id, "http-equiv")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"));
-        if !is_refresh {
-            continue;
-        }
-        if let Some(target) = dom.attr(id, "content").and_then(parse_meta_refresh) {
-            return Some(target);
-        }
+    let bytes = source.as_bytes();
+    let has_refresh = contains_ascii_ci(bytes, b"refresh");
+    let has_location = contains_ascii_ci(bytes, b"location");
+    if !has_refresh && !has_location {
+        return None;
+    }
+    if is_interstitial_from_collapsed(&body_text, has_real_body) {
+        return None;
     }
 
-    // 2. Check trivial redirect-only inline `<script>` stubs (no external script bundles).
-    let mut inline_scripts = Vec::new();
-    for id in dom.descendants_or_self(dom.root) {
-        if dom.node(id).tag != "script" {
-            continue;
+    scan_client_redirect_fast(&source, has_refresh, has_location)
+}
+
+/// Zero-DOM single-pass scanner for `<meta http-equiv="refresh">` (outside
+/// `<noscript>` and HTML comments) and single trivial inline `<script>`
+/// redirects (only when no external `<script src="...">` bundles exist).
+fn scan_client_redirect_fast(
+    source: &str,
+    check_refresh: bool,
+    check_location: bool,
+) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut pos = 0usize;
+    let mut noscript_depth = 0usize;
+    let mut has_external_script = false;
+    let mut inline_script_count = 0usize;
+    let mut single_inline_script: Option<&str> = None;
+
+    while pos < bytes.len() {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        pos += rel;
+        let rest = &bytes[pos..];
+
+        // Skip HTML comments `<!-- ... -->`.
+        if rest.starts_with(b"<!--") {
+            if let Some(end_rel) = rest[4..].windows(3).position(|w| w == b"-->") {
+                pos += 4 + end_rel + 3;
+                continue;
+            }
+            break;
         }
-        let kind = dom
-            .attr(id, "type")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if !matches!(
-            kind.as_str(),
-            "" | "module" | "text/javascript" | "application/javascript"
-        ) {
-            continue;
-        }
-        if dom
-            .attr(id, "src")
-            .is_some_and(|src| !src.trim().is_empty())
+
+        // Track `<noscript>` / `</noscript>` nesting.
+        if starts_with_ascii_ci(rest, b"<noscript")
+            && rest
+                .get(9)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
         {
-            return None;
+            if let Some(gt) = find_html_tag_close(&rest[9..]) {
+                if !source[pos + 9..pos + 9 + gt].trim_end().ends_with('/') {
+                    noscript_depth += 1;
+                }
+                pos += 9 + gt + 1;
+                continue;
+            }
+            break;
         }
-        let text = dom.text_content(id);
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            inline_scripts.push(trimmed.to_owned());
+        if starts_with_ascii_ci(rest, b"</noscript")
+            && rest
+                .get(10)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            noscript_depth = noscript_depth.saturating_sub(1);
+            if let Some(gt) = bytes[pos + 10..].iter().position(|&b| b == b'>') {
+                pos += 10 + gt + 1;
+                continue;
+            }
+            break;
         }
+
+        // 1. `<meta http-equiv="refresh" content="...">` outside `<noscript>`.
+        if check_refresh
+            && noscript_depth == 0
+            && starts_with_ascii_ci(rest, b"<meta")
+            && rest
+                .get(5)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            let Some(gt) = find_html_tag_close(&rest[5..]) else {
+                break;
+            };
+            let attrs = &source[pos + 5..pos + 5 + gt];
+            let mut is_refresh = false;
+            let mut content_val: Option<&str> = None;
+            parse_tag_attrs(attrs, |name, val| {
+                if name.eq_ignore_ascii_case("http-equiv") {
+                    if val.is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh")) {
+                        is_refresh = true;
+                    }
+                } else if name.eq_ignore_ascii_case("content") {
+                    content_val = val;
+                }
+            });
+            if is_refresh {
+                if let Some(raw_content) = content_val {
+                    let decoded = decode_basic_html_entities(raw_content);
+                    if let Some(target) = parse_meta_refresh(&decoded) {
+                        return Some(target);
+                    }
+                }
+            }
+            pos += 5 + gt + 1;
+            continue;
+        }
+
+        // 2. `<script ...>...</script>` (only needed when `check_location`).
+        if starts_with_ascii_ci(rest, b"<script")
+            && rest
+                .get(7)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            let Some(gt) = find_html_tag_close(&rest[7..]) else {
+                break;
+            };
+            let attrs = &source[pos + 7..pos + 7 + gt];
+            let content_start = pos + 7 + gt + 1;
+            let self_closing = attrs.trim_end().ends_with('/');
+
+            let mut script_type: Option<&str> = None;
+            let mut has_src = false;
+            parse_tag_attrs(attrs, |name, val| {
+                if name.eq_ignore_ascii_case("type") {
+                    script_type = val;
+                } else if name.eq_ignore_ascii_case("src")
+                    && val.is_some_and(|v| !v.trim().is_empty())
+                {
+                    has_src = true;
+                }
+            });
+
+            let body = if self_closing {
+                pos = content_start;
+                ""
+            } else if let Some(close_rel) =
+                crate::util::find_ascii_ci(&bytes[content_start..], b"</script")
+            {
+                let script_body = &source[content_start..content_start + close_rel];
+                let after_close = content_start + close_rel + 8;
+                pos = bytes[after_close..]
+                    .iter()
+                    .position(|&b| b == b'>')
+                    .map_or(bytes.len(), |gt_rel| after_close + gt_rel + 1);
+                script_body
+            } else {
+                pos = bytes.len();
+                &source[content_start..]
+            };
+
+            if check_location {
+                let kind = script_type.unwrap_or("").trim();
+                let executable = kind.is_empty()
+                    || kind.eq_ignore_ascii_case("module")
+                    || kind.eq_ignore_ascii_case("text/javascript")
+                    || kind.eq_ignore_ascii_case("application/javascript");
+                if executable {
+                    if has_src {
+                        has_external_script = true;
+                    } else {
+                        let trimmed = body.trim();
+                        if !trimmed.is_empty() {
+                            inline_script_count += 1;
+                            if inline_script_count == 1 {
+                                single_inline_script = Some(trimmed);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        pos += 1;
     }
-    if inline_scripts.len() == 1 {
-        return parse_trivial_js_redirect(&inline_scripts[0]);
+
+    if check_location && !has_external_script && inline_script_count == 1 {
+        if let Some(script) = single_inline_script {
+            return parse_trivial_js_redirect(script);
+        }
     }
     None
 }
 
-fn has_ancestor_tag(
-    dom: &rustscrapling_dom::Dom,
-    mut id: rustscrapling_dom::NodeId,
-    tag: &str,
-) -> bool {
-    while let Some(parent) = dom.node(id).parent {
-        if dom.node(parent).tag == tag {
-            return true;
+fn find_html_tag_close(bytes: &[u8]) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
         }
-        id = parent;
     }
-    false
+    None
+}
+
+fn parse_tag_attrs<'a>(attrs: &'a str, mut on_attr: impl FnMut(&'a str, Option<&'a str>)) {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &attrs[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                Some(v)
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                Some(&attrs[val_start..i])
+            }
+        } else {
+            None
+        };
+        if !name.is_empty() {
+            on_attr(name, val);
+        }
+    }
+}
+
+fn decode_basic_html_entities(input: &str) -> Cow<'_, str> {
+    if !input.contains('&') {
+        return Cow::Borrowed(input);
+    }
+    Cow::Owned(
+        input
+            .replace("&amp;", "&")
+            .replace("&#38;", "&")
+            .replace("&#x26;", "&")
+            .replace("&#X26;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'"),
+    )
 }
 
 /// Parse `<meta http-equiv="refresh" content="<delay>; url=<target>">`.
@@ -1451,6 +1655,7 @@ fn strip_matching_quotes(value: &str) -> &str {
 /// - `location.href = '/real-page';`
 /// - `window.location.replace("/real-page");`
 /// - `location.assign("/real-page");`
+/// - `setTimeout(function() { location.replace("/real-page"); }, 0);` (delay `<= 5000ms`)
 fn parse_trivial_js_redirect(script: &str) -> Option<String> {
     let cleaned = strip_js_comments(script);
     let mut body = cleaned.trim();
@@ -1464,8 +1669,9 @@ fn parse_trivial_js_redirect(script: &str) -> Option<String> {
             body = rest.trim();
         }
     }
-    // Unwrap a single trivial IIFE if present.
+    // Unwrap a single trivial IIFE or bounded `setTimeout(..., <= 5000)` if present.
     body = unwrap_trivial_iife(body).trim();
+    body = unwrap_trivial_set_timeout(body).trim();
 
     static JS_REDIRECT_RE: OnceLock<Regex> = OnceLock::new();
     let re = JS_REDIRECT_RE.get_or_init(|| {
@@ -1490,7 +1696,34 @@ fn parse_trivial_js_redirect(script: &str) -> Option<String> {
     Some(target.to_owned())
 }
 
+fn unwrap_trivial_set_timeout(body: &str) -> &str {
+    if !contains_ascii_ci(body.as_bytes(), b"settimeout") {
+        return body;
+    }
+    static SET_TIMEOUT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SET_TIMEOUT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?s)^(?:(?:window|self)\.)?setTimeout\s*\(\s*(?:function\s*\(\s*\)|\(\s*\)\s*=>)\s*\{(.*)\}\s*(?:,\s*(\d+)\s*)?\)\s*;?$",
+        )
+        .expect("valid setTimeout regex")
+    });
+    if let Some(caps) = re.captures(body) {
+        let delay_ok = caps
+            .get(2)
+            .is_none_or(|m| m.as_str().parse::<u64>().is_ok_and(|ms| ms <= 5_000));
+        if delay_ok {
+            if let Some(inner) = caps.get(1) {
+                return inner.as_str();
+            }
+        }
+    }
+    body
+}
+
 fn unwrap_trivial_iife(body: &str) -> &str {
+    if !body.starts_with('(') {
+        return body;
+    }
     static IIFE_RE: OnceLock<Regex> = OnceLock::new();
     let re = IIFE_RE.get_or_init(|| {
         Regex::new(
@@ -1508,7 +1741,10 @@ fn unwrap_trivial_iife(body: &str) -> &str {
 
 /// Remove JS `//` and `/* */` comments while preserving string literals
 /// (so `"https://..."` is never truncated).
-fn strip_js_comments(input: &str) -> String {
+fn strip_js_comments(input: &str) -> Cow<'_, str> {
+    if !input.contains("//") && !input.contains("/*") {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut quote: Option<char> = None;
@@ -1557,7 +1793,7 @@ fn strip_js_comments(input: &str) -> String {
         }
         out.push(ch);
     }
-    out
+    Cow::Owned(out)
 }
 
 fn unescape_js_string(raw: &str) -> String {

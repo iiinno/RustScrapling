@@ -684,11 +684,11 @@ impl Fetcher {
                     )
                     .with_deadline(DEADLINE_TIER_HTTP.to_owned())
                 })??;
-            if origin.as_ref().map(Url::origin) != Some(next.origin()) {
-                current_req.headers.retain(|name, _| {
-                    !name.eq_ignore_ascii_case("authorization")
-                        && !name.eq_ignore_ascii_case("cookie")
-                });
+            if !origin
+                .as_ref()
+                .is_some_and(|orig| rustscrapling_http::is_same_origin(orig, &next))
+            {
+                rustscrapling_http::strip_cross_origin_headers(&mut current_req.headers);
             }
             visited.insert(next_norm);
             current_req.url = next.to_string();
@@ -698,77 +698,9 @@ impl Fetcher {
     }
 
     pub(crate) async fn check_client_redirect_target(&self, next: &Url) -> Result<(), FetchError> {
-        let opts = self.http.options();
-        if opts.block_internal_destinations {
-            return self
-                .http
-                .check_destination(next.as_str())
-                .await
-                .map_err(FetchError::from);
-        }
-        if !opts.safe_redirects {
-            return Ok(());
-        }
-        let raw_host = next.host_str().ok_or_else(|| {
-            FetchError::new(
-                FetchErrorKind::InvalidRequest,
-                "URL has no host",
-                "provide an absolute HTTP(S) URL",
-            )
-        })?;
-        let host = raw_host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let allowed = opts.allowed_internal_hosts.iter().any(|allowed_host| {
-            allowed_host
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(&host)
-        });
-        let refusal = || {
-            FetchError::new(FetchErrorKind::Blocked, "redirect to an internal or private address was refused (follow_redirects=\"safe\")"
-                    , "respect the source access restrictions")
-        };
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            if !allowed && rustscrapling_http::is_internal_address(ip) {
-                return Err(refusal());
-            }
-            return Ok(());
-        }
-        let port = next.port_or_known_default().unwrap_or(443);
-        let addresses: Vec<std::net::SocketAddr> =
-            if let Some(resolver) = &opts.destination_resolver {
-                resolver
-                    .resolve(&host, port)
-                    .await
-                    .map_err(FetchError::from)?
-            } else {
-                tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map_err(|_| {
-                        FetchError::new(
-                            FetchErrorKind::Dns,
-                            format!("could not resolve {host}"),
-                            "check request and network",
-                        )
-                    })?
-                    .collect()
-            };
-        if addresses.is_empty() {
-            return Err(FetchError::new(
-                FetchErrorKind::Dns,
-                format!("could not resolve {host}"),
-                "check request and network",
-            ));
-        }
-        if !allowed
-            && addresses
-                .iter()
-                .any(|addr| rustscrapling_http::is_internal_address(addr.ip()))
-        {
-            return Err(refusal());
-        }
-        Ok(())
+        self.http
+            .check_redirect_destination(next.as_str())
+            .await
+            .map_err(FetchError::from)
     }
 }

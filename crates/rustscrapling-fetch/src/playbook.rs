@@ -153,6 +153,14 @@ impl ResponseSource {
             alternate_id: Some(alternate_id.into()),
         }
     }
+
+    pub fn ssr_hydration(url: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            via: "ssr_hydration".to_owned(),
+            alternate_id: Some(kind.into()),
+        }
+    }
 }
 
 /// Parse all bundled built-in alternate playbooks.

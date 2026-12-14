@@ -244,6 +244,37 @@ impl Fetcher {
         }
     }
 
+    pub(crate) fn try_hydrate_ssr_response(response: &mut FetchResponse) -> bool {
+        if !crate::ssr::has_ssr_markers(&response.body) {
+            return false;
+        }
+        let Ok(source) = ContentInput::from(&*response).decode_source_cow() else {
+            return false;
+        };
+        let Some(hydrated) = crate::ssr::extract_ssr_hydration(&source, &response.final_url) else {
+            return false;
+        };
+        response.body = hydrated.html.into_bytes();
+        response
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+        response.headers.push((
+            "content-type".to_owned(),
+            "text/html; charset=utf-8".to_owned(),
+        ));
+        response.source = Some(ResponseSource::ssr_hydration(
+            response.final_url.clone(),
+            hydrated.kind.as_str(),
+        ));
+        response
+            .captured_json
+            .push(rustscrapling_extract::CapturedJson {
+                url: format!("{}#ssr:{}", response.final_url, hydrated.kind.as_str()),
+                body: hydrated.raw_json,
+            });
+        true
+    }
+
     pub(crate) async fn try_challenge_hook(
         &self,
         req: &HttpRequest,
@@ -434,9 +465,18 @@ impl Fetcher {
                     // usable without a content check.
                     if request.method == "HEAD" {
                         let ms = started.elapsed().as_millis() as u64;
+                        let outcome = if response
+                            .source
+                            .as_ref()
+                            .is_some_and(|s| s.via == "ssr_hydration")
+                        {
+                            "ssr_hydrated"
+                        } else {
+                            "ok"
+                        };
                         tier_attempts.push(TierAttemptTrace {
                             tier: choice,
-                            outcome: "ok".into(),
+                            outcome: outcome.into(),
                             deadline: None,
                             elapsed_ms: ms,
                         });
@@ -461,6 +501,26 @@ impl Fetcher {
                             None
                         };
                         let thin = metrics.is_some_and(|(visible, threshold)| visible < threshold);
+                        // Tier 1.5 SSR hydration fast-path: when an HTTP 2xx HTML
+                        // response looks like a thin JS shell, check embedded SSR
+                        // hydration payloads (`__NEXT_DATA__`, `__NUXT__`,
+                        // `window.__INITIAL_STATE__`, rich JSON-LD) before
+                        // launching a browser.
+                        if thin
+                            && choice == FetchTier::Http
+                            && is_2xx
+                            && Self::try_hydrate_ssr_response(&mut response)
+                        {
+                            tier_attempts.push(TierAttemptTrace {
+                                tier: choice,
+                                outcome: "ssr_hydrated".into(),
+                                deadline: None,
+                                elapsed_ms: ms,
+                            });
+                            self.record_outcome(&request.url, choice, true, ms).await;
+                            response.tier_attempts = tier_attempts;
+                            return Ok(response);
+                        }
                         // Only a thin HTTP page that runs scripts is rendered: a
                         // short static page is what the page is, a thin browser
                         // page too, and no headed window is opened for either.
@@ -529,9 +589,18 @@ impl Fetcher {
                                     .await;
                             }
                         }
+                        let outcome = if response
+                            .source
+                            .as_ref()
+                            .is_some_and(|s| s.via == "ssr_hydration")
+                        {
+                            "ssr_hydrated"
+                        } else {
+                            "ok"
+                        };
                         tier_attempts.push(TierAttemptTrace {
                             tier: choice,
-                            outcome: "ok".into(),
+                            outcome: outcome.into(),
                             deadline: None,
                             elapsed_ms: ms,
                         });
@@ -541,6 +610,26 @@ impl Fetcher {
                         response.tier_attempts = tier_attempts;
                         return Ok(response);
                     };
+                    // Tier 1.5 SSR hydration fast-path for empty JS shells
+                    // (`NeedsRendering`, e.g., `<div id="__next"></div>` with
+                    // embedded `__NEXT_DATA__` / `__NUXT__` / `__INITIAL_STATE__`
+                    // / rich JSON-LD).
+                    if choice == FetchTier::Http
+                        && (200..300).contains(&response.status)
+                        && error.kind == FetchErrorKind::NeedsRendering
+                        && Self::try_hydrate_ssr_response(&mut response)
+                    {
+                        let ms = started.elapsed().as_millis() as u64;
+                        tier_attempts.push(TierAttemptTrace {
+                            tier: choice,
+                            outcome: "ssr_hydrated".into(),
+                            deadline: None,
+                            elapsed_ms: ms,
+                        });
+                        self.record_outcome(&request.url, choice, true, ms).await;
+                        response.tier_attempts = tier_attempts;
+                        return Ok(response);
+                    }
                     if !response.body.is_empty() {
                         let candidate = String::from_utf8_lossy(&response.body).into_owned();
                         if last_html.is_none()
@@ -1017,6 +1106,20 @@ impl Fetcher {
                 response.tier,
                 &response.final_url,
             ) {
+                // Tier 1.5 SSR hydration fast-path: empty JS shells
+                // (`NeedsRendering` / `Empty`) that carry rich embedded SSR
+                // payloads (`__NEXT_DATA__`, `__NUXT__`, `window.__INITIAL_STATE__`,
+                // rich JSON-LD) hydrate directly on the HTTP tier.
+                if tier == FetchTier::Http
+                    && matches!(
+                        error.kind,
+                        FetchErrorKind::NeedsRendering | FetchErrorKind::Empty
+                    )
+                    && Self::try_hydrate_ssr_response(&mut response)
+                {
+                    attach_warnings(&mut response);
+                    return Ok(response);
+                }
                 return Err(error);
             }
             attach_warnings(&mut response);
