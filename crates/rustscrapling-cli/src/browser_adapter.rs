@@ -148,6 +148,7 @@ struct CdpBackendOptions {
 pub struct BrowserLane {
     backend: Arc<dyn BrowserBackend>,
     launched: Vec<Arc<CdpBackend>>,
+    lazy_obscura: Option<Arc<AutoInstallObscuraBackend>>,
     reaper_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
@@ -197,7 +198,9 @@ impl BrowserLane {
 
     /// Build the configured browsers from a structured [`BrowserLaneOptions`] record.
     pub fn open_configured(options: BrowserLaneOptions) -> Option<Arc<Self>> {
-        let lane = lane_sources(options.chrome_path, options.obscura_path, options.endpoint)?;
+        let explicit_engine = options.chrome_path.is_some()
+            || options.obscura_path.is_some()
+            || options.endpoint.is_some();
         let backend_opts = CdpBackendOptions {
             proxy: options.proxy,
             init_script: options.init_script,
@@ -207,6 +210,19 @@ impl BrowserLane {
             limitbreak: options.limitbreak,
             fingerprint: options.fingerprint,
             explicit_timezone: options.explicit_timezone,
+        };
+        let Some(lane) = lane_sources(options.chrome_path, options.obscura_path, options.endpoint)
+        else {
+            if !explicit_engine && crate::install::obscura_auto_install_allowed() {
+                let lazy = Arc::new(AutoInstallObscuraBackend::new(backend_opts));
+                return Some(Arc::new(Self {
+                    backend: Arc::clone(&lazy) as Arc<dyn BrowserBackend>,
+                    launched: Vec::new(),
+                    lazy_obscura: Some(lazy),
+                    reaper_task: std::sync::Mutex::new(None),
+                }));
+            }
+            return None;
         };
         let primary =
             CdpBackend::with_options(lane.primary.clone(), pool_size(), backend_opts.clone());
@@ -227,6 +243,7 @@ impl BrowserLane {
         Some(Arc::new(Self {
             backend,
             launched,
+            lazy_obscura: None,
             reaper_task: std::sync::Mutex::new(None),
         }))
     }
@@ -307,6 +324,9 @@ impl BrowserLane {
         }
         for backend in &self.launched {
             backend.shutdown().await;
+        }
+        if let Some(lazy) = &self.lazy_obscura {
+            lazy.shutdown().await;
         }
     }
 }
@@ -1240,6 +1260,118 @@ impl BrowserBackend for CdpBackend {
     ) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.fetch_with_waf(url, headed, Some(vendor), timeout)
+                .await
+        })
+    }
+}
+
+/// Lazy browser backend that auto-installs Obscura on first browser-tier use
+/// when permitted by policy (Issue #379). Never auto-installs Chrome for Testing.
+struct AutoInstallObscuraBackend {
+    options: CdpBackendOptions,
+    inner: Mutex<Option<Arc<CdpBackend>>>,
+}
+
+impl AutoInstallObscuraBackend {
+    fn new(options: CdpBackendOptions) -> Self {
+        Self {
+            options,
+            inner: Mutex::new(None),
+        }
+    }
+
+    async fn ensure_backend(&self) -> Result<Arc<CdpBackend>, FetchError> {
+        let mut guard = self.inner.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let executable = match rustscrapling_browser::installed::obscura_executable() {
+            Some(exe) => exe,
+            None => crate::install::auto_install_obscura()
+                .await
+                .map_err(|(msg, hint)| {
+                    FetchError::new(FetchErrorKind::BrowserUnavailable, msg, hint)
+                })?,
+        };
+        let backend = CdpBackend::with_options(
+            BrowserSource::Obscura(executable),
+            pool_size(),
+            self.options.clone(),
+        );
+        *guard = Some(Arc::clone(&backend));
+        Ok(backend)
+    }
+
+    async fn shutdown(&self) {
+        let mut guard = self.inner.lock().await;
+        if let Some(backend) = guard.take() {
+            backend.shutdown().await;
+        }
+    }
+}
+
+impl BrowserBackend for AutoInstallObscuraBackend {
+    fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move { self.ensure_backend().await?.fetch(url, headed).await })
+    }
+
+    fn fetch_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: std::time::Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.ensure_backend()
+                .await?
+                .fetch_with_timeout(url, headed, timeout)
+                .await
+        })
+    }
+
+    fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.ensure_backend()
+                .await?
+                .fetch_cloudflare(url, headed)
+                .await
+        })
+    }
+
+    fn fetch_cloudflare_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: std::time::Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.ensure_backend()
+                .await?
+                .fetch_cloudflare_with_timeout(url, headed, timeout)
+                .await
+        })
+    }
+
+    fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.ensure_backend()
+                .await?
+                .fetch_waf(url, headed, vendor)
+                .await
+        })
+    }
+
+    fn fetch_waf_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        vendor: WafVendor,
+        timeout: std::time::Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.ensure_backend()
+                .await?
+                .fetch_waf_with_timeout(url, headed, vendor, timeout)
                 .await
         })
     }

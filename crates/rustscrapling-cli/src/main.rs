@@ -72,6 +72,10 @@ fn run() -> Result<(), String> {
             err.exit();
         }
     };
+    install::set_no_input(cli.no_input);
+    if !matches!(cli.command, Command::Daemon(_) | Command::Mcp(_)) {
+        install::maybe_run_startup_auto_update(cli.no_input, cli.no_auto_update);
+    }
     match cli.command {
         Command::Daemon(args) => daemon::run(args),
         Command::Session(args) => sessions::run_session(args),

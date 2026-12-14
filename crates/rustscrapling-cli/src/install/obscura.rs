@@ -156,7 +156,11 @@ fn is_contained(path: &Path) -> bool {
 
 /// Unpack a `.tar.gz` of plain files and directories, writing at most `limit`
 /// bytes. Links and special files are refused.
-fn extract_tar_gz(archive: &[u8], destination: &Path, limit: u64) -> Result<u64, Failure> {
+pub(super) fn extract_tar_gz(
+    archive: &[u8],
+    destination: &Path,
+    limit: u64,
+) -> Result<u64, Failure> {
     let damaged = |e: std::io::Error| {
         fail(
             "archive",
@@ -372,6 +376,266 @@ pub(super) fn run(args: InstallArgs) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Policy controlling on-demand Obscura auto-installation (Issue #379).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutoInstallPolicy {
+    pub no_input_flag: bool,
+    pub ci_env: Option<String>,
+    pub no_auto_install_env: Option<String>,
+    pub auto_install_env: Option<String>,
+}
+
+impl AutoInstallPolicy {
+    pub(crate) fn from_env(no_input_flag: bool) -> Self {
+        Self {
+            no_input_flag,
+            ci_env: std::env::var("CI").ok(),
+            no_auto_install_env: std::env::var("RUSTSCRAPLING_NO_AUTO_INSTALL").ok(),
+            auto_install_env: std::env::var("RUSTSCRAPLING_AUTO_INSTALL").ok(),
+        }
+    }
+
+    pub(crate) fn is_allowed(&self) -> bool {
+        if self.no_input_flag {
+            return false;
+        }
+        if self
+            .ci_env
+            .as_deref()
+            .is_some_and(super::auto_update::is_truthy)
+        {
+            return false;
+        }
+        if self
+            .no_auto_install_env
+            .as_deref()
+            .is_some_and(super::auto_update::is_truthy)
+        {
+            return false;
+        }
+        if self
+            .auto_install_env
+            .as_deref()
+            .is_some_and(super::auto_update::is_falsy)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Configuration for on-demand Obscura auto-installation (injectable for tests).
+#[derive(Clone, Debug)]
+pub(crate) struct ObscuraAutoInstallConfig {
+    pub browsers_dir: std::path::PathBuf,
+    pub mirror_base_url: Option<String>,
+    /// Optional `SHA256SUMS` URL override for mirror/test releases.
+    /// When `None`, the compile-time pinned SHA-256 and byte size in `PINS` are enforced.
+    pub sums_url: Option<String>,
+    pub policy: AutoInstallPolicy,
+    pub platform: Option<String>,
+}
+
+fn parse_obscura_sha256sums(text: &str, asset: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let digest = parts.next()?;
+        let raw_name = parts.next()?;
+        let name = raw_name.strip_prefix('*').unwrap_or(raw_name);
+        if name != asset {
+            continue;
+        }
+        let digest_lower = digest.to_ascii_lowercase();
+        if digest_lower.len() == 64 && digest_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(digest_lower);
+        }
+    }
+    None
+}
+
+fn place_verified(
+    archive: &[u8],
+    platform: &str,
+    asset: &str,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+    root: &Path,
+    directory: &Path,
+) -> Result<Placed, Failure> {
+    let sha256 = verify(archive, Some(expected_sha256), expected_size)?;
+    let staging = root.join(format!(".rustscrapling-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let result = (|| {
+        std::fs::create_dir_all(&staging).map_err(io_failure)?;
+        let files = if asset.ends_with(".zip") {
+            extract(archive, &staging, MAX_EXTRACTED_BYTES)?
+        } else {
+            extract_tar_gz(archive, &staging, MAX_EXTRACTED_BYTES)?
+        };
+        let executable = staging.join(executable_name(platform));
+        if !executable.is_file() {
+            return Err(fail(
+                "archive",
+                format!("archive does not contain {}", executable_name(platform)),
+                "Nothing was installed",
+            ));
+        }
+        let reported_version = if host_platform() == Some(platform) {
+            Some(smoke(&executable)?)
+        } else {
+            None
+        };
+        if directory.exists() {
+            std::fs::remove_dir_all(directory).map_err(io_failure)?;
+        }
+        std::fs::rename(&staging, directory).map_err(io_failure)?;
+        Ok(Placed {
+            sha256,
+            files,
+            reported_version,
+        })
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+/// Automatically install Obscura on demand when allowed by `config.policy`.
+/// Never touches Chrome for Testing (which remains explicit).
+pub(crate) async fn auto_install_obscura_with_config(
+    config: &ObscuraAutoInstallConfig,
+) -> Result<std::path::PathBuf, Failure> {
+    if !config.policy.is_allowed() {
+        return Err(fail(
+            "browser_unavailable",
+            "Obscura is not installed and automatic installation is disabled (--no-input, CI, or RUSTSCRAPLING_NO_AUTO_INSTALL)",
+            "Run `rustscrapling install obscura` or pass --obscura-path, --chrome-path, or --cdp-url",
+        ));
+    }
+    let platform = match config.platform.as_deref() {
+        Some(p) => p,
+        None => host_platform().ok_or_else(|| {
+            fail(
+                "unsupported",
+                format!(
+                    "Obscura {VERSION} has no build for {}/{}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                "Install Chrome (`rustscrapling install chrome`) or set RUSTSCRAPLING_OBSCURA_PATH",
+            )
+        })?,
+    };
+    let pin = PINS
+        .iter()
+        .find(|p| p.platform == platform)
+        .ok_or_else(|| {
+            fail(
+                "unsupported",
+                format!("unknown Obscura platform {platform}"),
+                "Use linux64, linux-arm64, mac-x64, mac-arm64 or win64",
+            )
+        })?;
+
+    let root = std::path::absolute(&config.browsers_dir).map_err(io_failure)?;
+    let directory = root.join(format!("obscura-{VERSION}-{}", pin.platform));
+    let executable = directory.join(executable_name(pin.platform));
+
+    if executable.is_file()
+        && read_named_record(&root, OBSCURA_RECORD)
+            .is_some_and(|record| record.executable == executable)
+    {
+        return Ok(executable);
+    }
+
+    let base = config
+        .mirror_base_url
+        .as_deref()
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(RELEASES);
+    let url = format!("{base}/v{VERSION}/{}", pin.asset);
+
+    let (expected_sha256, expected_size, checksum_source) = if let Some(sums_url) = &config.sums_url
+    {
+        let sums_bytes = fetch(sums_url, Duration::from_secs(30), 1024 * 1024).await?;
+        let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
+            fail(
+                "parse",
+                "Obscura SHA256SUMS is not valid UTF-8",
+                "Check the Obscura release mirror",
+            )
+        })?;
+        let digest = parse_obscura_sha256sums(&sums_text, pin.asset).ok_or_else(|| {
+            fail(
+                "not_found",
+                format!("Obscura SHA256SUMS has no entry for {}", pin.asset),
+                "Check the Obscura release mirror",
+            )
+        })?;
+        (digest, None, "sha256sums")
+    } else {
+        (pin.sha256.to_owned(), Some(pin.size), "pinned")
+    };
+
+    std::fs::create_dir_all(&root).map_err(io_failure)?;
+    eprintln!("Obscura not found; auto-installing Obscura v{VERSION} from {url}");
+    let archive = fetch(&url, Duration::from_secs(900), MAX_ARCHIVE_BYTES).await?;
+    let placed = place_verified(
+        &archive,
+        pin.platform,
+        pin.asset,
+        &expected_sha256,
+        expected_size,
+        &root,
+        &directory,
+    )?;
+
+    write_record(
+        &root,
+        OBSCURA_RECORD,
+        &InstallRecord {
+            product: "obscura".into(),
+            version: VERSION.into(),
+            platform: pin.platform.into(),
+            url,
+            sha256: placed.sha256,
+            checksum_source: checksum_source.into(),
+            directory,
+            executable: executable.clone(),
+        },
+    )?;
+    eprintln!("Installed Obscura v{VERSION} to {}", executable.display());
+    Ok(executable)
+}
+
+/// Production entry point for on-demand Obscura auto-installation.
+pub(super) async fn auto_install_obscura(no_input: bool) -> Result<std::path::PathBuf, Failure> {
+    let browsers_root = browsers_dir().ok_or_else(|| {
+        fail(
+            "invalid_arguments",
+            "cannot determine the per-user browsers directory",
+            "Set RUSTSCRAPLING_BROWSERS_PATH or run `rustscrapling install obscura --dir <DIR>`",
+        )
+    })?;
+    let mirror = std::env::var("RUSTSCRAPLING_OBSCURA_MIRROR")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let config = ObscuraAutoInstallConfig {
+        browsers_dir: browsers_root,
+        mirror_base_url: mirror,
+        sums_url: None,
+        policy: AutoInstallPolicy::from_env(no_input),
+        platform: None,
+    };
+    auto_install_obscura_with_config(&config).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +810,153 @@ mod tests {
         assert!(kept.contains("9.9.9"), "the working build is kept");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "no staging");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn spawn_mock_obscura_server(
+        routes: std::collections::HashMap<String, Vec<u8>>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = std::sync::Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    /// Criterion 1: Auto-install Obscura when missing succeeds (mock release + SHA256SUMS).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_install_obscura_when_missing_succeeds_with_mock_release_and_sha256sums() {
+        let host = host_platform().expect("supported test host");
+        let pin = PINS.iter().find(|p| p.platform == host).unwrap();
+        let root = scratch("auto-install-ok");
+
+        let archive = files(&[("obscura", b"#!/bin/sh\necho 'obscura 0.2.8'\n")]);
+        let digest: String = Sha256::digest(&archive)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let sums = format!("{digest}  {}\n", pin.asset);
+
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(format!("/v{VERSION}/SHA256SUMS"), sums.into_bytes());
+        routes.insert(format!("/v{VERSION}/{}", pin.asset), archive);
+        let (base_url, hits, server) = spawn_mock_obscura_server(routes).await;
+
+        let config = ObscuraAutoInstallConfig {
+            browsers_dir: root.clone(),
+            mirror_base_url: Some(base_url.clone()),
+            sums_url: Some(format!("{base_url}/v{VERSION}/SHA256SUMS")),
+            policy: AutoInstallPolicy::default(),
+            platform: Some(host.to_owned()),
+        };
+
+        let installed_exe = auto_install_obscura_with_config(&config)
+            .await
+            .unwrap_or_else(|e| panic!("auto-install failed: {}", e.message));
+        assert!(installed_exe.is_file());
+        assert_eq!(smoke(&installed_exe).unwrap(), "obscura 0.2.8");
+        let record = read_named_record(&root, OBSCURA_RECORD).expect("obscura.json written");
+        assert_eq!(record.executable, installed_exe);
+        assert_eq!(record.sha256, digest);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Criterion 2: `--no-input` / CI / opt-out refuses auto-install and returns typed error
+    /// with 0 network requests.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_install_obscura_refused_under_no_input_and_ci_with_typed_error() {
+        let host = host_platform().expect("supported test host");
+        let root = scratch("auto-install-refused");
+        let (base_url, hits, server) =
+            spawn_mock_obscura_server(std::collections::HashMap::new()).await;
+
+        let disallowed_policies = [
+            AutoInstallPolicy {
+                no_input_flag: true,
+                ..Default::default()
+            },
+            AutoInstallPolicy {
+                ci_env: Some("true".to_owned()),
+                ..Default::default()
+            },
+            AutoInstallPolicy {
+                ci_env: Some("1".to_owned()),
+                ..Default::default()
+            },
+            AutoInstallPolicy {
+                no_auto_install_env: Some("1".to_owned()),
+                ..Default::default()
+            },
+            AutoInstallPolicy {
+                auto_install_env: Some("0".to_owned()),
+                ..Default::default()
+            },
+        ];
+
+        for policy in disallowed_policies {
+            let config = ObscuraAutoInstallConfig {
+                browsers_dir: root.clone(),
+                mirror_base_url: Some(base_url.clone()),
+                sums_url: Some(format!("{base_url}/v{VERSION}/SHA256SUMS")),
+                policy,
+                platform: Some(host.to_owned()),
+            };
+            let err = auto_install_obscura_with_config(&config)
+                .await
+                .expect_err("disallowed policy must refuse auto-install");
+            assert_eq!(err.kind, "browser_unavailable");
+            assert!(
+                err.hint.contains("rustscrapling install obscura"),
+                "{}",
+                err.hint
+            );
+        }
+
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "refused auto-install must make 0 network requests"
+        );
+        assert!(read_named_record(&root, OBSCURA_RECORD).is_none());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 }
