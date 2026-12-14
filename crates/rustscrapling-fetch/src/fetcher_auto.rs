@@ -251,6 +251,12 @@ impl Fetcher {
         let Ok(source) = ContentInput::from(&*response).decode_source_cow() else {
             return false;
         };
+        let primary_meta = if crate::ssr::has_academic_citation_markers(source.as_bytes()) {
+            let meta = crate::ssr::extract_primary_source_meta(&source, &response.final_url);
+            meta.has_academic_citation().then_some(meta)
+        } else {
+            None
+        };
         let Some(hydrated) = crate::ssr::extract_ssr_hydration(&source, &response.final_url) else {
             return false;
         };
@@ -272,7 +278,58 @@ impl Fetcher {
                 url: format!("{}#ssr:{}", response.final_url, hydrated.kind.as_str()),
                 body: hydrated.raw_json,
             });
+        if let Some(meta) = primary_meta {
+            if let Ok(body) = serde_json::to_string(&meta) {
+                response
+                    .captured_json
+                    .push(rustscrapling_extract::CapturedJson {
+                        url: format!("{}#primary_source_meta", response.final_url),
+                        body,
+                    });
+            }
+        }
         true
+    }
+
+    pub(crate) fn maybe_attach_primary_source_meta(response: &mut FetchResponse) {
+        if !(200..300).contains(&response.status)
+            || !crate::ssr::has_academic_citation_markers(&response.body)
+        {
+            return;
+        }
+        let tag_url = format!("{}#primary_source_meta", response.final_url);
+        if response.captured_json.iter().any(|c| c.url == tag_url) {
+            return;
+        }
+        let Ok(source) = ContentInput::from(&*response).decode_source_cow() else {
+            return;
+        };
+        let meta = crate::ssr::extract_primary_source_meta(&source, &response.final_url);
+        if meta.has_academic_citation() {
+            if let Ok(body) = serde_json::to_string(&meta) {
+                response
+                    .captured_json
+                    .push(rustscrapling_extract::CapturedJson { url: tag_url, body });
+            }
+        }
+    }
+
+    pub(crate) fn mark_direct_markdown_source(response: &mut FetchResponse) {
+        if response.source.is_some() {
+            return;
+        }
+        let kind = if rustscrapling_http::has_markdown_content_type(&response.headers) {
+            "text_markdown"
+        } else if let Some(src) = rustscrapling_http::llms_txt_source_for_url(&response.final_url) {
+            src.as_str()
+        } else {
+            "text_plain_markdown"
+        };
+        response.source = Some(ResponseSource {
+            url: response.final_url.clone(),
+            via: "markdown_negotiation".to_owned(),
+            alternate_id: Some(kind.to_owned()),
+        });
     }
 
     pub(crate) async fn try_challenge_hook(
@@ -481,6 +538,7 @@ impl Fetcher {
                             elapsed_ms: ms,
                         });
                         if (200..300).contains(&response.status) {
+                            Self::maybe_attach_primary_source_meta(&mut response);
                             self.record_outcome(&request.url, choice, true, ms).await;
                         }
                         response.tier_attempts = tier_attempts;
@@ -495,6 +553,31 @@ impl Fetcher {
                     ) else {
                         let ms = started.elapsed().as_millis() as u64;
                         let is_2xx = (200..300).contains(&response.status);
+                        // Direct Markdown pass-through: `text/markdown`,
+                        // `text/x-markdown`, and `text/plain` Markdown-for-Agents
+                        // endpoints (`/llms.txt`, `.md`, Mintlify/Cloudflare)
+                        // resolve directly on Tier 1 HTTP without HTML stripping
+                        // or browser escalation.
+                        if is_2xx
+                            && choice == FetchTier::Http
+                            && content::is_direct_markdown_response(
+                                response.status,
+                                &response.headers,
+                                &response.body,
+                                &response.final_url,
+                            )
+                        {
+                            Self::mark_direct_markdown_source(&mut response);
+                            tier_attempts.push(TierAttemptTrace {
+                                tier: choice,
+                                outcome: "markdown_direct".into(),
+                                deadline: None,
+                                elapsed_ms: ms,
+                            });
+                            self.record_outcome(&request.url, choice, true, ms).await;
+                            response.tier_attempts = tier_attempts;
+                            return Ok(response);
+                        }
                         let metrics = if is_2xx && self.options.detect_blocks {
                             content_metrics(&response.headers, &response.body, &response.final_url)
                         } else {
@@ -605,6 +688,7 @@ impl Fetcher {
                             elapsed_ms: ms,
                         });
                         if (200..300).contains(&response.status) {
+                            Self::maybe_attach_primary_source_meta(&mut response);
                             self.record_outcome(&request.url, choice, true, ms).await;
                         }
                         response.tier_attempts = tier_attempts;
@@ -1085,6 +1169,17 @@ impl Fetcher {
         // A HEAD response has no body by definition; every other 2xx candidate
         // must carry content the caller can actually use.
         if req.method != "HEAD" && (200..300).contains(&response.status) {
+            if tier == FetchTier::Http
+                && content::is_direct_markdown_response(
+                    response.status,
+                    &response.headers,
+                    &response.body,
+                    &response.final_url,
+                )
+            {
+                Self::mark_direct_markdown_source(&mut response);
+                return Ok(response);
+            }
             if let Ok(decoded) = ContentInput::from(&response).decode_source() {
                 if let Some(fs) =
                     frameset::fetch_frameset_html(&self.http, &decoded, &response.final_url).await
@@ -1108,7 +1203,8 @@ impl Fetcher {
             ) {
                 // Tier 1.5 SSR hydration fast-path: empty JS shells
                 // (`NeedsRendering` / `Empty`) that carry rich embedded SSR
-                // payloads (`__NEXT_DATA__`, `__NUXT__`, `window.__INITIAL_STATE__`,
+                // payloads (`__NEXT_DATA__`, `__next_f`, `__remixContext`,
+                // `__sveltekit_`, `__NUXT__`, `window.__INITIAL_STATE__`,
                 // rich JSON-LD) hydrate directly on the HTTP tier.
                 if tier == FetchTier::Http
                     && matches!(
@@ -1121,6 +1217,9 @@ impl Fetcher {
                     return Ok(response);
                 }
                 return Err(error);
+            }
+            if tier == FetchTier::Http {
+                Self::maybe_attach_primary_source_meta(&mut response);
             }
             attach_warnings(&mut response);
         }

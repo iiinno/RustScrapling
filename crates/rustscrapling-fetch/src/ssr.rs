@@ -21,13 +21,24 @@ pub const MAX_SSR_JSON_DEPTH: usize = 32;
 pub const MAX_SSR_TEXT_BLOCKS: usize = 256;
 /// Maximum raw JSON bytes retained in `FetchResponse::captured_json`.
 pub const MAX_SSR_CAPTURED_JSON_BYTES: usize = 512 * 1024;
+/// Maximum number of `self.__next_f.push([1, "..."])` calls accumulated per page.
+pub const MAX_RSC_PUSH_CALLS: usize = 512;
+/// Maximum total unescaped bytes accumulated across RSC flight payloads (2 MiB).
+pub const MAX_RSC_FLIGHT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of flight stream records processed per page.
+pub const MAX_RSC_LINES: usize = 2048;
+/// Maximum `<head>` byte window scanned for academic primary-source metadata (128 KiB).
+pub const MAX_PRIMARY_META_HEAD_BYTES: usize = 128 * 1024;
 
 /// Embedded SSR hydration payload format detected on the HTTP tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SsrPayloadKind {
     NextData,
+    NextFlight,
     NuxtData,
+    RemixContext,
+    SvelteKitData,
     InitialState,
     JsonLd,
 }
@@ -36,7 +47,10 @@ impl SsrPayloadKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NextData => "next_data",
+            Self::NextFlight => "next_flight",
             Self::NuxtData => "nuxt_data",
+            Self::RemixContext => "remix_context",
+            Self::SvelteKitData => "sveltekit_data",
             Self::InitialState => "initial_state",
             Self::JsonLd => "json_ld",
         }
@@ -44,11 +58,89 @@ impl SsrPayloadKind {
 
     fn priority(self) -> u8 {
         match self {
-            Self::NextData => 4,
+            Self::NextData => 5,
+            Self::NextFlight => 5,
+            Self::RemixContext => 4,
+            Self::SvelteKitData => 4,
             Self::NuxtData => 3,
             Self::InitialState => 2,
             Self::JsonLd => 1,
         }
+    }
+}
+
+/// Alternate machine-readable link discovered in the HTML `<head>`
+/// (e.g. `text/markdown`, `application/rss+xml`, `application/atom+xml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlternateLink {
+    pub href: String,
+    pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Structured academic and researcher primary-source metadata extracted from
+/// HTML `<head>` `<meta>` citation / Dublin Core tags and `<link>` canonical /
+/// alternate elements in a single zero-DOM head-window pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimarySourceMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arxiv_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dc_identifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_links: Vec<AlternateLink>,
+}
+
+impl PrimarySourceMeta {
+    /// Returns `true` when no primary-source metadata fields were discovered.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.authors.is_empty()
+            && self.doi.is_none()
+            && self.arxiv_id.is_none()
+            && self.publication_date.is_none()
+            && self.pdf_url.is_none()
+            && self.journal_title.is_none()
+            && self.dc_title.is_none()
+            && self.dc_identifiers.is_empty()
+            && self.canonical_url.is_none()
+            && self.markdown_url.is_none()
+            && self.alternate_links.is_empty()
+    }
+
+    /// Best available title (`citation_title` preferred over `DC.title`).
+    pub fn effective_title(&self) -> Option<&str> {
+        self.title.as_deref().or(self.dc_title.as_deref())
+    }
+
+    /// Returns `true` when structured academic / scholarly citation metadata
+    /// (DOI, arXiv ID, PDF link, journal, or citation title + authors) is present.
+    pub fn has_academic_citation(&self) -> bool {
+        self.doi.is_some()
+            || self.arxiv_id.is_some()
+            || self.pdf_url.is_some()
+            || self.journal_title.is_some()
+            || (self.title.is_some() && !self.authors.is_empty())
+            || (self.dc_title.is_some() && !self.dc_identifiers.is_empty())
     }
 }
 
@@ -65,8 +157,9 @@ pub struct SsrHydrationResult {
 }
 
 /// Fast zero-allocation single-pass pre-filter checking whether `bytes`
-/// contains any known SSR hydration marker (`__NEXT_DATA__`, `__NUXT*`,
-/// `__INITIAL_STATE__`, `__PRELOADED_STATE__`, `__APOLLO_STATE__`, `ld+json`).
+/// contains any known SSR hydration marker (`__NEXT_DATA__`, `__next_f`,
+/// `__NUXT*`, `__remixContext`, `__sveltekit_`, `__INITIAL_STATE__`,
+/// `__PRELOADED_STATE__`, `__APOLLO_STATE__`, `ld+json`).
 ///
 /// Anchors on rare delimiter bytes (`_` and `+`) so clean HTML prose skips at
 /// multi-GB/s without scanning common letters.
@@ -83,7 +176,10 @@ pub fn has_ssr_markers(bytes: &[u8]) -> bool {
             if bytes.get(i + 1) == Some(&b'_') {
                 let rest = &bytes[i..];
                 if starts_with_ascii_ci(rest, b"__next_data__")
+                    || starts_with_ascii_ci(rest, b"__next_f")
                     || starts_with_ascii_ci(rest, b"__nuxt")
+                    || starts_with_ascii_ci(rest, b"__remixcontext")
+                    || starts_with_ascii_ci(rest, b"__sveltekit_")
                     || starts_with_ascii_ci(rest, b"__initial_state__")
                     || starts_with_ascii_ci(rest, b"__preloaded_state__")
                     || starts_with_ascii_ci(rest, b"__apollo_state__")
@@ -102,9 +198,62 @@ pub fn has_ssr_markers(bytes: &[u8]) -> bool {
     false
 }
 
+/// Fast zero-allocation rare-byte pre-filter specifically for Next.js App Router
+/// React Server Components streaming flight payloads (`__next_f`).
+#[inline]
+pub fn has_rsc_flight_markers(bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'_') else {
+            return false;
+        };
+        let i = pos + rel;
+        if bytes.get(i + 1) == Some(&b'_') && starts_with_ascii_ci(&bytes[i..], b"__next_f") {
+            return true;
+        }
+        pos = i + 1;
+    }
+    false
+}
+
+/// Extract substantive page content from Next.js App Router React Server
+/// Components streaming flight payloads (`self.__next_f.push([1,"..."])`).
+///
+/// Uses a zero-allocation rare-byte pre-filter (`__next_f`) and strict DoS
+/// bounds (`MAX_RSC_PUSH_CALLS`, `MAX_RSC_FLIGHT_BYTES`, `MAX_RSC_LINES`,
+/// `MAX_SSR_JSON_DEPTH`, `MAX_SSR_TEXT_BLOCKS`).
+pub fn extract_rsc_flight(html: &str, page_url: &str) -> Option<SsrHydrationResult> {
+    if !has_rsc_flight_markers(html.as_bytes()) {
+        return None;
+    }
+    let mut stream = String::new();
+    let mut push_count = 0usize;
+    for script in iter_script_elements(html) {
+        if script.body.is_empty()
+            || script.body.len() > MAX_SSR_SCRIPT_BYTES
+            || script.has_src
+            || !is_js_script_type(script.script_type.unwrap_or("").trim())
+        {
+            continue;
+        }
+        if has_rsc_flight_markers(script.body.as_bytes()) {
+            collect_rsc_flight_chunks(script.body, &mut stream, &mut push_count);
+            if push_count >= MAX_RSC_PUSH_CALLS || stream.len() >= MAX_RSC_FLIGHT_BYTES {
+                break;
+            }
+        }
+    }
+    if stream.is_empty() {
+        return None;
+    }
+    build_rsc_hydration_result(&stream, page_url)
+}
+
 /// Extract substantive page content from embedded SSR hydration payloads
-/// (`__NEXT_DATA__`, `__NUXT__` / `__NUXT_DATA__`, `window.__INITIAL_STATE__`,
-/// `window.__PRELOADED_STATE__`, `window.__APOLLO_STATE__`, and `application/ld+json`).
+/// (`__NEXT_DATA__`, Next.js App Router `self.__next_f.push([1,"..."])`,
+/// `__NUXT__` / `__NUXT_DATA__`, Remix `window.__remixContext`, SvelteKit
+/// `__sveltekit_`, `window.__INITIAL_STATE__`, `window.__PRELOADED_STATE__`,
+/// `window.__APOLLO_STATE__`, and `application/ld+json`).
 ///
 /// Returns `None` when no SSR marker is present, JSON parsing fails, or the
 /// extracted prose does not meet the calibrated usefulness threshold (ensuring
@@ -117,6 +266,8 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
 
     let mut best: Option<SsrHydrationResult> = None;
     let mut json_ld_values: Vec<(Value, &str)> = Vec::new();
+    let mut rsc_stream = String::new();
+    let mut rsc_push_count = 0usize;
 
     for script in iter_script_elements(html) {
         if script.body.is_empty() || script.body.len() > MAX_SSR_SCRIPT_BYTES {
@@ -160,14 +311,28 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
             continue;
         }
 
-        // 4. Inline JS state assignments (`window.__NUXT__`, `window.__INITIAL_STATE__`,
+        // 4. Inline JS state assignments (`self.__next_f.push`, `window.__remixContext`,
+        //    `__sveltekit_`, `window.__NUXT__`, `window.__INITIAL_STATE__`,
         //    `window.__PRELOADED_STATE__`, `window.__APOLLO_STATE__`)
         if !script.has_src && is_js_script_type(ty) {
+            if rsc_push_count < MAX_RSC_PUSH_CALLS
+                && rsc_stream.len() < MAX_RSC_FLIGHT_BYTES
+                && has_rsc_flight_markers(script.body.as_bytes())
+            {
+                collect_rsc_flight_chunks(script.body, &mut rsc_stream, &mut rsc_push_count);
+            }
             if let Some((kind, raw_json, value)) = extract_inline_state_json(script.body) {
                 if let Some(candidate) = build_hydration_result(kind, &value, &raw_json, page_url) {
                     maybe_replace_best(&mut best, candidate);
                 }
             }
+        }
+    }
+
+    // Evaluate accumulated Next.js App Router RSC flight stream.
+    if !rsc_stream.is_empty() {
+        if let Some(candidate) = build_rsc_hydration_result(&rsc_stream, page_url) {
+            maybe_replace_best(&mut best, candidate);
         }
     }
 
@@ -378,11 +543,12 @@ fn is_js_script_type(ty: &str) -> bool {
         || ty.eq_ignore_ascii_case("module")
 }
 
-/// Extract a JSON object/array assigned to `window.__NUXT__`,
-/// `window.__INITIAL_STATE__`, `window.__PRELOADED_STATE__`, or
-/// `window.__APOLLO_STATE__`.
+/// Extract a JSON object/array assigned to `window.__remixContext`,
+/// `__sveltekit_*`, `window.__NUXT__`, `window.__INITIAL_STATE__`,
+/// `window.__PRELOADED_STATE__`, or `window.__APOLLO_STATE__`.
 fn extract_inline_state_json(script: &str) -> Option<(SsrPayloadKind, String, Value)> {
     const MARKERS: &[(&[u8], SsrPayloadKind)] = &[
+        (b"__remixcontext", SsrPayloadKind::RemixContext),
         (b"__nuxt__", SsrPayloadKind::NuxtData),
         (b"__initial_state__", SsrPayloadKind::InitialState),
         (b"__preloaded_state__", SsrPayloadKind::InitialState),
@@ -405,7 +571,10 @@ fn extract_inline_state_json(script: &str) -> Option<(SsrPayloadKind, String, Va
         if let Some(after_parse) = rhs.strip_prefix("JSON.parse") {
             let after_parse = after_parse.trim_start();
             if let Some(after_lparen) = after_parse.strip_prefix('(') {
-                if let Some(unescaped) = extract_js_string_literal(after_lparen.trim_start()) {
+                if let Some((unescaped, _)) = extract_js_string_literal_bounded(
+                    after_lparen.trim_start(),
+                    MAX_SSR_SCRIPT_BYTES,
+                ) {
                     if let Ok(value) = serde_json::from_str::<Value>(&unescaped) {
                         return Some((kind, unescaped, value));
                     }
@@ -424,7 +593,148 @@ fn extract_inline_state_json(script: &str) -> Option<(SsrPayloadKind, String, Va
         }
     }
 
+    // SvelteKit inline hydration (`__sveltekit_<hash>` + `const data = [...]` or direct JSON).
+    if contains_ascii_ci(bytes, b"__sveltekit_") {
+        if let Some((raw_json, value)) = extract_sveltekit_json(script) {
+            return Some((SsrPayloadKind::SvelteKitData, raw_json, value));
+        }
+    }
+
     None
+}
+
+/// Extract embedded hydration JSON from a SvelteKit inline bootstrap script
+/// containing `__sveltekit_`.
+fn extract_sveltekit_json(script: &str) -> Option<(String, Value)> {
+    let bytes = script.as_bytes();
+    // 1. Look for `const data = [...]`, `let data = [...]`, `var data = [...]`,
+    //    or `data: [...]` inside SvelteKit's bootstrap block.
+    let mut search_pos = 0usize;
+    while search_pos < bytes.len() {
+        let Some(rel) = find_ascii_ci(&bytes[search_pos..], b"data") else {
+            break;
+        };
+        let idx = search_pos + rel;
+        let prev_ok = idx == 0
+            || !bytes[idx - 1].is_ascii_alphanumeric()
+                && bytes[idx - 1] != b'_'
+                && bytes[idx - 1] != b'$';
+        let after = &script[idx + 4..];
+        let trimmed = after.trim_start();
+        if prev_ok {
+            let rhs_opt = trimmed
+                .strip_prefix('=')
+                .filter(|r| !r.starts_with('='))
+                .or_else(|| trimmed.strip_prefix(':'));
+            if let Some(rhs_raw) = rhs_opt {
+                let rhs = rhs_raw.trim_start();
+                if rhs.starts_with('[') || rhs.starts_with('{') {
+                    if let Some(slice) = slice_balanced_json(rhs) {
+                        if let Ok(value) = parse_json_lenient_js(slice) {
+                            return Some((slice.to_owned(), value));
+                        }
+                    }
+                }
+            }
+        }
+        search_pos = idx + 4;
+    }
+
+    // 2. Fallback: direct assignment `__sveltekit_<ident> = {...}` or `JSON.parse(...)`.
+    if let Some(idx) = find_ascii_ci(bytes, b"__sveltekit_") {
+        let mut i = idx + b"__sveltekit_".len();
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if let Some(after_eq) = script[i..].trim_start().strip_prefix('=') {
+            let rhs = after_eq.trim_start();
+            if let Some(after_parse) = rhs.strip_prefix("JSON.parse") {
+                if let Some(after_lparen) = after_parse.trim_start().strip_prefix('(') {
+                    if let Some((unescaped, _)) = extract_js_string_literal_bounded(
+                        after_lparen.trim_start(),
+                        MAX_SSR_SCRIPT_BYTES,
+                    ) {
+                        if let Ok(value) = serde_json::from_str::<Value>(&unescaped) {
+                            return Some((unescaped, value));
+                        }
+                    }
+                }
+            } else if rhs.starts_with('{') || rhs.starts_with('[') {
+                if let Some(slice) = slice_balanced_json(rhs) {
+                    if let Ok(value) = parse_json_lenient_js(slice) {
+                        return Some((slice.to_owned(), value));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Parse JSON, tolerating JS `void 0` / `undefined` values commonly emitted by
+/// SvelteKit serializers outside string literals.
+fn parse_json_lenient_js(slice: &str) -> Result<Value, serde_json::Error> {
+    match serde_json::from_str::<Value>(slice) {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            if !slice.contains("void 0") && !slice.contains("undefined") {
+                return Err(first_err);
+            }
+            let normalized = replace_js_undefined_outside_strings(slice);
+            serde_json::from_str::<Value>(&normalized)
+        }
+    }
+}
+
+fn replace_js_undefined_outside_strings(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"void 0")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes.get(i + 6).is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            out.push_str("null");
+            i += 6;
+            continue;
+        }
+        if bytes[i..].starts_with(b"undefined")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes.get(i + 9).is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            out.push_str("null");
+            i += 9;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Slice a balanced JSON object `{...}` or array `[...]` starting at byte 0 of `input`,
@@ -470,17 +780,23 @@ fn slice_balanced_json(input: &str) -> Option<&str> {
     None
 }
 
-/// Extract and unescape a single- or double-quoted JS string literal at the start of `input`.
-fn extract_js_string_literal(input: &str) -> Option<String> {
-    let mut chars = input.chars();
-    let quote = chars.next()?;
+/// Extract and unescape a single- or double-quoted JS string literal at the
+/// start of `input`, stopping early if output exceeds `max_bytes` (DoS guard).
+/// Returns `(decoded_string, bytes_consumed)`.
+fn extract_js_string_literal_bounded(input: &str, max_bytes: usize) -> Option<(String, usize)> {
+    let mut chars = input.char_indices();
+    let (_, quote) = chars.next()?;
     if quote != '"' && quote != '\'' {
         return None;
     }
     let mut out = String::new();
-    while let Some(ch) = chars.next() {
+    while let Some((idx, ch)) = chars.next() {
+        if out.len() > max_bytes {
+            return None;
+        }
         if ch == '\\' {
-            match chars.next()? {
+            let (_, esc) = chars.next()?;
+            match esc {
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
@@ -491,7 +807,7 @@ fn extract_js_string_literal(input: &str) -> Option<String> {
                 'u' => {
                     let mut hex = String::with_capacity(4);
                     for _ in 0..4 {
-                        hex.push(chars.next()?);
+                        hex.push(chars.next()?.1);
                     }
                     if let Ok(code) = u32::from_str_radix(&hex, 16) {
                         if let Some(decoded) = char::from_u32(code) {
@@ -502,12 +818,302 @@ fn extract_js_string_literal(input: &str) -> Option<String> {
                 other => out.push(other),
             }
         } else if ch == quote {
-            return Some(out);
+            return Some((out, idx + ch.len_utf8()));
         } else {
             out.push(ch);
         }
     }
     None
+}
+
+/// Collect unescaped React Server Components flight stream chunks from
+/// `self.__next_f.push([1,"..."])` calls within `script_body`, enforcing strict
+/// DoS bounds (`MAX_RSC_PUSH_CALLS`, `MAX_RSC_FLIGHT_BYTES`).
+fn collect_rsc_flight_chunks(script_body: &str, out: &mut String, push_count: &mut usize) {
+    let bytes = script_body.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && *push_count < MAX_RSC_PUSH_CALLS && out.len() < MAX_RSC_FLIGHT_BYTES
+    {
+        let Some(rel) = find_ascii_ci(&bytes[pos..], b"__next_f") else {
+            break;
+        };
+        let after_marker = pos + rel + b"__next_f".len();
+        let search_end = (after_marker + 64).min(bytes.len());
+        let Some(push_rel) = find_ascii_ci(&bytes[after_marker..search_end], b".push") else {
+            pos = after_marker;
+            continue;
+        };
+        let mut cursor = after_marker + push_rel + b".push".len();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'(') {
+            pos = cursor;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'[') {
+            pos = cursor;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        // Only channel `1` carries RSC flight data chunks (`[1, "..."]`).
+        if bytes.get(cursor) != Some(&b'1') {
+            pos = cursor;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b',') {
+            pos = cursor;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let remaining_cap = MAX_RSC_FLIGHT_BYTES.saturating_sub(out.len());
+        if let Some((chunk, consumed)) =
+            extract_js_string_literal_bounded(&script_body[cursor..], remaining_cap)
+        {
+            out.push_str(&chunk);
+            *push_count += 1;
+            pos = cursor + consumed;
+        } else {
+            pos = cursor.saturating_add(1);
+        }
+    }
+}
+
+fn build_rsc_hydration_result(stream: &str, page_url: &str) -> Option<SsrHydrationResult> {
+    let mut acc = ExtractedBlocks::new();
+    let mut captured_values: Vec<Value> = Vec::new();
+    parse_rsc_flight_stream(stream, &mut acc, &mut captured_values);
+
+    let raw_json = if captured_values.is_empty() {
+        serde_json::json!({
+            "kind": "next_flight",
+            "title": acc.title,
+            "blocks": acc.blocks,
+        })
+        .to_string()
+    } else if captured_values.len() == 1 {
+        serde_json::to_string(&captured_values[0]).unwrap_or_default()
+    } else {
+        serde_json::to_string(&captured_values).unwrap_or_default()
+    };
+
+    finalize_hydration_result(SsrPayloadKind::NextFlight, acc, &raw_json, page_url)
+}
+
+fn parse_rsc_flight_stream(
+    stream: &str,
+    acc: &mut ExtractedBlocks,
+    captured_values: &mut Vec<Value>,
+) {
+    let bytes = stream.as_bytes();
+    let mut pos = 0usize;
+    let mut records = 0usize;
+
+    while pos < bytes.len() && records < MAX_RSC_LINES && acc.blocks.len() < MAX_SSR_TEXT_BLOCKS {
+        while pos < bytes.len() && matches!(bytes[pos], b'\n' | b'\r' | b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        records += 1;
+
+        // Check for `<hex_id>:` prefix within the first 16 bytes of the record.
+        let colon_limit = (pos + 16).min(bytes.len());
+        let colon_pos = bytes[pos..colon_limit]
+            .iter()
+            .position(|&b| b == b':')
+            .map(|rel| pos + rel);
+
+        let payload_start = if let Some(cpos) = colon_pos {
+            if cpos > pos && bytes[pos..cpos].iter().all(|b| b.is_ascii_hexdigit()) {
+                cpos + 1
+            } else {
+                pos
+            }
+        } else {
+            pos
+        };
+
+        if payload_start >= bytes.len() {
+            break;
+        }
+
+        match bytes[payload_start] {
+            // Raw UTF-8 text chunk: `<id>:T<hex_len>,<payload>`
+            b'T' => {
+                let len_start = payload_start + 1;
+                let comma_limit = (len_start + 16).min(bytes.len());
+                if let Some(comma_rel) = bytes[len_start..comma_limit]
+                    .iter()
+                    .position(|&b| b == b',')
+                {
+                    let hex_str = &stream[len_start..len_start + comma_rel];
+                    let text_start = len_start + comma_rel + 1;
+                    if let Ok(byte_len) = usize::from_str_radix(hex_str, 16) {
+                        let mut text_end = text_start.saturating_add(byte_len).min(bytes.len());
+                        while text_end > text_start && !stream.is_char_boundary(text_end) {
+                            text_end -= 1;
+                        }
+                        if text_end > text_start {
+                            acc.push_block(&stream[text_start..text_end], true);
+                        }
+                        pos = text_end;
+                        continue;
+                    }
+                }
+                pos = skip_to_next_newline(bytes, payload_start);
+            }
+            // Client module imports, preload hints, errors, debug rows -> skip.
+            b'I' | b'H' | b'E' | b'D' | b'W' | b'S' | b'M' => {
+                pos = skip_to_next_newline(bytes, payload_start);
+            }
+            // JSON payload (React element tree or serialized props/data).
+            b'[' | b'{' | b'"' => {
+                let line_end = bytes[payload_start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len(), |rel| payload_start + rel);
+                let line = stream[payload_start..line_end].trim_end_matches('\r');
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    walk_rsc_value(&value, None, 0, acc);
+                    if captured_values.len() < 64 {
+                        captured_values.push(value);
+                    }
+                }
+                pos = (line_end + 1).min(bytes.len());
+            }
+            _ => {
+                pos = skip_to_next_newline(bytes, payload_start);
+            }
+        }
+    }
+}
+
+#[inline]
+fn skip_to_next_newline(bytes: &[u8], start: usize) -> usize {
+    match bytes[start..].iter().position(|&b| b == b'\n') {
+        Some(rel) => start + rel + 1,
+        None => bytes.len(),
+    }
+}
+
+fn is_rsc_skip_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "script"
+            | "style"
+            | "svg"
+            | "path"
+            | "link"
+            | "meta"
+            | "noscript"
+            | "template"
+            | "iframe"
+            | "head"
+    )
+}
+
+fn is_rsc_reference_token(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('$') {
+        return false;
+    }
+    trimmed.len() <= 32 && !trimmed.contains(' ')
+}
+
+fn walk_rsc_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut ExtractedBlocks) {
+    if depth > MAX_SSR_JSON_DEPTH || acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if is_rsc_reference_token(s) {
+                return;
+            }
+            if let Some(k) = key {
+                if is_noise_key(k) {
+                    return;
+                }
+                if is_title_key(k) {
+                    acc.consider_title(s);
+                    return;
+                }
+                let preferred = k.eq_ignore_ascii_case("children")
+                    || k.eq_ignore_ascii_case("__html")
+                    || is_content_key(k);
+                acc.push_block(s, preferred);
+            } else {
+                acc.push_block(s, false);
+            }
+        }
+        Value::Array(items) => {
+            // React Flight element tuple: `["$", tag, key, props]`
+            if items.len() == 4 && items[0].as_str() == Some("$") {
+                let tag = items[1].as_str().unwrap_or("");
+                if is_rsc_skip_tag(tag) {
+                    return;
+                }
+                if let Value::Object(props) = &items[3] {
+                    if tag.eq_ignore_ascii_case("h1") || tag.eq_ignore_ascii_case("title") {
+                        if let Some(Value::String(s)) = props.get("children") {
+                            if !is_rsc_reference_token(s) {
+                                acc.consider_title(s);
+                            }
+                        }
+                    }
+                    if let Some(Value::Object(inner)) = props.get("dangerouslySetInnerHTML") {
+                        if let Some(Value::String(raw_html)) = inner.get("__html") {
+                            acc.push_block(raw_html, true);
+                        }
+                    }
+                }
+                walk_rsc_value(&items[3], None, depth + 1, acc);
+                return;
+            }
+            for item in items {
+                walk_rsc_value(item, key, depth + 1, acc);
+                if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+                    break;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if is_title_key(k) {
+                    if let Value::String(s) = v {
+                        if !is_rsc_reference_token(s) {
+                            acc.consider_title(s);
+                        }
+                    }
+                }
+            }
+            for (k, v) in map {
+                if is_noise_key(k) || k.eq_ignore_ascii_case("dangerouslySetInnerHTML") {
+                    continue;
+                }
+                walk_rsc_value(v, Some(k), depth + 1, acc);
+                if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+                    break;
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 struct ExtractedBlocks {
@@ -564,11 +1170,17 @@ fn build_hydration_result(
 ) -> Option<SsrHydrationResult> {
     let mut acc = ExtractedBlocks::new();
 
-    // For Next.js, focus on `props.pageProps` first if present so page content
-    // appears ahead of layout/config metadata.
+    // Focus framework-specific content roots first so article prose appears
+    // ahead of layout/config metadata.
     if kind == SsrPayloadKind::NextData {
         if let Some(page_props) = value.get("props").and_then(|p| p.get("pageProps")) {
             walk_value(page_props, None, 0, &mut acc);
+        } else {
+            walk_value(value, None, 0, &mut acc);
+        }
+    } else if kind == SsrPayloadKind::RemixContext {
+        if let Some(loader_data) = value.get("state").and_then(|s| s.get("loaderData")) {
+            walk_value(loader_data, None, 0, &mut acc);
         } else {
             walk_value(value, None, 0, &mut acc);
         }
@@ -576,6 +1188,15 @@ fn build_hydration_result(
         walk_value(value, None, 0, &mut acc);
     }
 
+    finalize_hydration_result(kind, acc, raw_json, page_url)
+}
+
+fn finalize_hydration_result(
+    kind: SsrPayloadKind,
+    acc: ExtractedBlocks,
+    raw_json: &str,
+    page_url: &str,
+) -> Option<SsrHydrationResult> {
     if acc.blocks.is_empty() {
         return None;
     }
@@ -639,6 +1260,455 @@ fn build_hydration_result(
         text_score,
         blocks: acc.blocks.len(),
     })
+}
+
+/// Fast zero-allocation head-window pre-filter checking whether an HTML byte
+/// buffer contains academic citation or Dublin Core `<meta>` markers
+/// (`citation_` or `dc.`).
+#[inline]
+pub fn has_academic_citation_markers(bytes: &[u8]) -> bool {
+    let head = head_window_bytes(bytes);
+    let mut pos = 0usize;
+    while pos < head.len() {
+        let Some(rel) = head[pos..].iter().position(|&b| b == b'_' || b == b'.') else {
+            return false;
+        };
+        let i = pos + rel;
+        if head[i] == b'_' {
+            if i >= 8 && head[i - 8..=i].eq_ignore_ascii_case(b"citation_") {
+                return true;
+            }
+        } else if i >= 2 && head[i - 2..=i].eq_ignore_ascii_case(b"dc.") {
+            let prev_ok = i == 2
+                || matches!(
+                    head[i - 3],
+                    b'"' | b'\'' | b'=' | b' ' | b'\t' | b'\n' | b'\r'
+                );
+            if prev_ok {
+                return true;
+            }
+        }
+        pos = i + 1;
+    }
+    false
+}
+
+/// Slice the bounded `<head>` window (up to `MAX_PRIMARY_META_HEAD_BYTES`,
+/// stopping at `</head` when present).
+#[inline]
+fn head_window_bytes(bytes: &[u8]) -> &[u8] {
+    let capped = &bytes[..bytes.len().min(MAX_PRIMARY_META_HEAD_BYTES)];
+    if let Some(end) = find_ascii_ci(capped, b"</head") {
+        &capped[..end]
+    } else {
+        capped
+    }
+}
+
+/// Extract structured academic / researcher primary-source metadata from HTML
+/// `<head>` `<meta>` citation & Dublin Core tags (`citation_title`,
+/// `citation_author`, `citation_doi`, `citation_arxiv_id`,
+/// `citation_publication_date`, `citation_pdf_url`, `citation_journal_title`,
+/// `DC.title`, `DC.identifier`) and `<link>` canonical / alternate
+/// (`text/markdown`, `application/rss+xml`, `application/atom+xml`) elements in
+/// a single zero-DOM head-window pass.
+pub fn extract_primary_source_meta(html: &str, page_url: &str) -> PrimarySourceMeta {
+    let mut meta = PrimarySourceMeta::default();
+    let bytes = html.as_bytes();
+    let mut cap = bytes.len().min(MAX_PRIMARY_META_HEAD_BYTES);
+    while cap > 0 && !html.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let window = if let Some(head_end) = find_ascii_ci(&bytes[..cap], b"</head") {
+        &html[..head_end]
+    } else {
+        &html[..cap]
+    };
+    let wbytes = window.as_bytes();
+
+    let mut base_url_cache: Option<Option<url::Url>> = None;
+    let mut has_exact_pub_date = false;
+    let mut has_exact_journal = false;
+    let mut pos = 0usize;
+
+    while pos < wbytes.len() {
+        let Some(rel) = wbytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        pos += rel;
+        let rest = &wbytes[pos..];
+
+        // Skip HTML comments.
+        if rest.starts_with(b"<!--") {
+            if let Some(end_rel) = find_subslice(&rest[4..], b"-->") {
+                pos += 4 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+
+        // Skip inline <script> / <style> blocks inside <head>.
+        if starts_with_ascii_ci(rest, b"<script")
+            && rest
+                .get(7)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            if let Some(close_rel) = find_ascii_ci(&rest[7..], b"</script") {
+                pos += 7 + close_rel + 8;
+                continue;
+            }
+            break;
+        }
+        if starts_with_ascii_ci(rest, b"<style")
+            && rest
+                .get(6)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            if let Some(close_rel) = find_ascii_ci(&rest[6..], b"</style") {
+                pos += 6 + close_rel + 7;
+                continue;
+            }
+            break;
+        }
+
+        // Parse `<meta ...>` tags.
+        if starts_with_ascii_ci(rest, b"<meta")
+            && rest.get(5).is_some_and(|b| b.is_ascii_whitespace())
+        {
+            let Some(tag_end_rel) = find_tag_close(&rest[5..]) else {
+                break;
+            };
+            let attrs = &window[pos + 5..pos + 5 + tag_end_rel];
+            pos += 5 + tag_end_rel + 1;
+
+            let (name_opt, content_opt) = parse_meta_attrs(attrs);
+            let (Some(name_raw), Some(content_raw)) = (name_opt, content_opt) else {
+                continue;
+            };
+            let name = name_raw.trim();
+            let content = decode_html_entities_basic(content_raw.trim());
+            let content = content.trim();
+            if content.is_empty() {
+                continue;
+            }
+
+            if name.eq_ignore_ascii_case("citation_title") {
+                if meta.title.is_none() {
+                    meta.title = Some(content.to_owned());
+                }
+            } else if name.eq_ignore_ascii_case("citation_author") {
+                if meta.authors.len() < 64 && !meta.authors.iter().any(|a| a == content) {
+                    meta.authors.push(content.to_owned());
+                }
+            } else if name.eq_ignore_ascii_case("citation_doi") {
+                if meta.doi.is_none() {
+                    meta.doi = Some(normalize_doi(content));
+                }
+            } else if name.eq_ignore_ascii_case("citation_arxiv_id") {
+                if meta.arxiv_id.is_none() {
+                    meta.arxiv_id = Some(normalize_arxiv_id(content));
+                }
+            } else if name.eq_ignore_ascii_case("citation_publication_date") {
+                meta.publication_date = Some(content.to_owned());
+                has_exact_pub_date = true;
+            } else if (name.eq_ignore_ascii_case("citation_date")
+                || name.eq_ignore_ascii_case("citation_online_date"))
+                && !has_exact_pub_date
+                && meta.publication_date.is_none()
+            {
+                meta.publication_date = Some(content.to_owned());
+            } else if name.eq_ignore_ascii_case("citation_pdf_url") {
+                if meta.pdf_url.is_none() {
+                    meta.pdf_url = Some(resolve_head_url(content, page_url, &mut base_url_cache));
+                }
+            } else if name.eq_ignore_ascii_case("citation_journal_title") {
+                meta.journal_title = Some(content.to_owned());
+                has_exact_journal = true;
+            } else if name.eq_ignore_ascii_case("citation_conference_title")
+                && !has_exact_journal
+                && meta.journal_title.is_none()
+            {
+                meta.journal_title = Some(content.to_owned());
+            } else if name.eq_ignore_ascii_case("dc.title") {
+                if meta.dc_title.is_none() {
+                    meta.dc_title = Some(content.to_owned());
+                }
+            } else if name.eq_ignore_ascii_case("dc.identifier") {
+                if meta.dc_identifiers.len() < 16
+                    && !meta.dc_identifiers.iter().any(|id| id == content)
+                {
+                    meta.dc_identifiers.push(content.to_owned());
+                }
+                if meta.doi.is_none()
+                    && (starts_with_ascii_ci(content.as_bytes(), b"doi:")
+                        || starts_with_ascii_ci(content.as_bytes(), b"10.")
+                        || starts_with_ascii_ci(content.as_bytes(), b"https://doi.org/")
+                        || starts_with_ascii_ci(content.as_bytes(), b"http://dx.doi.org/"))
+                {
+                    meta.doi = Some(normalize_doi(content));
+                } else if meta.arxiv_id.is_none()
+                    && starts_with_ascii_ci(content.as_bytes(), b"arxiv:")
+                {
+                    meta.arxiv_id = Some(normalize_arxiv_id(content));
+                }
+            }
+            continue;
+        }
+
+        // Parse `<link ...>` tags (canonical + alternate markdown/RSS/Atom).
+        if starts_with_ascii_ci(rest, b"<link")
+            && rest.get(5).is_some_and(|b| b.is_ascii_whitespace())
+        {
+            let Some(tag_end_rel) = find_tag_close(&rest[5..]) else {
+                break;
+            };
+            let attrs = &window[pos + 5..pos + 5 + tag_end_rel];
+            pos += 5 + tag_end_rel + 1;
+
+            let (rel_opt, type_opt, href_opt, title_opt) = parse_link_attrs(attrs);
+            let (Some(rel_raw), Some(href_raw)) = (rel_opt, href_opt) else {
+                continue;
+            };
+            let href_decoded = decode_html_entities_basic(href_raw.trim());
+            let href_trimmed = href_decoded.trim();
+            if href_trimmed.is_empty() {
+                continue;
+            }
+
+            let mut is_canonical = false;
+            let mut is_alternate = false;
+            for token in rel_raw.split_ascii_whitespace() {
+                if token.eq_ignore_ascii_case("canonical") {
+                    is_canonical = true;
+                } else if token.eq_ignore_ascii_case("alternate") {
+                    is_alternate = true;
+                }
+            }
+
+            if is_canonical && meta.canonical_url.is_none() {
+                meta.canonical_url = Some(resolve_head_url(
+                    href_trimmed,
+                    page_url,
+                    &mut base_url_cache,
+                ));
+            }
+            if is_alternate {
+                let media_type = type_opt
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let is_md = media_type.eq_ignore_ascii_case("text/markdown")
+                    || media_type.eq_ignore_ascii_case("text/x-markdown");
+                let is_feed = media_type.eq_ignore_ascii_case("application/rss+xml")
+                    || media_type.eq_ignore_ascii_case("application/atom+xml");
+                if is_md || is_feed {
+                    let resolved = resolve_head_url(href_trimmed, page_url, &mut base_url_cache);
+                    if is_md && meta.markdown_url.is_none() {
+                        meta.markdown_url = Some(resolved.clone());
+                    }
+                    if meta.alternate_links.len() < 16
+                        && !meta.alternate_links.iter().any(|l| l.href == resolved)
+                    {
+                        let title = title_opt
+                            .map(|t| decode_html_entities_basic(t.trim()))
+                            .filter(|t| !t.is_empty());
+                        meta.alternate_links.push(AlternateLink {
+                            href: resolved,
+                            media_type: media_type.to_ascii_lowercase(),
+                            title,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        pos += 1;
+    }
+
+    meta
+}
+
+fn parse_meta_attrs(attrs: &str) -> (Option<&str>, Option<&str>) {
+    let mut name = None;
+    let mut content = None;
+    for_each_html_attr(attrs, |k, v| {
+        if k.eq_ignore_ascii_case("name") || (name.is_none() && k.eq_ignore_ascii_case("property"))
+        {
+            name = v;
+        } else if k.eq_ignore_ascii_case("content") {
+            content = v;
+        }
+    });
+    (name, content)
+}
+
+fn parse_link_attrs(attrs: &str) -> (Option<&str>, Option<&str>, Option<&str>, Option<&str>) {
+    let mut rel = None;
+    let mut media_type = None;
+    let mut href = None;
+    let mut title = None;
+    for_each_html_attr(attrs, |k, v| {
+        if k.eq_ignore_ascii_case("rel") {
+            rel = v;
+        } else if k.eq_ignore_ascii_case("type") {
+            media_type = v;
+        } else if k.eq_ignore_ascii_case("href") {
+            href = v;
+        } else if k.eq_ignore_ascii_case("title") {
+            title = v;
+        }
+    });
+    (rel, media_type, href, title)
+}
+
+fn for_each_html_attr<'a>(attrs: &'a str, mut f: impl FnMut(&'a str, Option<&'a str>)) {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let val = &attrs[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                Some(val)
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                Some(&attrs[val_start..i])
+            }
+        } else {
+            None
+        };
+        f(name, value);
+    }
+}
+
+fn normalize_doi(raw: &str) -> String {
+    let s = raw.trim();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+        "DOI:",
+    ] {
+        if starts_with_ascii_ci(s.as_bytes(), prefix.as_bytes()) {
+            return s[prefix.len()..].trim().to_owned();
+        }
+    }
+    s.to_owned()
+}
+
+fn normalize_arxiv_id(raw: &str) -> String {
+    let s = raw.trim();
+    if starts_with_ascii_ci(s.as_bytes(), b"arxiv:") {
+        s[6..].trim().to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn resolve_head_url(
+    raw: &str,
+    page_url: &str,
+    base_url_cache: &mut Option<Option<url::Url>>,
+) -> String {
+    if starts_with_ascii_ci(raw.as_bytes(), b"http://")
+        || starts_with_ascii_ci(raw.as_bytes(), b"https://")
+    {
+        return raw.to_owned();
+    }
+    if page_url.is_empty() {
+        return raw.to_owned();
+    }
+    let base = base_url_cache.get_or_insert_with(|| url::Url::parse(page_url).ok());
+    if let Some(parsed_base) = base {
+        if let Ok(joined) = parsed_base.join(raw) {
+            return joined.into();
+        }
+    }
+    raw.to_owned()
+}
+
+fn decode_html_entities_basic(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = bytes[i + 1..bytes.len().min(i + 12)]
+                .iter()
+                .position(|&b| b == b';')
+            {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" | "#x27" | "#X27" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn walk_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut ExtractedBlocks) {

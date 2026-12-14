@@ -14,8 +14,9 @@ pub mod auth_sso;
 pub mod clearance;
 mod content;
 pub use content::{
-    content_defect, detect_client_redirect, effective_text_score, is_cjk_char, is_interstitial,
-    useful_text_threshold, ContentInput, DecodedContent, THIN_CONTENT_WARNING_CHARS,
+    content_defect, detect_client_redirect, effective_text_score, is_cjk_char,
+    is_direct_markdown_response, is_interstitial, useful_text_threshold, ContentInput,
+    DecodedContent, THIN_CONTENT_WARNING_CHARS,
 };
 
 use rustscrapling_http::{HttpClient, HttpRequest};
@@ -151,7 +152,11 @@ pub use response::{
     ResponseError, ResponseInit, Selected, SimilarOptions,
 };
 pub use rustscrapling_http::IpFamily;
-pub use ssr::{extract_ssr_hydration, has_ssr_markers, SsrHydrationResult, SsrPayloadKind};
+pub use ssr::{
+    extract_primary_source_meta, extract_rsc_flight, extract_ssr_hydration,
+    has_academic_citation_markers, has_rsc_flight_markers, has_ssr_markers, AlternateLink,
+    PrimarySourceMeta, SsrHydrationResult, SsrPayloadKind,
+};
 pub use sticky_proxy::{
     ProxyClass, StickyBindingInfo, StickyProxyRouter, DEFAULT_STICKY_TTL, STICKY_PROXIES_ENV,
 };

@@ -121,6 +121,15 @@ impl<'a> ContentInput<'a> {
         !self.browser_dom() && rustscrapling_http::is_markdown_content_type(self.content_type())
     }
 
+    /// Returns `true` when the response is a direct Markdown payload on a
+    /// non-browser tier (`text/markdown`, `text/x-markdown`, or `text/plain`
+    /// serving `/llms.txt`, `/llms-full.txt`, `.md`/`.mdx`, or Markdown-formatted
+    /// text without an HTML/XML document header).
+    pub fn is_direct_markdown(&self) -> bool {
+        !self.browser_dom()
+            && is_direct_markdown_response(self.status, self.headers, self.body, self.url)
+    }
+
     /// Whether the body is a document this layer parses and judges as HTML.
     ///
     /// Upstream parses every response it builds as HTML (the `Content-Type`
@@ -128,7 +137,7 @@ impl<'a> ContentInput<'a> {
     /// meaningful for a document we are about to extract from. A download that
     /// merely happens to sit in the HTML tier's response is not one.
     fn html_document(&self) -> bool {
-        if self.is_native_markdown() {
+        if self.is_native_markdown() || self.is_direct_markdown() {
             return false;
         }
         self.browser_dom()
@@ -205,7 +214,7 @@ impl<'a> ContentInput<'a> {
     }
 
     fn is_html(&self, source: &str) -> bool {
-        if self.is_native_markdown() {
+        if self.is_native_markdown() || self.is_direct_markdown() {
             return false;
         }
         self.browser_dom()
@@ -616,6 +625,116 @@ fn charset_parameter(value: &str) -> Option<String> {
             .eq_ignore_ascii_case("charset")
             .then(|| value.trim().trim_matches(['\'', '"']).trim().to_owned())
     })
+}
+
+/// Returns `true` when an HTTP 2xx response delivers direct Markdown without
+/// requiring HTML parsing or browser escalation:
+/// - Explicit `Content-Type: text/markdown` or `text/x-markdown`, OR
+/// - `Content-Type: text/plain` serving `/llms.txt`, `/llms-full.txt`, a `.md` /
+///   `.mdx` path, or a Markdown-structured plain-text body (not starting with
+///   HTML/XML document tags).
+pub fn is_direct_markdown_response(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &str,
+) -> bool {
+    if !(200..300).contains(&status) || body.is_empty() {
+        return false;
+    }
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default();
+    if rustscrapling_http::is_markdown_content_type(content_type) {
+        return true;
+    }
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    if !media_type.eq_ignore_ascii_case("text/plain") {
+        return false;
+    }
+    if rustscrapling_http::llms_txt_source_for_url(url).is_some() {
+        return rustscrapling_http::is_usable_llms_txt(status, headers, body);
+    }
+    if looks_html_or_xml_prefix(body) {
+        return false;
+    }
+    if url_path_is_markdown(url) {
+        return body.iter().any(|b| !b.is_ascii_whitespace());
+    }
+    looks_like_markdown(body)
+}
+
+fn looks_html_or_xml_prefix(body: &[u8]) -> bool {
+    let mut slice = body;
+    while let Some(rest) = slice.strip_prefix(b"\xEF\xBB\xBF") {
+        slice = rest;
+    }
+    let start = slice
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(slice.len());
+    let trimmed = &slice[start..];
+    starts_with_ascii_ci(trimmed, b"<!doctype")
+        || starts_with_ascii_ci(trimmed, b"<html")
+        || starts_with_ascii_ci(trimmed, b"<head")
+        || starts_with_ascii_ci(trimmed, b"<body")
+        || starts_with_ascii_ci(trimmed, b"<?xml")
+}
+
+fn url_path_is_markdown(url: &str) -> bool {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let path = without_frag.split('?').next().unwrap_or(without_frag);
+    path.len() >= 3
+        && (path[path.len() - 3..].eq_ignore_ascii_case(".md")
+            || (path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".mdx")))
+}
+
+/// Fast bounded check over the first 4 KiB for unambiguous Markdown structure
+/// (ATX heading `# `, YAML frontmatter `---\n`, or markdown link/fence cues).
+fn looks_like_markdown(body: &[u8]) -> bool {
+    let mut slice = &body[..body.len().min(4096)];
+    while let Some(rest) = slice.strip_prefix(b"\xEF\xBB\xBF") {
+        slice = rest;
+    }
+    let Ok(text) = std::str::from_utf8(slice) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    let mut has_heading = false;
+    let mut has_fence = false;
+    let mut has_md_link = false;
+    let mut list_lines = 0usize;
+    if trimmed.starts_with("---\n") || trimmed.starts_with("---\r\n") {
+        if let Some(rest) = trimmed.get(4..) {
+            if rest.contains("\n---") {
+                return true;
+            }
+        }
+    }
+    for line in trimmed.lines().take(64) {
+        let l = line.trim_start();
+        if l.starts_with("# ") || l.starts_with("## ") || l.starts_with("### ") {
+            has_heading = true;
+            break;
+        }
+        if l.starts_with("```") {
+            has_fence = true;
+        }
+        if (l.starts_with("- ") || l.starts_with("* ")) && l.len() > 4 {
+            list_lines += 1;
+        }
+        if !has_md_link && l.contains("](") && (l.contains("http://") || l.contains("https://")) {
+            has_md_link = true;
+        }
+    }
+    has_heading
+        || (has_fence && (has_md_link || list_lines >= 2))
+        || (has_md_link && list_lines >= 2)
 }
 
 fn looks_html(body: &[u8]) -> bool {
