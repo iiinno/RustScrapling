@@ -13,8 +13,11 @@
 //! Unknown pseudo-classes are a syntax error, matching cssselect
 //! (for example `:hidden` raises SelectorSyntaxError in Scrapling).
 
+use crate::cache::{BoundedStrCache, MAX_ENTRIES};
 use crate::{syntax, Result, Selection, SelectionNode};
-use rustscrapling_dom::{Dom, NodeId, NodeKind};
+use rustscrapling_dom::{Dom, Node, NodeId, NodeKind};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Pseudo {
@@ -89,54 +92,318 @@ struct ComplexSelector {
     parts: Vec<(Combinator, Compound)>,
 }
 
-pub fn css(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<Selection>> {
-    Ok(select_nodes(dom, scope, selector)?
-        .iter()
-        .map(|node| node.selection(dom))
-        .collect())
+enum FastPlan {
+    Id(String),
+    Class(String),
+    Tag(String),
+    TagClass(String, String),
+    AttrExists(String),
+    AttrEq(String, String),
+    General(Vec<ComplexSelector>),
 }
 
-pub(crate) fn select_nodes(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<SelectionNode>> {
+struct CompiledCss {
+    plan: FastPlan,
+    pseudo: Option<Pseudo>,
+}
+
+thread_local! {
+    static CSS_CACHE: RefCell<BoundedStrCache<Rc<CompiledCss>>> =
+        RefCell::new(BoundedStrCache::with_capacity(MAX_ENTRIES));
+}
+
+fn compile_cached(selector: &str) -> Result<Rc<CompiledCss>> {
+    if let Some(hit) = CSS_CACHE.with(|c| c.borrow().lookup(selector).cloned()) {
+        return Ok(hit);
+    }
     let (groups, pseudo) = parse(selector)?;
-    let mut out: Vec<SelectionNode> = Vec::new();
-    // Pre-order traversal visits each element in the tree at most once, and the
-    // inner `break` emits each matching element at most once, so no O(n^2) `seen`
-    // dedup vector or intermediate `candidates` Vec is needed.
-    walk_elements(dom, scope, &mut |cand| {
-        for g in &groups {
-            if matches_complex(dom, cand, g) {
-                match &pseudo {
-                    None => out.push(SelectionNode::Node(cand)),
-                    Some(Pseudo::Text) => {
-                        for &child in dom.children(cand) {
-                            if dom.node(child).kind == NodeKind::Text {
-                                out.push(SelectionNode::Node(child));
-                            }
-                        }
+    let plan = classify_plan(groups);
+    let compiled = Rc::new(CompiledCss { plan, pseudo });
+    CSS_CACHE.with(|c| {
+        c.borrow_mut()
+            .store_entry(selector.to_owned(), Rc::clone(&compiled));
+    });
+    Ok(compiled)
+}
+
+fn classify_plan(mut groups: Vec<ComplexSelector>) -> FastPlan {
+    if groups.len() == 1 && groups[0].parts.len() == 1 {
+        let comp = &groups[0].parts[0].1;
+        if comp.pseudos.is_empty() {
+            let tag = comp.tag.as_deref().filter(|&t| t != "*");
+            let has_id = comp.id.is_some();
+            let class_len = comp.classes.len();
+            let attr_len = comp.attrs.len();
+            match (tag, has_id, class_len, attr_len) {
+                (None, true, 0, 0) => {
+                    let id = groups.pop().unwrap().parts.pop().unwrap().1.id.unwrap();
+                    return FastPlan::Id(id);
+                }
+                (None, false, 1, 0) => {
+                    let cls = groups
+                        .pop()
+                        .unwrap()
+                        .parts
+                        .pop()
+                        .unwrap()
+                        .1
+                        .classes
+                        .pop()
+                        .unwrap();
+                    return FastPlan::Class(cls);
+                }
+                (Some(_), false, 0, 0) => {
+                    let t = groups.pop().unwrap().parts.pop().unwrap().1.tag.unwrap();
+                    return FastPlan::Tag(t);
+                }
+                (Some(_), false, 1, 0) => {
+                    let mut c = groups.pop().unwrap().parts.pop().unwrap().1;
+                    return FastPlan::TagClass(c.tag.unwrap(), c.classes.pop().unwrap());
+                }
+                (None, false, 0, 1) => match comp.attrs[0].op {
+                    AttrOp::Exists => {
+                        let a = groups
+                            .pop()
+                            .unwrap()
+                            .parts
+                            .pop()
+                            .unwrap()
+                            .1
+                            .attrs
+                            .pop()
+                            .unwrap();
+                        return FastPlan::AttrExists(a.name);
                     }
-                    Some(Pseudo::Attr(name)) => {
-                        if dom.attr(cand, name).is_some() {
-                            out.push(SelectionNode::Attribute(cand, name.clone()));
+                    AttrOp::Eq => {
+                        let a = groups
+                            .pop()
+                            .unwrap()
+                            .parts
+                            .pop()
+                            .unwrap()
+                            .1
+                            .attrs
+                            .pop()
+                            .unwrap();
+                        return FastPlan::AttrEq(a.name, a.value);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    FastPlan::General(groups)
+}
+
+#[inline]
+fn node_attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+    for (k, v) in &node.attrs {
+        if k.as_ref() == name {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+#[inline]
+fn class_matches(attr_val: &str, class: &str) -> bool {
+    let bytes = attr_val.as_bytes();
+    let needle = class.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    if bytes.len() == needle.len() {
+        return bytes == needle;
+    }
+    if attr_val.is_ascii() {
+        let mut i = 0;
+        let len = bytes.len();
+        while i < len {
+            while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
+                i += 1;
+            }
+            let start = i;
+            while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
+                i += 1;
+            }
+            if i - start == needle.len() && &bytes[start..i] == needle {
+                return true;
+            }
+        }
+        return false;
+    }
+    attr_val.split_whitespace().any(|c| c == class)
+}
+
+#[inline]
+fn exec_plan(
+    dom: &Dom,
+    scope: NodeId,
+    compiled: &CompiledCss,
+    on_match: &mut impl FnMut(NodeId, &Node),
+) {
+    match &compiled.plan {
+        FastPlan::Id(id) => {
+            let target = id.as_str();
+            walk_elements(dom, scope, &mut |cand, node| {
+                if node_attr(node, "id") == Some(target) {
+                    on_match(cand, node);
+                }
+            });
+        }
+        FastPlan::Class(cls) => {
+            let target = cls.as_str();
+            walk_elements(dom, scope, &mut |cand, node| {
+                if let Some(classes) = node_attr(node, "class") {
+                    if class_matches(classes, target) {
+                        on_match(cand, node);
+                    }
+                }
+            });
+        }
+        FastPlan::Tag(tag) => {
+            let target = tag.as_str();
+            walk_elements(dom, scope, &mut |cand, node| {
+                if node.tag.as_ref() == target {
+                    on_match(cand, node);
+                }
+            });
+        }
+        FastPlan::TagClass(tag, cls) => {
+            let target_tag = tag.as_str();
+            let target_cls = cls.as_str();
+            walk_elements(dom, scope, &mut |cand, node| {
+                if node.tag.as_ref() == target_tag {
+                    if let Some(classes) = node_attr(node, "class") {
+                        if class_matches(classes, target_cls) {
+                            on_match(cand, node);
                         }
                     }
                 }
-                break;
-            }
+            });
         }
-    });
+        FastPlan::AttrExists(attr) => {
+            let target = attr.as_str();
+            walk_elements(dom, scope, &mut |cand, node| {
+                if node_attr(node, target).is_some() {
+                    on_match(cand, node);
+                }
+            });
+        }
+        FastPlan::AttrEq(attr, val) => {
+            let target_attr = attr.as_str();
+            let target_val = val.as_str();
+            walk_elements(dom, scope, &mut |cand, node| {
+                if node_attr(node, target_attr) == Some(target_val) {
+                    on_match(cand, node);
+                }
+            });
+        }
+        FastPlan::General(groups) => {
+            walk_elements(dom, scope, &mut |cand, node| {
+                for g in groups {
+                    if matches_complex(dom, cand, g) {
+                        on_match(cand, node);
+                        break;
+                    }
+                }
+            });
+        }
+    }
+}
+
+pub fn css(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<Selection>> {
+    let compiled = compile_cached(selector)?;
+    let mut out: Vec<Selection> = Vec::new();
+    match &compiled.pseudo {
+        None => exec_plan(dom, scope, &compiled, &mut |cand, _| {
+            out.push(Selection::Element(cand));
+        }),
+        Some(Pseudo::Text) => {
+            let nodes = &dom.nodes;
+            exec_plan(dom, scope, &compiled, &mut |_, node| {
+                for &child in &node.children {
+                    let c = &nodes[child as usize];
+                    if c.kind == NodeKind::Text {
+                        out.push(Selection::Text(c.data.to_string()));
+                    }
+                }
+            });
+        }
+        Some(Pseudo::Attr(name)) => {
+            let attr_name = name.as_str();
+            exec_plan(dom, scope, &compiled, &mut |_, node| {
+                if let Some(val) = node_attr(node, attr_name) {
+                    out.push(Selection::Text(val.to_owned()));
+                }
+            });
+        }
+    }
     Ok(out)
+}
+
+pub(crate) fn select_each(
+    dom: &Dom,
+    scope: NodeId,
+    selector: &str,
+    mut emit: impl FnMut(SelectionNode),
+) -> Result<()> {
+    let compiled = compile_cached(selector)?;
+    match &compiled.pseudo {
+        None => exec_plan(dom, scope, &compiled, &mut |cand, _| {
+            emit(SelectionNode::Node(cand));
+        }),
+        Some(Pseudo::Text) => {
+            let nodes = &dom.nodes;
+            exec_plan(dom, scope, &compiled, &mut |_, node| {
+                for &child in &node.children {
+                    if nodes[child as usize].kind == NodeKind::Text {
+                        emit(SelectionNode::Node(child));
+                    }
+                }
+            });
+        }
+        Some(Pseudo::Attr(name)) => {
+            let attr_name = name.as_str();
+            exec_plan(dom, scope, &compiled, &mut |cand, node| {
+                if node_attr(node, attr_name).is_some() {
+                    emit(SelectionNode::Attribute(cand, name.clone()));
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Visit every element under `scope` (including `scope` itself when it is an
 /// element) in document pre-order without allocating an intermediate Vec.
-fn walk_elements(dom: &Dom, id: NodeId, visit: &mut impl FnMut(NodeId)) {
-    let node = dom.node(id);
-    if node.is_element() {
-        visit(id);
+#[inline]
+fn walk_elements(dom: &Dom, id: NodeId, visit: &mut impl FnMut(NodeId, &Node)) {
+    let nodes = &dom.nodes;
+    let root = &nodes[id as usize];
+    if root.kind == NodeKind::Element {
+        visit(id, root);
     }
-    for &child in &node.children {
-        if dom.node(child).is_element() || dom.node(child).kind == NodeKind::Document {
-            walk_elements(dom, child, visit);
+    if !root.children.is_empty() {
+        walk_children(nodes, root, visit);
+    }
+}
+
+fn walk_children(nodes: &[Node], parent: &Node, visit: &mut impl FnMut(NodeId, &Node)) {
+    for &child in &parent.children {
+        let child_node = &nodes[child as usize];
+        match child_node.kind {
+            NodeKind::Element => {
+                visit(child, child_node);
+                if !child_node.children.is_empty() {
+                    walk_children(nodes, child_node, visit);
+                }
+            }
+            NodeKind::Document if !child_node.children.is_empty() => {
+                walk_children(nodes, child_node, visit);
+            }
+            _ => {}
         }
     }
 }
@@ -186,35 +453,35 @@ fn match_from(dom: &Dom, el: NodeId, sel: &ComplexSelector, idx: usize) -> bool 
 }
 
 fn matches_compound(dom: &Dom, el: NodeId, comp: &Compound) -> bool {
-    let node = dom.node(el);
+    let node = &dom.nodes[el as usize];
     if let Some(tag) = &comp.tag {
-        if tag != "*" && node.tag != *tag {
+        if tag != "*" && node.tag.as_ref() != tag.as_str() {
             return false;
         }
     }
     if let Some(id) = &comp.id {
-        if dom.attr(el, "id") != Some(id.as_str()) {
+        if node_attr(node, "id") != Some(id.as_str()) {
             return false;
         }
     }
     if !comp.classes.is_empty() {
-        let Some(classes) = dom.attr(el, "class") else {
+        let Some(classes) = node_attr(node, "class") else {
             return false;
         };
         for class in &comp.classes {
-            if classes != class.as_str() && !classes.split_whitespace().any(|c| c == class) {
+            if !class_matches(classes, class) {
                 return false;
             }
         }
     }
     for cond in &comp.attrs {
-        let value = dom.attr(el, &cond.name);
+        let value = node_attr(node, &cond.name);
         let ok = match (&cond.op, value) {
             (AttrOp::Exists, Some(_)) => true,
             (AttrOp::Exists, None) => false,
             (_, None) => false,
             (AttrOp::Eq, Some(v)) => v == cond.value,
-            (AttrOp::Includes, Some(v)) => v.split_whitespace().any(|w| w == cond.value),
+            (AttrOp::Includes, Some(v)) => class_matches(v, &cond.value),
             (AttrOp::DashMatch, Some(v)) => {
                 v == cond.value
                     || v.strip_prefix(cond.value.as_str())

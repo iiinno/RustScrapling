@@ -27,7 +27,9 @@
 //! * Nesting deeper than `MAX_NESTING` is rejected instead of exhausting the
 //!   stack.
 
+use crate::cache::{BoundedStrCache, MAX_ENTRIES};
 use crate::{syntax, Result, SelectError};
+use std::cell::RefCell;
 
 /// Maximum selector nesting (`:not(:is(...))`, `:has(...)` and friends).
 ///
@@ -1561,10 +1563,18 @@ fn apply_pseudo_element(mut xpath: XPathExpr, pseudo_element: &PseudoElement) ->
     }
 }
 
+thread_local! {
+    static TRANSLATOR_CACHE: RefCell<BoundedStrCache<String>> =
+        RefCell::new(BoundedStrCache::with_capacity(MAX_ENTRIES));
+}
+
 /// Translate a CSS selector list the way `cssselect.HTMLTranslator` does,
 /// with the `descendant-or-self::` prefix Scrapling always uses and the
 /// `::text` / `::attr(name)` pseudo-elements it adds.
 pub fn css_to_xpath(query: &str) -> Result<String> {
+    if let Some(hit) = TRANSLATOR_CACHE.with(|c| c.borrow().lookup(query).cloned()) {
+        return Ok(hit);
+    }
     let mut parser = Parser::new(tokenize(query)?);
     let selectors = parser.parse_group()?;
     let mut translated = Vec::with_capacity(selectors.len());
@@ -1575,7 +1585,11 @@ pub fn css_to_xpath(query: &str) -> Result<String> {
         }
         translated.push(format!("descendant-or-self::{}", xpath.render()));
     }
-    Ok(translated.join(" | "))
+    let result = translated.join(" | ");
+    TRANSLATOR_CACHE.with(|c| {
+        c.borrow_mut().store_entry(query.to_owned(), result.clone());
+    });
+    Ok(result)
 }
 
 #[cfg(test)]

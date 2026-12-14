@@ -2,8 +2,8 @@
 //! `find_by_regex`, plus the `clean_spaces` / `TextHandler.clean` text
 //! normalization they (and the adaptive scorer) rely on.
 
-use regex::RegexBuilder;
-use rustscrapling_dom::{Dom, NodeId};
+use crate::cache::get_or_compile_regex;
+use rustscrapling_dom::{Dom, Node, NodeId, NodeKind};
 use std::borrow::Cow;
 
 /// Python `str.strip()` character set: Unicode whitespace plus the C0
@@ -56,39 +56,76 @@ pub fn clean_text(s: &str) -> String {
 /// Direct traversal avoids materializing an intermediate descendants Vec and
 /// allows `first_match: true` to stop immediately upon the first hit.
 /// Behavior matches the XPath form verified by the stage fixtures.
-fn has_non_ws_first_text(dom: &Dom, id: NodeId) -> bool {
-    dom.children(id)
-        .iter()
-        .find(|&&c| dom.node(c).kind == rustscrapling_dom::NodeKind::Text)
-        .is_some_and(|&c| {
-            dom.node(c)
+#[inline]
+fn has_non_ws_first_text(nodes: &[Node], node: &Node) -> bool {
+    for &c in &node.children {
+        let cn = &nodes[c as usize];
+        if cn.kind == NodeKind::Text {
+            return cn
                 .data
                 .as_bytes()
                 .iter()
-                .any(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-        })
+                .any(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+        }
+    }
+    false
 }
 
 /// Keep common already-clean ASCII content borrowed rather than allocating
 /// two intermediate strings per candidate. Non-ASCII and messy whitespace
 /// always take the original Python-compatible normalization path.
+#[inline]
 fn match_text_view(raw: &str, clean: bool) -> Cow<'_, str> {
     if !clean {
         return Cow::Borrowed(raw);
     }
     let bytes = raw.as_bytes();
-    let clean_ascii = raw.is_ascii()
-        && !bytes.first().is_some_and(|b| b.is_ascii_whitespace())
-        && !bytes.last().is_some_and(|b| b.is_ascii_whitespace())
-        && !bytes
-            .iter()
-            .any(|&b| matches!(b, b'\t' | b'\r' | b'\n' | 0x1c..=0x1f))
-        && !bytes.windows(2).any(|window| window == b"  ");
-    if clean_ascii {
-        Cow::Borrowed(raw)
-    } else {
-        Cow::Owned(clean_text(raw))
+    if bytes.is_empty() {
+        return Cow::Borrowed(raw);
     }
+    if bytes[0].is_ascii_whitespace() || bytes[bytes.len() - 1].is_ascii_whitespace() {
+        return Cow::Owned(clean_text(raw));
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if b >= 0x80 || matches!(b, b'\t' | b'\r' | b'\n' | b'\x0b' | b'\x0c' | 0x1c..=0x1f) {
+            return Cow::Owned(clean_text(raw));
+        }
+        if b == b' ' {
+            if prev_space {
+                return Cow::Owned(clean_text(raw));
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+    }
+    Cow::Borrowed(raw)
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,27 +151,36 @@ impl Default for FindByTextOpts {
 /// first when `first_match` is set (Scrapling returns a single Selector
 /// in that case; the Vec shape keeps one API for both).
 pub fn find_by_text(dom: &Dom, scope: NodeId, text: &str, opts: FindByTextOpts) -> Vec<NodeId> {
-    let query = if opts.case_sensitive {
-        text.to_string()
+    let query: Cow<'_, str> = if opts.case_sensitive {
+        Cow::Borrowed(text)
     } else {
-        text.to_lowercase()
+        Cow::Owned(text.to_lowercase())
     };
     let mut results = Vec::new();
-    let query_ascii = query.is_ascii();
+    let query_str = query.as_ref();
+    let query_ascii = query_str.is_ascii();
     walk_targets_with_text(dom, scope, &mut |node| {
         let node_text = match_text_view(dom.text(node).unwrap_or(""), opts.clean_match);
-        // Fast-path ASCII case-insensitive exact match without allocating a
-        // lowercased copy of `node_text`.
+        // Fast-path ASCII case-insensitive exact and partial match without
+        // allocating a lowercased copy of `node_text`.
         let hit = if opts.case_sensitive {
-            (opts.partial && node_text.contains(&query)) || (!opts.partial && node_text == query)
-        } else if query_ascii && !opts.partial && node_text.is_ascii() {
-            node_text.eq_ignore_ascii_case(&query)
+            if opts.partial {
+                node_text.contains(query_str)
+            } else {
+                node_text.as_ref() == query_str
+            }
+        } else if query_ascii && node_text.is_ascii() {
+            if opts.partial {
+                contains_ignore_ascii_case(node_text.as_bytes(), query_str.as_bytes())
+            } else {
+                node_text.eq_ignore_ascii_case(query_str)
+            }
         } else {
             let lower = node_text.to_lowercase();
             if opts.partial {
-                lower.contains(&query)
+                lower.contains(query_str)
             } else {
-                lower == query
+                lower == query_str
             }
         };
         if hit {
@@ -174,9 +220,7 @@ pub fn find_by_regex(
     pattern: &str,
     opts: FindByRegexOpts,
 ) -> Result<Vec<NodeId>, regex::Error> {
-    let re = RegexBuilder::new(pattern)
-        .case_insensitive(!opts.case_sensitive)
-        .build()?;
+    let re = get_or_compile_regex(pattern, opts.case_sensitive)?;
     let mut results = Vec::new();
     walk_targets_with_text(dom, scope, &mut |node| {
         let input = match_text_view(dom.text(node).unwrap_or(""), opts.clean_match);
@@ -196,25 +240,35 @@ fn walk_targets_with_text(
     scope: NodeId,
     visit: &mut impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
 ) {
+    let nodes = &dom.nodes;
     fn rec(
-        dom: &Dom,
-        id: NodeId,
+        nodes: &[Node],
+        parent: &Node,
         visit: &mut impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
     ) -> std::ops::ControlFlow<()> {
-        for &child in dom.children(id) {
-            let node = dom.node(child);
-            if node.is_element() {
-                if has_non_ws_first_text(dom, child) {
-                    visit(child)?;
+        for &child in &parent.children {
+            let node = &nodes[child as usize];
+            match node.kind {
+                NodeKind::Element => {
+                    if !node.children.is_empty() {
+                        if has_non_ws_first_text(nodes, node) {
+                            visit(child)?;
+                        }
+                        rec(nodes, node, visit)?;
+                    }
                 }
-                rec(dom, child, visit)?;
-            } else if node.kind == rustscrapling_dom::NodeKind::Document {
-                rec(dom, child, visit)?;
+                NodeKind::Document if !node.children.is_empty() => {
+                    rec(nodes, node, visit)?;
+                }
+                _ => {}
             }
         }
         std::ops::ControlFlow::Continue(())
     }
-    let _ = rec(dom, scope, visit);
+    let root = &nodes[scope as usize];
+    if !root.children.is_empty() {
+        let _ = rec(nodes, root, visit);
+    }
 }
 
 #[cfg(test)]

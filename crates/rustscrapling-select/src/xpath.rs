@@ -8,9 +8,11 @@
 //! predicates on reverse axes see nodes nearest-first, as the spec
 //! requires.
 
+use crate::cache::{BoundedStrCache, MAX_ENTRIES};
 use crate::{syntax, Result, SelectError, Selection, SelectionNode};
 use rustscrapling_dom::{Dom, NodeId, NodeKind};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum XNode {
@@ -129,8 +131,23 @@ fn order_key(n: XNode) -> (u64, u64) {
 }
 
 fn sort_document_order(nodes: &mut Vec<XNode>) {
-    nodes.sort_by_key(|n| order_key(*n));
-    nodes.dedup();
+    if nodes.len() <= 1 {
+        return;
+    }
+    let mut prev = order_key(nodes[0]);
+    let mut sorted = true;
+    for &n in &nodes[1..] {
+        let k = order_key(n);
+        if k <= prev {
+            sorted = false;
+            break;
+        }
+        prev = k;
+    }
+    if !sorted {
+        nodes.sort_unstable_by_key(|n| order_key(*n));
+        nodes.dedup();
+    }
 }
 
 // ---------- lexer ----------
@@ -828,12 +845,57 @@ impl XParser {
 
 // ---------- evaluation ----------
 
+thread_local! {
+    static XPATH_CACHE: RefCell<BoundedStrCache<Rc<Expr>>> =
+        RefCell::new(BoundedStrCache::with_capacity(MAX_ENTRIES));
+}
+
+fn compile_cached(expr: &str) -> Result<Rc<Expr>> {
+    if let Some(hit) = XPATH_CACHE.with(|c| c.borrow().lookup(expr).cloned()) {
+        return Ok(hit);
+    }
+    let toks = lex(expr)?;
+    let mut parser = XParser { toks, pos: 0 };
+    let ast = parser.parse_expr()?;
+    if parser.peek() != &Tok::Eof {
+        return syntax(format!("trailing tokens in xpath: {:?}", parser.peek()));
+    }
+    let compiled = Rc::new(ast);
+    XPATH_CACHE.with(|c| {
+        c.borrow_mut()
+            .store_entry(expr.to_owned(), Rc::clone(&compiled));
+    });
+    Ok(compiled)
+}
+
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
     node: XNode,
     position: usize,
     size: usize,
-    vars: &'a HashMap<String, Value>,
+    vars: &'a [(String, String)],
+}
+
+fn eval_xpath_nodes(
+    dom: &Dom,
+    scope: NodeId,
+    expr: &str,
+    vars: &[(String, String)],
+) -> Result<Vec<XNode>> {
+    let ast = compile_cached(expr)?;
+    let ctx = Ctx {
+        node: XNode::Node(scope),
+        position: 1,
+        size: 1,
+        vars,
+    };
+    match eval(dom, &ast, &ctx)? {
+        Value::Nodes(nodes) => Ok(nodes),
+        other => Err(SelectError::Type(format!(
+            "xpath result is not a node-set (got {})",
+            other.to_string(dom)
+        ))),
+    }
 }
 
 pub fn xpath(
@@ -842,50 +904,49 @@ pub fn xpath(
     expr: &str,
     vars: &[(String, String)],
 ) -> Result<Vec<Selection>> {
-    Ok(select_nodes(dom, scope, expr, vars)?
-        .iter()
-        .map(|node| node.selection(dom))
-        .collect())
+    let nodes = eval_xpath_nodes(dom, scope, expr, vars)?;
+    let mut out = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        match n {
+            XNode::Node(id) => {
+                let node = &dom.nodes[id as usize];
+                match node.kind {
+                    NodeKind::Text | NodeKind::Comment => {
+                        out.push(Selection::Text(node.data.to_string()));
+                    }
+                    _ => out.push(Selection::Element(id)),
+                }
+            }
+            XNode::Attr(owner, idx) => {
+                out.push(Selection::Text(
+                    dom.nodes[owner as usize].attrs[idx].1.to_string(),
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
-pub(crate) fn select_nodes(
+pub(crate) fn select_each(
     dom: &Dom,
     scope: NodeId,
     expr: &str,
     vars: &[(String, String)],
-) -> Result<Vec<SelectionNode>> {
-    let toks = lex(expr)?;
-    let mut parser = XParser { toks, pos: 0 };
-    let ast = parser.parse_expr()?;
-    if parser.peek() != &Tok::Eof {
-        return syntax(format!("trailing tokens in xpath: {:?}", parser.peek()));
+    mut emit: impl FnMut(SelectionNode),
+) -> Result<()> {
+    let nodes = eval_xpath_nodes(dom, scope, expr, vars)?;
+    for n in nodes {
+        match n {
+            XNode::Node(id) => emit(SelectionNode::Node(id)),
+            XNode::Attr(owner, idx) => {
+                emit(SelectionNode::Attribute(
+                    owner,
+                    dom.nodes[owner as usize].attrs[idx].0.to_string(),
+                ));
+            }
+        }
     }
-    let mut varmap: HashMap<String, Value> = HashMap::new();
-    for (k, v) in vars {
-        varmap.insert(k.clone(), Value::Str(v.clone()));
-    }
-    let ctx = Ctx {
-        node: XNode::Node(scope),
-        position: 1,
-        size: 1,
-        vars: &varmap,
-    };
-    let value = eval(dom, &ast, &ctx)?;
-    match value {
-        Value::Nodes(nodes) => Ok(nodes
-            .iter()
-            .map(|n| match n {
-                XNode::Node(id) => SelectionNode::Node(*id),
-                XNode::Attr(owner, idx) => {
-                    SelectionNode::Attribute(*owner, dom.node(*owner).attrs[*idx].0.to_string())
-                }
-            })
-            .collect()),
-        other => Err(SelectError::Type(format!(
-            "xpath result is not a node-set (got {})",
-            other.to_string(dom)
-        ))),
-    }
+    Ok(())
 }
 
 fn eval(dom: &Dom, expr: &Expr, ctx: &Ctx<'_>) -> Result<Value> {
@@ -894,22 +955,26 @@ fn eval(dom: &Dom, expr: &Expr, ctx: &Ctx<'_>) -> Result<Value> {
         Expr::Number(n) => Ok(Value::Num(*n)),
         Expr::Variable(name) => ctx
             .vars
-            .get(name)
-            .cloned()
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| Value::Str(v.clone()))
             .ok_or_else(|| SelectError::Syntax(format!("undefined variable ${}", name))),
         Expr::Neg(e) => {
             let v = eval(dom, e, ctx)?;
             Ok(Value::Num(-v.to_number(dom)))
         }
         Expr::Or(a, b) => {
-            let va = eval(dom, a, ctx)?.to_bool(dom);
-            let vb = eval(dom, b, ctx)?.to_bool(dom);
-            Ok(Value::Bool(va || vb))
+            if eval(dom, a, ctx)?.to_bool(dom) {
+                return Ok(Value::Bool(true));
+            }
+            Ok(Value::Bool(eval(dom, b, ctx)?.to_bool(dom)))
         }
         Expr::And(a, b) => {
-            let va = eval(dom, a, ctx)?.to_bool(dom);
-            let vb = eval(dom, b, ctx)?.to_bool(dom);
-            Ok(Value::Bool(va && vb))
+            if !eval(dom, a, ctx)?.to_bool(dom) {
+                return Ok(Value::Bool(false));
+            }
+            Ok(Value::Bool(eval(dom, b, ctx)?.to_bool(dom)))
         }
         Expr::Add(a, b, plus) => {
             let x = eval(dom, a, ctx)?.to_number(dom);
@@ -993,19 +1058,38 @@ fn eval_steps_from_bases(
     for step in steps {
         if step.via_slashslash
             && step.axis == Axis::Child
-            && current.len() == 1
+            && !current.is_empty()
             && step.predicates.iter().all(is_non_positional_predicate)
         {
-            if let XNode::Node(base_id) = current[0] {
+            if current.len() == 1 {
+                if let XNode::Node(base_id) = current[0] {
+                    let mut next = Vec::new();
+                    eval_fused_descendant_step(
+                        dom,
+                        base_id,
+                        &step.test,
+                        &step.predicates,
+                        ctx,
+                        &mut next,
+                    )?;
+                    current = next;
+                    continue;
+                }
+            } else {
                 let mut next = Vec::new();
-                eval_fused_descendant_step(
-                    dom,
-                    base_id,
-                    &step.test,
-                    &step.predicates,
-                    ctx,
-                    &mut next,
-                )?;
+                for &n in &current {
+                    if let XNode::Node(base_id) = n {
+                        eval_fused_descendant_step(
+                            dom,
+                            base_id,
+                            &step.test,
+                            &step.predicates,
+                            ctx,
+                            &mut next,
+                        )?;
+                    }
+                }
+                sort_document_order(&mut next);
                 current = next;
                 continue;
             }
@@ -1057,10 +1141,14 @@ fn apply_predicates(
             sub.node = *n;
             sub.position = i + 1;
             sub.size = size;
-            let v = eval(dom, pred, &sub)?;
-            let keep = match v {
-                Value::Num(num) => (i + 1) as f64 == num,
-                other => other.to_bool(dom),
+            let keep = if let Some(b) = eval_fast_bool(dom, pred, &sub) {
+                b
+            } else {
+                let v = eval(dom, pred, &sub)?;
+                match v {
+                    Value::Num(num) => (i + 1) as f64 == num,
+                    other => other.to_bool(dom),
+                }
             };
             if keep {
                 kept.push(*n);
@@ -1601,6 +1689,108 @@ fn expr_uses_position(expr: &Expr) -> bool {
     }
 }
 
+#[inline]
+fn extract_single_attr(expr: &Expr) -> Option<&str> {
+    if let Expr::Path {
+        absolute: false,
+        steps,
+    } = expr
+    {
+        if steps.len() == 1 {
+            let s = &steps[0];
+            if !s.via_slashslash && s.axis == Axis::Attribute && s.predicates.is_empty() {
+                if let NodeTest::Name(ref name) = s.test {
+                    return Some(name.as_str());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn xnode_attr<'a>(dom: &'a Dom, node: XNode, attr_name: &str) -> Option<&'a str> {
+    let XNode::Node(id) = node else {
+        return None;
+    };
+    for (k, v) in &dom.nodes[id as usize].attrs {
+        if k.as_ref() == attr_name {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+/// Zero-allocation fast evaluator for common boolean predicates (`@attr`,
+/// `@attr = 'lit'`, `@attr != 'lit'`, `contains(@attr, 'lit')`,
+/// `starts-with(@attr, 'lit')`, `not(...)`, `and`, `or`).
+/// Returns `None` for anything not covered so the caller falls back to full `eval`.
+#[inline]
+fn eval_fast_bool(dom: &Dom, expr: &Expr, ctx: &Ctx<'_>) -> Option<bool> {
+    match expr {
+        Expr::Path { .. } => {
+            let attr = extract_single_attr(expr)?;
+            Some(xnode_attr(dom, ctx.node, attr).is_some())
+        }
+        Expr::Eq(a, b, is_eq) => {
+            if let (Some(attr), Expr::Literal(lit)) = (extract_single_attr(a), b.as_ref()) {
+                let eq = xnode_attr(dom, ctx.node, attr) == Some(lit.as_str());
+                return Some(if *is_eq { eq } else { !eq });
+            }
+            if let (Expr::Literal(lit), Some(attr)) = (a.as_ref(), extract_single_attr(b)) {
+                let eq = xnode_attr(dom, ctx.node, attr) == Some(lit.as_str());
+                return Some(if *is_eq { eq } else { !eq });
+            }
+            None
+        }
+        Expr::Func(name, args) => match (name.as_str(), args.as_slice()) {
+            ("contains", [a, Expr::Literal(lit)]) => {
+                let attr = extract_single_attr(a)?;
+                Some(
+                    xnode_attr(dom, ctx.node, attr)
+                        .unwrap_or("")
+                        .contains(lit.as_str()),
+                )
+            }
+            ("starts-with", [a, Expr::Literal(lit)]) => {
+                let attr = extract_single_attr(a)?;
+                Some(
+                    xnode_attr(dom, ctx.node, attr)
+                        .unwrap_or("")
+                        .starts_with(lit.as_str()),
+                )
+            }
+            ("not", [inner]) => eval_fast_bool(dom, inner, ctx).map(|b| !b),
+            _ => None,
+        },
+        Expr::And(a, b) => {
+            let va = eval_fast_bool(dom, a, ctx)?;
+            if !va {
+                return Some(false);
+            }
+            eval_fast_bool(dom, b, ctx)
+        }
+        Expr::Or(a, b) => {
+            let va = eval_fast_bool(dom, a, ctx)?;
+            if va {
+                return Some(true);
+            }
+            eval_fast_bool(dom, b, ctx)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn node_attr_direct<'a>(node: &'a rustscrapling_dom::Node, attr_name: &str) -> Option<&'a str> {
+    for (k, v) in &node.attrs {
+        if k.as_ref() == attr_name {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
 fn eval_fused_descendant_step(
     dom: &Dom,
     parent_id: NodeId,
@@ -1609,30 +1799,157 @@ fn eval_fused_descendant_step(
     ctx: &Ctx<'_>,
     out: &mut Vec<XNode>,
 ) -> Result<()> {
-    for &child in dom.children(parent_id) {
-        let xn = XNode::Node(child);
-        if node_test_matches(dom, xn, test) {
-            let mut keep = true;
-            for pred in predicates {
-                let sub = Ctx {
-                    node: xn,
-                    position: 1,
-                    size: 1,
-                    vars: ctx.vars,
+    let nodes = &dom.nodes;
+    let parent = &nodes[parent_id as usize];
+    if parent.children.is_empty() {
+        return Ok(());
+    }
+    // Specialized zero-overhead walks for the most common `//tag`,
+    // `//tag[@attr='lit']`, and `//tag[contains(@attr, 'lit')]` shapes.
+    if let NodeTest::Name(name) = test {
+        let tag = name
+            .split_once(':')
+            .map_or(name.as_str(), |(_, local)| local);
+        match predicates {
+            [] => {
+                fn walk(
+                    nodes: &[rustscrapling_dom::Node],
+                    parent: &rustscrapling_dom::Node,
+                    tag: &str,
+                    out: &mut Vec<XNode>,
+                ) {
+                    for &child in &parent.children {
+                        let cn = &nodes[child as usize];
+                        if cn.kind == NodeKind::Element {
+                            if cn.tag.as_ref() == tag {
+                                out.push(XNode::Node(child));
+                            }
+                            if !cn.children.is_empty() {
+                                walk(nodes, cn, tag, out);
+                            }
+                        } else if !cn.children.is_empty() {
+                            walk(nodes, cn, tag, out);
+                        }
+                    }
+                }
+                walk(nodes, parent, tag, out);
+                return Ok(());
+            }
+            [Expr::Eq(a, b, true)] => {
+                let pair = if let (Some(attr), Expr::Literal(lit)) =
+                    (extract_single_attr(a), b.as_ref())
+                {
+                    Some((attr, lit.as_str()))
+                } else if let (Expr::Literal(lit), Some(attr)) =
+                    (a.as_ref(), extract_single_attr(b))
+                {
+                    Some((attr, lit.as_str()))
+                } else {
+                    None
                 };
-                if !eval(dom, pred, &sub)?.to_bool(dom) {
-                    keep = false;
-                    break;
+                if let Some((attr, lit)) = pair {
+                    fn walk(
+                        nodes: &[rustscrapling_dom::Node],
+                        parent: &rustscrapling_dom::Node,
+                        tag: &str,
+                        attr: &str,
+                        lit: &str,
+                        out: &mut Vec<XNode>,
+                    ) {
+                        for &child in &parent.children {
+                            let cn = &nodes[child as usize];
+                            if cn.kind == NodeKind::Element {
+                                if cn.tag.as_ref() == tag && node_attr_direct(cn, attr) == Some(lit)
+                                {
+                                    out.push(XNode::Node(child));
+                                }
+                                if !cn.children.is_empty() {
+                                    walk(nodes, cn, tag, attr, lit, out);
+                                }
+                            } else if !cn.children.is_empty() {
+                                walk(nodes, cn, tag, attr, lit, out);
+                            }
+                        }
+                    }
+                    walk(nodes, parent, tag, attr, lit, out);
+                    return Ok(());
                 }
             }
-            if keep {
-                out.push(xn);
+            [Expr::Func(fname, args)] if fname == "contains" && args.len() == 2 => {
+                if let (Some(attr), Expr::Literal(lit)) = (extract_single_attr(&args[0]), &args[1])
+                {
+                    let lit = lit.as_str();
+                    fn walk(
+                        nodes: &[rustscrapling_dom::Node],
+                        parent: &rustscrapling_dom::Node,
+                        tag: &str,
+                        attr: &str,
+                        lit: &str,
+                        out: &mut Vec<XNode>,
+                    ) {
+                        for &child in &parent.children {
+                            let cn = &nodes[child as usize];
+                            if cn.kind == NodeKind::Element {
+                                if cn.tag.as_ref() == tag
+                                    && node_attr_direct(cn, attr).unwrap_or("").contains(lit)
+                                {
+                                    out.push(XNode::Node(child));
+                                }
+                                if !cn.children.is_empty() {
+                                    walk(nodes, cn, tag, attr, lit, out);
+                                }
+                            } else if !cn.children.is_empty() {
+                                walk(nodes, cn, tag, attr, lit, out);
+                            }
+                        }
+                    }
+                    walk(nodes, parent, tag, attr, lit, out);
+                    return Ok(());
+                }
             }
-        }
-        let child_node = dom.node(child);
-        if !child_node.children.is_empty() {
-            eval_fused_descendant_step(dom, child, test, predicates, ctx, out)?;
+            _ => {}
         }
     }
-    Ok(())
+
+    fn walk_general(
+        dom: &Dom,
+        nodes: &[rustscrapling_dom::Node],
+        parent: &rustscrapling_dom::Node,
+        test: &NodeTest,
+        predicates: &[Expr],
+        ctx: &Ctx<'_>,
+        out: &mut Vec<XNode>,
+    ) -> Result<()> {
+        for &child in &parent.children {
+            let xn = XNode::Node(child);
+            if node_test_matches(dom, xn, test) {
+                let mut keep = true;
+                for pred in predicates {
+                    let sub = Ctx {
+                        node: xn,
+                        position: 1,
+                        size: 1,
+                        vars: ctx.vars,
+                    };
+                    let ok = match eval_fast_bool(dom, pred, &sub) {
+                        Some(b) => b,
+                        None => eval(dom, pred, &sub)?.to_bool(dom),
+                    };
+                    if !ok {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep {
+                    out.push(xn);
+                }
+            }
+            let cn = &nodes[child as usize];
+            if !cn.children.is_empty() {
+                walk_general(dom, nodes, cn, test, predicates, ctx, out)?;
+            }
+        }
+        Ok(())
+    }
+    walk_general(dom, nodes, parent, test, predicates, ctx, out)
 }

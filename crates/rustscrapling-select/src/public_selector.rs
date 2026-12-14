@@ -12,14 +12,16 @@
 //! `attrib` returns upstream's [`AttributesHandler`] and `body` returns the raw
 //! `str` or `bytes` the selector was built from, both as `parser.py` does.
 
+use crate::cache::get_or_compile_regex;
 use crate::{
     css, text_handler::AttributesHandler, text_search::py_strip, xpath, SelectError, SelectionNode,
 };
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use rustscrapling_dom::libxml_backend::html_entity_codepoint;
 use rustscrapling_dom::serialize::outer_html;
 use rustscrapling_dom::{Dom, NodeId, NodeKind};
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 #[derive(Debug)]
@@ -565,11 +567,10 @@ impl<'dom> Selector<'dom> {
         let Some(scope) = self.element_id() else {
             return Ok(Vec::new());
         };
-        let nodes = css::select_nodes(self.dom, scope, expression)?;
         let mut results = Vec::new();
-        for node in nodes {
+        css::select_each(self.dom, scope, expression, |node| {
             results.push(self.wrap(node));
-        }
+        })?;
         Ok(results)
     }
 
@@ -580,11 +581,10 @@ impl<'dom> Selector<'dom> {
         let Some(scope) = self.element_id() else {
             return Ok(Vec::new());
         };
-        let nodes = xpath::select_nodes(self.dom, scope, expression, variables)?;
         let mut results = Vec::new();
-        for node in nodes {
+        xpath::select_each(self.dom, scope, expression, variables, |node| {
             results.push(self.wrap(node));
-        }
+        })?;
         Ok(results)
     }
 
@@ -849,15 +849,17 @@ impl<'dom> Selector<'dom> {
     /// regex error. Compiled expressions retain their flags even when
     /// `case_sensitive` is supplied.
     pub fn re(&self, pattern: RegexPattern<'_>, options: RegexOptions) -> Result<Vec<String>> {
-        let regex = match pattern {
+        let cached: Option<Rc<Regex>>;
+        let regex: &Regex = match pattern {
             RegexPattern::Text(text) => {
                 let translated = python_end_anchor(text);
-                let built = RegexBuilder::new(&translated)
-                    .case_insensitive(!options.case_sensitive)
-                    .build()?;
-                Cow::Owned(built)
+                cached = Some(get_or_compile_regex(
+                    translated.as_ref(),
+                    options.case_sensitive,
+                )?);
+                cached.as_deref().unwrap()
             }
-            RegexPattern::Compiled(compiled) => Cow::Borrowed(compiled),
+            RegexPattern::Compiled(compiled) => compiled,
         };
         let text = if options.clean_match {
             Cow::Owned(clean_regex_text(self.text()))
@@ -865,15 +867,26 @@ impl<'dom> Selector<'dom> {
             Cow::Borrowed(self.text())
         };
         let mut result = Vec::new();
-        let first_group = usize::from(regex.captures_len() > 1);
-        for captures in regex.captures_iter(&text) {
-            for group in first_group..regex.captures_len() {
-                let value = captures.get(group).map_or("", |value| value.as_str());
+        let cap_len = regex.captures_len();
+        if cap_len <= 1 {
+            for found in regex.find_iter(&text) {
+                let value = found.as_str();
                 result.push(if options.replace_entities {
                     replace_entities(value)
                 } else {
                     value.to_owned()
                 });
+            }
+        } else {
+            for captures in regex.captures_iter(&text) {
+                for group in 1..cap_len {
+                    let value = captures.get(group).map_or("", |value| value.as_str());
+                    result.push(if options.replace_entities {
+                        replace_entities(value)
+                    } else {
+                        value.to_owned()
+                    });
+                }
             }
         }
         Ok(result)
@@ -884,7 +897,37 @@ impl<'dom> Selector<'dom> {
         pattern: RegexPattern<'_>,
         options: RegexOptions,
     ) -> Result<Option<String>> {
-        Ok(self.re(pattern, options)?.into_iter().next())
+        let cached: Option<Rc<Regex>>;
+        let regex: &Regex = match pattern {
+            RegexPattern::Text(text) => {
+                let translated = python_end_anchor(text);
+                cached = Some(get_or_compile_regex(
+                    translated.as_ref(),
+                    options.case_sensitive,
+                )?);
+                cached.as_deref().unwrap()
+            }
+            RegexPattern::Compiled(compiled) => compiled,
+        };
+        let text = if options.clean_match {
+            Cow::Owned(clean_regex_text(self.text()))
+        } else {
+            Cow::Borrowed(self.text())
+        };
+        let matched = if regex.captures_len() <= 1 {
+            regex.find(&text).map(|m| m.as_str())
+        } else {
+            regex
+                .captures(&text)
+                .map(|caps| caps.get(1).map_or("", |m| m.as_str()))
+        };
+        Ok(matched.map(|value| {
+            if options.replace_entities {
+                replace_entities(value)
+            } else {
+                value.to_owned()
+            }
+        }))
     }
 
     pub fn re_first_or<T>(
@@ -984,7 +1027,7 @@ impl<'dom> Selectors<'dom> {
         options: RegexOptions,
     ) -> Result<Option<String>> {
         for item in &self.items {
-            if let Some(value) = item.re(pattern, options)?.into_iter().next() {
+            if let Some(value) = item.re_first(pattern, options)? {
                 return Ok(Some(value));
             }
         }
@@ -1287,6 +1330,9 @@ fn clean_regex_text(value: &str) -> String {
 }
 
 fn replace_entities(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_owned();
+    }
     static ENTITIES: OnceLock<Regex> = OnceLock::new();
     let expression = ENTITIES.get_or_init(|| {
         Regex::new(r"(?i)&([a-z0-9]+|#[0-9]+|#x[a-f0-9]+)(;?)").expect("constant entity regex")
