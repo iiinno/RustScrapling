@@ -33,6 +33,7 @@ pub use crate::sources_common::{
 };
 
 pub(crate) mod commands;
+pub mod doctor;
 mod http_and_nitter;
 mod parsers;
 mod render;
@@ -250,6 +251,12 @@ pub enum XAction {
         /// Region/country code (e.g. `jp` or `japan` routes to Yahoo! Realtime Search buzzTrend).
         #[arg(long, value_name = "REGION")]
         region: Option<String>,
+    },
+    /// Inspect configured X backends (Yahoo! Realtime, FxEmbed, Syndication, Nitter) and optionally probe live reachability.
+    Doctor {
+        /// Run live HTTP reachability probes against all configured X backends and Nitter instances.
+        #[arg(long)]
+        probe: bool,
     },
 }
 
@@ -818,8 +825,41 @@ pub fn run(args: XArgs) -> Result<(), String> {
             )
         })?;
 
+    if let XAction::Doctor { probe } = &args.action {
+        let base_report = doctor::collect_x_backends_health_from_xconfig(&cfg);
+        let report = if *probe {
+            rt.block_on(doctor::probe_x_backends_health(
+                base_report,
+                cfg.timeout,
+                cfg.direct,
+            ))
+        } else {
+            base_report
+        };
+        let rendered = match cfg.format {
+            XOutputFormat::Json => {
+                serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())? + "\n"
+            }
+            XOutputFormat::Md | XOutputFormat::Text => report.to_text(),
+        };
+        if let Some(out_path) = &cfg.out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("creating output directory: {e}"))?;
+                }
+            }
+            std::fs::write(out_path, &rendered)
+                .map_err(|e| format!("writing X doctor report to {}: {e}", out_path.display()))?;
+        } else {
+            print!("{rendered}");
+        }
+        return Ok(());
+    }
+
     let payload = rt.block_on(async move {
         match &args.action {
+            XAction::Doctor { .. } => unreachable!("handled above"),
             XAction::Read {
                 target,
                 unroll,

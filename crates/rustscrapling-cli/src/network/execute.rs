@@ -695,8 +695,183 @@ fn html_has_executable_script(source: &str) -> bool {
     false
 }
 
+fn has_nonempty_header(headers: &[(String, String)], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(name) && !v.trim().is_empty())
+}
+
+fn has_header_prefix(headers: &[(String, String)], prefix: &str) -> bool {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    headers
+        .iter()
+        .any(|(k, v)| k.to_ascii_lowercase().starts_with(&prefix_lower) && !v.trim().is_empty())
+}
+
+fn has_header_containing(headers: &[(String, String)], name: &str, needle: &str) -> bool {
+    let needle_lower = needle.to_ascii_lowercase();
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case(name) && v.to_ascii_lowercase().contains(&needle_lower)
+    })
+}
+
+fn is_root_path_url(raw_url: &str) -> bool {
+    url::Url::parse(raw_url)
+        .map(|u| {
+            let p = u.path();
+            p.is_empty() || p == "/"
+        })
+        .unwrap_or(false)
+}
+
+/// Detect whether an HTTP 404 response is actually a CDN/WAF soft-404 bot wall
+/// or JS challenge interstitial (Issue #377), rather than a genuine 404 page.
+///
+/// Genuine 404 pages (even behind Cloudflare/Vercel/Fastly/Akamai) MUST return
+/// `false` so they remain terminal on the HTTP tier with zero browser overhead.
+pub(crate) fn is_soft_404_bot_wall(
+    headers: &[(String, String)],
+    body: &[u8],
+    final_url: &str,
+) -> bool {
+    // 1. Explicit WAF / bot-mitigation response headers.
+    if has_nonempty_header(headers, "cf-mitigated")
+        || has_nonempty_header(headers, "x-vercel-mitigated")
+        || has_nonempty_header(headers, "x-vercel-challenge-token")
+        || has_nonempty_header(headers, "x-datadome")
+        || has_nonempty_header(headers, "x-dd-b")
+        || has_nonempty_header(headers, "x-dd-type")
+        || has_header_prefix(headers, "x-px-")
+        || has_nonempty_header(headers, "x-amzn-waf-action")
+        || has_nonempty_header(headers, "x-sucuri-block")
+    {
+        return true;
+    }
+
+    let body_prefix = &body[..body.len().min(32 * 1024)];
+    let body_lower = String::from_utf8_lossy(body_prefix).to_ascii_lowercase();
+
+    // 2. Concrete standalone WAF / bot-wall / JS-challenge body markers.
+    const SOFT_404_BOT_MARKERS: &[&str] = &[
+        "cf-chl-widget",
+        "cf_chl_opt",
+        "cf-browser-verification",
+        "cf-chl-bypass",
+        "/cdn-cgi/challenge-platform/",
+        "challenges.cloudflare.com/turnstile",
+        "checking your browser before accessing",
+        "enable javascript and cookies to continue",
+        "verify you are human",
+        "verifying you are human",
+        "bot verification required",
+        "proof-of-work challenge",
+        "complete the captcha",
+        "vercel security checkpoint",
+        "_vercel/security",
+        "we're verifying your browser",
+        "we\u{2019}re verifying your browser",
+        "anubis_challenge",
+        "techaro.lol/anubis",
+        "making sure you're not a bot",
+        "making sure you\u{2019}re not a bot",
+        "geo.captcha-delivery.com",
+        "captcha-delivery.com",
+        "px-captcha",
+        "_incapsula_resource",
+        "incapsula incident id",
+        "ddos-guard",
+        "ddos protection by",
+    ];
+    if SOFT_404_BOT_MARKERS
+        .iter()
+        .any(|marker| body_lower.contains(marker))
+    {
+        return true;
+    }
+    if body_lower.contains("just a moment...")
+        && (body_lower.contains("<title>") || body_lower.contains("<html"))
+    {
+        return true;
+    }
+
+    // 3. CDN header + challenge/JS-check body combinations (CDN header alone is NOT sufficient).
+    let is_cloudflare = has_nonempty_header(headers, "cf-ray")
+        || has_header_containing(headers, "server", "cloudflare");
+    if is_cloudflare
+        && (body_lower.contains("just a moment")
+            || body_lower.contains("checking your browser")
+            || body_lower.contains("attention required")
+            || body_lower.contains("cf-error")
+            || body_lower.contains("cf-chl")
+            || body_lower.contains("enable javascript")
+            || body_lower.contains("turnstile")
+            || body_lower.contains("security check"))
+    {
+        return true;
+    }
+
+    let is_vercel = has_nonempty_header(headers, "x-vercel-id")
+        || has_nonempty_header(headers, "x-vercel-error")
+        || has_header_containing(headers, "server", "vercel");
+    if is_vercel
+        && (has_header_containing(headers, "x-vercel-error", "mitigated")
+            || has_header_containing(headers, "x-vercel-error", "challenge")
+            || has_header_containing(headers, "x-vercel-error", "blocked")
+            || body_lower.contains("security checkpoint")
+            || body_lower.contains("verifying your browser")
+            || body_lower.contains("checking your browser")
+            || body_lower.contains("bot protection")
+            || body_lower.contains("js challenge"))
+    {
+        return true;
+    }
+
+    let is_aws_cf = has_nonempty_header(headers, "x-amz-cf-id")
+        || has_nonempty_header(headers, "x-amzn-requestid");
+    if is_aws_cf
+        && (body_lower.contains("awswaf")
+            || body_lower.contains("challenge.js")
+            || body_lower.contains("gokuprops")
+            || body_lower.contains("human verification"))
+    {
+        return true;
+    }
+
+    let is_akamai = has_nonempty_header(headers, "akamai-grn")
+        || has_nonempty_header(headers, "x-akamai-transformed")
+        || has_header_containing(headers, "server", "akamai");
+    if is_akamai && body_lower.contains("access denied") && body_lower.contains("reference #") {
+        return true;
+    }
+
+    // 4. Root-path CDN soft-404 with empty body, meta-refresh, or JS-only interstitial
+    //    (e.g. fingerprint-gated 404 on https://react.dev/ while real 404s carry "404"/"not found").
+    let has_cdn_edge = is_cloudflare
+        || is_vercel
+        || is_aws_cf
+        || is_akamai
+        || has_nonempty_header(headers, "x-fastly-request-id")
+        || has_header_containing(headers, "server", "fastly");
+    if has_cdn_edge && is_root_path_url(final_url) {
+        let trimmed_empty = body.iter().all(|b| b.is_ascii_whitespace());
+        if trimmed_empty || body_has_meta_refresh(body) {
+            return true;
+        }
+        let looks_genuine_404 = body_lower.contains("not found") || body_lower.contains("404");
+        if !looks_genuine_404
+            && body_looks_html(body)
+            && fast_html_visible_chars(body) < 80
+            && html_has_executable_script(&body_lower)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Classify whether a `FetchTier::Auto` HTTP response can return immediately on
-/// the HTTP tier or must escalate to a browser (#386).
+/// the HTTP tier or must escalate to a browser (#386, #377).
 pub(crate) fn classify_auto_http_response(
     status: u16,
     headers: &[(String, String)],
@@ -704,10 +879,19 @@ pub(crate) fn classify_auto_http_response(
     final_url: &str,
 ) -> AutoHttpEscalation {
     if let Some(err) = content_defect(status, headers, body, FetchTier::Http, final_url) {
+        if status == 404
+            && (err.kind == FetchErrorKind::Blocked
+                || is_soft_404_bot_wall(headers, body, final_url))
+        {
+            return AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall");
+        }
         if !(200..300).contains(&status) && err.kind != FetchErrorKind::Blocked {
             return AutoHttpEscalation::StayHttp;
         }
         return AutoHttpEscalation::EscalateBrowser(err.kind.as_str());
+    }
+    if status == 404 && is_soft_404_bot_wall(headers, body, final_url) {
+        return AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall");
     }
     if !(200..300).contains(&status) {
         return AutoHttpEscalation::StayHttp;
