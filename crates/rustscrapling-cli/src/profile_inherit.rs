@@ -9,8 +9,9 @@
 //! inventory (`list`) and individual deletion (`remove`) never expose or
 //! decrypt plaintext secrets.
 
-use std::collections::BTreeSet;
-use std::io::Read;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
@@ -19,49 +20,12 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::vault::{
-    domain_matches, enforce_read_only_guard, file_permissions_info, normalize_domain,
-    now_unix_secs, read_passphrase, resolve_vault_path, structured_error, validate_profile_name,
-    ResolvedVaultAuth, VAULT_PASSPHRASE_ENV,
+    domain_matches, enforce_read_only_guard_parsed, file_permissions_info, normalize_domain,
+    now_unix_secs, push_json_str, read_passphrase, resolve_vault_path, structured_error,
+    validate_profile_name, ResolvedVaultAuth, VAULT_PASSPHRASE_ENV,
 };
 
 const INHERIT_SCOPE_PREFIX: &str = "inherit:";
-
-/// Domain tokens that indicate payment, billing, banking, checkout, auth,
-/// OAuth, or SSO surfaces excluded by default unless `--include-sensitive`.
-const SENSITIVE_DOMAIN_TOKENS: &[&str] = &[
-    "stripe",
-    "paypal",
-    "braintree",
-    "adyen",
-    "square",
-    "checkout",
-    "billing",
-    "payment",
-    "payments",
-    "pay",
-    "bank",
-    "banking",
-    "wallet",
-    "card",
-    "cards",
-    "invoice",
-    "invoices",
-    "auth",
-    "oauth",
-    "oauth2",
-    "sso",
-    "idp",
-    "login",
-    "signin",
-    "signup",
-    "accounts",
-    "account",
-    "identity",
-    "okta",
-    "auth0",
-    "cognito",
-    "keycloak",
-];
 
 /// Substrings in domain names that unambiguously indicate sensitive categories.
 const SENSITIVE_DOMAIN_SUBSTRINGS: &[&str] = &[
@@ -96,11 +60,68 @@ const SENSITIVE_COOKIE_SUBSTRINGS: &[&str] = &[
     "card_number",
 ];
 
+/// Domain tokens that indicate payment, billing, banking, checkout, auth,
+/// OAuth, or SSO surfaces excluded by default unless `--include-sensitive`.
+#[inline]
+fn is_sensitive_domain_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "stripe"
+            | "paypal"
+            | "braintree"
+            | "adyen"
+            | "square"
+            | "checkout"
+            | "billing"
+            | "payment"
+            | "payments"
+            | "pay"
+            | "bank"
+            | "banking"
+            | "wallet"
+            | "card"
+            | "cards"
+            | "invoice"
+            | "invoices"
+            | "auth"
+            | "oauth"
+            | "oauth2"
+            | "sso"
+            | "idp"
+            | "login"
+            | "signin"
+            | "signup"
+            | "accounts"
+            | "account"
+            | "identity"
+            | "okta"
+            | "auth0"
+            | "cognito"
+            | "keycloak"
+    )
+}
+
 /// Sensitive cookie-name tokens split on `_`, `-`, `.` (lowercased).
-const SENSITIVE_COOKIE_TOKENS: &[&str] = &[
-    "sso", "saml", "oidc", "jwt", "auth", "bank", "banking", "card", "cvv", "secret", "mfa",
-    "totp", "2fa", "otp",
-];
+#[inline]
+fn is_sensitive_cookie_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "sso"
+            | "saml"
+            | "oidc"
+            | "jwt"
+            | "auth"
+            | "bank"
+            | "banking"
+            | "card"
+            | "cvv"
+            | "secret"
+            | "mfa"
+            | "totp"
+            | "2fa"
+            | "otp"
+    )
+}
 
 #[derive(Subcommand)]
 pub enum InheritAction {
@@ -189,6 +210,7 @@ pub struct ParsedBrowserExport {
     pub cookies: Vec<ExportedCookie>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InheritScopeMeta {
     pub profile: String,
@@ -240,66 +262,145 @@ fn normalize_cookie_domain(raw: &str) -> Result<String, String> {
     normalize_domain(trimmed)
 }
 
+fn encode_inherit_scope_parts(
+    profile: &str,
+    domain: &str,
+    persona: Option<&str>,
+    source_browser: &str,
+    imported_at_unix: u64,
+) -> String {
+    let persona_seg = persona.unwrap_or("");
+    let mut out = String::with_capacity(
+        INHERIT_SCOPE_PREFIX.len()
+            + profile.len()
+            + domain.len()
+            + persona_seg.len()
+            + source_browser.len()
+            + 24,
+    );
+    out.push_str(INHERIT_SCOPE_PREFIX);
+    out.push_str(profile);
+    out.push('|');
+    out.push_str(domain);
+    out.push('|');
+    out.push_str(persona_seg);
+    out.push('|');
+    out.push_str(source_browser);
+    out.push('|');
+    let _ = write!(out, "{imported_at_unix}");
+    out
+}
+
+#[allow(dead_code)]
 fn encode_inherit_scope(meta: &InheritScopeMeta) -> String {
-    let persona_seg = meta.persona.as_deref().unwrap_or("");
-    format!(
-        "{INHERIT_SCOPE_PREFIX}{}|{}|{}|{}|{}",
-        meta.profile, meta.domain, persona_seg, meta.source_browser, meta.imported_at_unix
+    encode_inherit_scope_parts(
+        &meta.profile,
+        &meta.domain,
+        meta.persona.as_deref(),
+        &meta.source_browser,
+        meta.imported_at_unix,
     )
 }
 
-pub fn decode_inherit_scope(scope: &str) -> Option<InheritScopeMeta> {
+#[derive(Debug, Clone, Copy)]
+struct InheritScopeRef<'a> {
+    profile: &'a str,
+    domain: &'a str,
+    persona: Option<&'a str>,
+    source_browser: &'a str,
+    imported_at_unix: u64,
+}
+
+#[inline]
+fn decode_inherit_scope_ref(scope: &str) -> Option<InheritScopeRef<'_>> {
     let rest = scope.strip_prefix(INHERIT_SCOPE_PREFIX)?;
-    let parts: Vec<&str> = rest.split('|').collect();
-    if parts.len() != 5 {
+    let mut it = rest.split('|');
+    let profile = it.next()?;
+    let domain = it.next()?;
+    let persona_raw = it.next()?;
+    let source_browser = it.next()?;
+    let ts_raw = it.next()?;
+    if it.next().is_some() {
         return None;
     }
-    let imported_at_unix = parts[4].parse::<u64>().ok()?;
-    let persona = if parts[2].is_empty() {
-        None
-    } else {
-        Some(parts[2].to_owned())
-    };
-    Some(InheritScopeMeta {
-        profile: parts[0].to_owned(),
-        domain: parts[1].to_owned(),
+    let imported_at_unix = ts_raw.parse::<u64>().ok()?;
+    let persona = (!persona_raw.is_empty()).then_some(persona_raw);
+    Some(InheritScopeRef {
+        profile,
+        domain,
         persona,
-        source_browser: parts[3].to_owned(),
+        source_browser,
         imported_at_unix,
     })
+}
+
+#[allow(dead_code)]
+pub fn decode_inherit_scope(scope: &str) -> Option<InheritScopeMeta> {
+    let r = decode_inherit_scope_ref(scope)?;
+    Some(InheritScopeMeta {
+        profile: r.profile.to_owned(),
+        domain: r.domain.to_owned(),
+        persona: r.persona.map(str::to_owned),
+        source_browser: r.source_browser.to_owned(),
+        imported_at_unix: r.imported_at_unix,
+    })
+}
+
+#[inline]
+fn is_sensitive_domain_lower(domain_lower: &str) -> bool {
+    if SENSITIVE_DOMAIN_SUBSTRINGS
+        .iter()
+        .any(|needle| domain_lower.contains(needle))
+    {
+        return true;
+    }
+    domain_lower
+        .split(['.', '-', '_'])
+        .any(|tok| !tok.is_empty() && is_sensitive_domain_token(tok))
+}
+
+#[inline]
+fn is_sensitive_cookie_lower(name_lower: &str) -> bool {
+    if SENSITIVE_COOKIE_SUBSTRINGS
+        .iter()
+        .any(|needle| name_lower.contains(needle))
+    {
+        return true;
+    }
+    name_lower
+        .split(['_', '-', '.'])
+        .any(|tok| !tok.is_empty() && is_sensitive_cookie_token(tok))
+}
+
+#[inline]
+fn with_ascii_lower<F: FnOnce(&str) -> bool>(input: &str, f: F) -> bool {
+    if !input.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(input);
+    }
+    if input.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf[..input.len()].iter_mut().zip(input.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // Lowercasing ASCII bytes preserves valid UTF-8 byte boundaries.
+        let lowered = std::str::from_utf8(&buf[..input.len()]).unwrap_or(input);
+        return f(lowered);
+    }
+    let lowered = input.to_ascii_lowercase();
+    f(&lowered)
 }
 
 /// Classify whether a cookie belongs to a sensitive category (payment, billing,
 /// banking, checkout, auth, OAuth, SSO) that is excluded by default.
 pub fn classify_sensitive(domain: &str, cookie_name: &str) -> Option<&'static str> {
-    let domain_lower = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    if SENSITIVE_DOMAIN_SUBSTRINGS
-        .iter()
-        .any(|needle| domain_lower.contains(needle))
-    {
+    let domain_trimmed = domain.trim().trim_start_matches('.');
+    if with_ascii_lower(domain_trimmed, is_sensitive_domain_lower) {
         return Some("sensitive_domain");
     }
-    if domain_lower
-        .split(['.', '-', '_'])
-        .any(|tok| !tok.is_empty() && SENSITIVE_DOMAIN_TOKENS.contains(&tok))
-    {
-        return Some("sensitive_domain");
-    }
-
-    let name_lower = cookie_name.trim().to_ascii_lowercase();
-    if SENSITIVE_COOKIE_SUBSTRINGS
-        .iter()
-        .any(|needle| name_lower.contains(needle))
-    {
+    let name_trimmed = cookie_name.trim();
+    if with_ascii_lower(name_trimmed, is_sensitive_cookie_lower) {
         return Some("sensitive_cookie_name");
     }
-    if name_lower
-        .split(['_', '-', '.'])
-        .any(|tok| !tok.is_empty() && SENSITIVE_COOKIE_TOKENS.contains(&tok))
-    {
-        return Some("sensitive_cookie_name");
-    }
-
     None
 }
 
@@ -334,18 +435,18 @@ fn parse_json_cookie(item: &Value, index: usize) -> Result<ExportedCookie, Strin
         .and_then(Value::as_str)
         .ok_or_else(|| format!("cookie entry #{index} is missing 'domain'"))?;
     let domain = normalize_cookie_domain(raw_domain)?;
-    let name = obj
+    let name_raw = obj
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("cookie entry #{index} is missing a non-empty 'name'"))?
-        .to_owned();
-    if name.chars().any(char::is_control) {
+        .ok_or_else(|| format!("cookie entry #{index} is missing a non-empty 'name'"))?;
+    if name_raw.chars().any(char::is_control) {
         return Err(format!(
             "cookie entry #{index} has invalid control characters in name"
         ));
     }
+    let name = name_raw.to_owned();
     let value = obj
         .get("value")
         .and_then(Value::as_str)
@@ -386,7 +487,7 @@ fn parse_json_cookie(item: &Value, index: usize) -> Result<ExportedCookie, Strin
 }
 
 fn parse_netscape_cookies(raw: &str) -> Result<ParsedBrowserExport, String> {
-    let mut cookies = Vec::new();
+    let mut cookies = Vec::with_capacity((raw.len() / 80).clamp(16, 4096));
     for (line_idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -399,34 +500,52 @@ fn parse_netscape_cookies(raw: &str) -> Result<ParsedBrowserExport, String> {
         } else {
             (false, trimmed)
         };
-        let fields: Vec<&str> = body.splitn(7, '\t').collect();
-        if fields.len() != 7 {
+        let mut fields = body.splitn(7, '\t');
+        let (
+            Some(f_domain),
+            Some(_f_flag),
+            Some(f_path),
+            Some(f_secure),
+            Some(f_expires),
+            Some(f_name),
+            Some(f_value),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
+            let count = body.splitn(7, '\t').count();
             return Err(format!(
                 "invalid Netscape cookies.txt line {}: expected 7 tab-separated fields, got {}",
                 line_idx + 1,
-                fields.len()
+                count
             ));
-        }
-        let domain = normalize_cookie_domain(fields[0])?;
-        let path = if fields[2].trim().is_empty() {
+        };
+        let domain = normalize_cookie_domain(f_domain)?;
+        let path_trimmed = f_path.trim();
+        let path = if path_trimmed.is_empty() {
             "/".to_owned()
         } else {
-            fields[2].trim().to_owned()
+            path_trimmed.to_owned()
         };
-        let secure = fields[3].trim().eq_ignore_ascii_case("true");
-        let expires_at_unix = fields[4].trim().parse::<u64>().ok().filter(|&v| v > 0);
-        let name = fields[5].trim().to_owned();
-        if name.is_empty() || name.chars().any(char::is_control) {
+        let secure = f_secure.trim().eq_ignore_ascii_case("true");
+        let expires_at_unix = f_expires.trim().parse::<u64>().ok().filter(|&v| v > 0);
+        let name_trimmed = f_name.trim();
+        if name_trimmed.is_empty() || name_trimmed.chars().any(char::is_control) {
             return Err(format!(
                 "invalid cookie name on Netscape cookies.txt line {}",
                 line_idx + 1
             ));
         }
-        let value = fields[6].to_owned();
         cookies.push(ExportedCookie {
             domain,
-            name,
-            value,
+            name: name_trimmed.to_owned(),
+            value: f_value.to_owned(),
             path,
             secure,
             http_only,
@@ -493,8 +612,21 @@ pub fn parse_browser_export(raw: &str) -> Result<ParsedBrowserExport, String> {
 
 fn read_export_input(from: Option<&Path>, no_input: bool) -> Result<String, String> {
     match from {
-        Some(path) if path != Path::new("-") => std::fs::read_to_string(path)
-            .map_err(|e| format!("reading browser export file {}: {e}", path.display())),
+        Some(path) if path != Path::new("-") => {
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("reading browser export file {}: {e}", path.display()))?;
+            let cap = file
+                .metadata()
+                .ok()
+                .map(|m| m.len().min(64 * 1024 * 1024) as usize)
+                .unwrap_or(0);
+            let mut reader = BufReader::new(file);
+            let mut raw = String::with_capacity(cap);
+            reader
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("reading browser export file {}: {e}", path.display()))?;
+            Ok(raw)
+        }
         _ => {
             crate::batch_explain::guard_no_input_stdin(
                 no_input,
@@ -531,28 +663,70 @@ fn build_encrypted_cookie_payload(
     source_browser: &str,
     imported_at_unix: u64,
 ) -> Result<String, String> {
-    let mut obj = serde_json::Map::new();
-    obj.insert("version".into(), json!(1));
-    obj.insert("profile".into(), json!(profile));
-    obj.insert("domain".into(), json!(cookie.domain));
-    obj.insert("name".into(), json!(cookie.name));
-    obj.insert("value".into(), json!(cookie.value));
-    obj.insert("path".into(), json!(cookie.path));
-    obj.insert("secure".into(), json!(cookie.secure));
-    obj.insert("http_only".into(), json!(cookie.http_only));
+    let cap = 192
+        + profile.len()
+        + cookie.domain.len()
+        + cookie.name.len()
+        + cookie.value.len()
+        + cookie.path.len()
+        + persona.map_or(0, |p| p.len() + 14)
+        + cookie.same_site.as_ref().map_or(0, |s| s.len() + 16)
+        + source_browser.len();
+    let mut out = String::with_capacity(cap);
+    out.push_str("{\"domain\":");
+    push_json_str(&mut out, &cookie.domain);
     if let Some(exp) = cookie.expires_at_unix {
-        obj.insert("expires_at_unix".into(), json!(exp));
+        out.push_str(",\"expires_at_unix\":");
+        let _ = write!(out, "{exp}");
     }
-    if let Some(ref ss) = cookie.same_site {
-        obj.insert("same_site".into(), json!(ss));
-    }
+    out.push_str(",\"http_only\":");
+    out.push_str(if cookie.http_only { "true" } else { "false" });
+    out.push_str(",\"imported_at_unix\":");
+    let _ = write!(out, "{imported_at_unix}");
+    out.push_str(",\"name\":");
+    push_json_str(&mut out, &cookie.name);
+    out.push_str(",\"path\":");
+    push_json_str(&mut out, &cookie.path);
     if let Some(p) = persona {
-        obj.insert("persona".into(), json!(p));
+        out.push_str(",\"persona\":");
+        push_json_str(&mut out, p);
     }
-    obj.insert("source_browser".into(), json!(source_browser));
-    obj.insert("imported_at_unix".into(), json!(imported_at_unix));
-    serde_json::to_string(&Value::Object(obj))
-        .map_err(|e| format!("serializing inherited cookie payload: {e}"))
+    out.push_str(",\"profile\":");
+    push_json_str(&mut out, profile);
+    if let Some(ref ss) = cookie.same_site {
+        out.push_str(",\"same_site\":");
+        push_json_str(&mut out, ss);
+    }
+    out.push_str(",\"secure\":");
+    out.push_str(if cookie.secure { "true" } else { "false" });
+    out.push_str(",\"source_browser\":");
+    push_json_str(&mut out, source_browser);
+    out.push_str(",\"value\":");
+    push_json_str(&mut out, &cookie.value);
+    out.push_str(",\"version\":1}");
+    Ok(out)
+}
+
+/// Assemble an HTTP `Cookie:` header value in a single pre-sized allocation.
+pub(crate) fn format_cookie_header(pairs: &[(String, String)]) -> String {
+    if pairs.is_empty() {
+        return String::new();
+    }
+    let total_len: usize = pairs
+        .iter()
+        .map(|(k, v)| k.len() + 1 + v.len())
+        .sum::<usize>()
+        + (pairs.len() - 1) * 2;
+    let mut out = String::with_capacity(total_len);
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
 }
 
 fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
@@ -586,30 +760,36 @@ pub(crate) fn resolve_inherited_profile_for_request(
     parsed_url: &Url,
     has_request_body: bool,
 ) -> Result<Option<ResolvedVaultAuth>, String> {
-    let profile_entries: Vec<(&str, &str, InheritScopeMeta)> = keys
-        .iter()
-        .filter_map(|(scope, cookie_name)| {
-            let meta = decode_inherit_scope(scope)?;
-            (meta.profile == profile).then_some((scope.as_str(), cookie_name.as_str(), meta))
-        })
-        .collect();
-    if profile_entries.is_empty() {
-        return Ok(None);
-    }
-
     let target_host = parsed_url.host_str().unwrap_or("");
-    let matching_entries: Vec<&(&str, &str, InheritScopeMeta)> = profile_entries
-        .iter()
-        .filter(|(_, _, meta)| domain_matches(target_host, &meta.domain))
-        .collect();
+    let mut first_profile_domain: Option<&str> = None;
+    let mut matching_entries: Vec<(&str, &str, InheritScopeRef<'_>)> = Vec::new();
+    for (scope, cookie_name) in keys {
+        let Some(meta) = decode_inherit_scope_ref(scope) else {
+            continue;
+        };
+        if meta.profile != profile {
+            continue;
+        }
+        if first_profile_domain.is_none() {
+            first_profile_domain = Some(meta.domain);
+        }
+        if domain_matches(target_host, meta.domain) {
+            matching_entries.push((scope.as_str(), cookie_name.as_str(), meta));
+        }
+    }
+    let Some(first_domain) = first_profile_domain else {
+        return Ok(None);
+    };
+
     let guard_domain = matching_entries
         .first()
-        .map(|(_, _, meta)| meta.domain.clone())
-        .unwrap_or_else(|| profile_entries[0].2.domain.clone());
+        .map(|(_, _, meta)| meta.domain.to_owned())
+        .unwrap_or_else(|| first_domain.to_owned());
 
     // Enforce physical Read-Only & Domain Boundary guards BEFORE decrypting secrets.
-    enforce_read_only_guard(
+    enforce_read_only_guard_parsed(
         method,
+        parsed_url,
         target_url,
         has_request_body,
         &guard_domain,
@@ -630,14 +810,16 @@ pub(crate) fn resolve_inherited_profile_for_request(
     let now = now_unix_secs();
     let is_https = parsed_url.scheme().eq_ignore_ascii_case("https");
     let req_path = parsed_url.path();
-    let mut cookie_pairs: Vec<(String, String)> = Vec::new();
-    let mut secrets: Vec<String> = Vec::new();
+    let mut cookie_pairs: Vec<(String, String)> = Vec::with_capacity(matching_entries.len());
+    let mut secrets: Vec<String> = Vec::with_capacity(matching_entries.len() + 1);
     let mut bound_persona: Option<String> = None;
     let mut expired_count: usize = 0;
 
     for (scope, cookie_name, meta) in matching_entries {
-        if bound_persona.is_none() && meta.persona.is_some() {
-            bound_persona = meta.persona.clone();
+        if bound_persona.is_none() {
+            if let Some(p) = meta.persona {
+                bound_persona = Some(p.to_owned());
+            }
         }
         let raw_payload = vault
             .get_secret(passphrase.as_bytes(), scope, cookie_name, Some(target_host))
@@ -675,9 +857,10 @@ pub(crate) fn resolve_inherited_profile_for_request(
         let payload_domain = val
             .get("domain")
             .and_then(Value::as_str)
-            .unwrap_or(&meta.domain);
-        enforce_read_only_guard(
+            .unwrap_or(meta.domain);
+        enforce_read_only_guard_parsed(
             method,
+            parsed_url,
             target_url,
             has_request_body,
             payload_domain,
@@ -739,11 +922,7 @@ pub(crate) fn resolve_inherited_profile_for_request(
 
     let mut headers = Vec::new();
     if !cookie_pairs.is_empty() {
-        let cookie_header = cookie_pairs
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let cookie_header = format_cookie_header(&cookie_pairs);
         if cookie_header.len() >= 4 {
             secrets.push(cookie_header.clone());
         }
@@ -877,30 +1056,42 @@ pub fn run(action: InheritAction, no_input: bool) -> Result<(), String> {
             let existing_keys = v.list_keys()?;
             let now = now_unix_secs();
 
+            // Pre-index existing inherited keys for this profile by (domain, cookie_name)
+            // so re-import deduplication runs in O(N + M) instead of O(N * M).
+            let mut existing_by_domain_name: HashMap<(&str, &str), Vec<&str>> =
+                HashMap::with_capacity(existing_keys.len());
+            for (existing_scope, existing_key_id) in &existing_keys {
+                if let Some(meta) = decode_inherit_scope_ref(existing_scope) {
+                    if meta.profile == profile {
+                        existing_by_domain_name
+                            .entry((meta.domain, existing_key_id.as_str()))
+                            .or_default()
+                            .push(existing_scope.as_str());
+                    }
+                }
+            }
+
             let mut imported_domains = BTreeSet::new();
             let mut imported_items = Vec::with_capacity(selected.len());
 
             for cookie in &selected {
                 // Remove any prior inherited entry for the same (profile, domain, cookie_name)
                 // so re-imports update cleanly without stale duplicates.
-                for (existing_scope, existing_key_id) in &existing_keys {
-                    if existing_key_id == &cookie.name {
-                        if let Some(meta) = decode_inherit_scope(existing_scope) {
-                            if meta.profile == profile && meta.domain == cookie.domain {
-                                let _ = v.delete_secret(existing_scope, existing_key_id)?;
-                            }
-                        }
+                if let Some(stale_scopes) =
+                    existing_by_domain_name.remove(&(cookie.domain.as_str(), cookie.name.as_str()))
+                {
+                    for existing_scope in stale_scopes {
+                        let _ = v.delete_secret(existing_scope, &cookie.name)?;
                     }
                 }
 
-                let scope_meta = InheritScopeMeta {
-                    profile: profile.clone(),
-                    domain: cookie.domain.clone(),
-                    persona: bound_persona.clone(),
-                    source_browser: source_browser.clone(),
-                    imported_at_unix: now,
-                };
-                let scope = encode_inherit_scope(&scope_meta);
+                let scope = encode_inherit_scope_parts(
+                    &profile,
+                    &cookie.domain,
+                    bound_persona.as_deref(),
+                    &source_browser,
+                    now,
+                );
                 let payload = build_encrypted_cookie_payload(
                     &profile,
                     cookie,
@@ -962,21 +1153,21 @@ pub fn run(action: InheritAction, no_input: bool) -> Result<(), String> {
             let mut items = Vec::new();
 
             for (scope, cookie_name) in keys {
-                let Some(meta) = decode_inherit_scope(&scope) else {
+                let Some(meta) = decode_inherit_scope_ref(&scope) else {
                     continue;
                 };
                 if let Some(ref p_filter) = profile {
-                    if &meta.profile != p_filter {
+                    if meta.profile != p_filter {
                         continue;
                     }
                 }
                 if let Some(ref d_filter) = domain_filter {
-                    if !domain_matches(&meta.domain, d_filter) && &meta.domain != d_filter {
+                    if !domain_matches(meta.domain, d_filter) && meta.domain != d_filter {
                         continue;
                     }
                 }
-                profiles_set.insert(meta.profile.clone());
-                domains_set.insert(meta.domain.clone());
+                profiles_set.insert(meta.profile.to_owned());
+                domains_set.insert(meta.domain.to_owned());
                 items.push(json!({
                     "profile": meta.profile,
                     "domain": meta.domain,
@@ -1025,23 +1216,26 @@ pub fn run(action: InheritAction, no_input: bool) -> Result<(), String> {
 
             let mut targets: Vec<(String, String, String)> = Vec::new();
             for (scope, cookie_name) in keys {
-                let Some(meta) = decode_inherit_scope(&scope) else {
-                    continue;
+                let domain_owned = {
+                    let Some(meta) = decode_inherit_scope_ref(&scope) else {
+                        continue;
+                    };
+                    if meta.profile != profile {
+                        continue;
+                    }
+                    if let Some(ref d_filter) = domain_filter {
+                        if meta.domain != d_filter && !domain_matches(meta.domain, d_filter) {
+                            continue;
+                        }
+                    }
+                    if let Some(ref c_filter) = cookie {
+                        if &cookie_name != c_filter {
+                            continue;
+                        }
+                    }
+                    meta.domain.to_owned()
                 };
-                if meta.profile != profile {
-                    continue;
-                }
-                if let Some(ref d_filter) = domain_filter {
-                    if &meta.domain != d_filter && !domain_matches(&meta.domain, d_filter) {
-                        continue;
-                    }
-                }
-                if let Some(ref c_filter) = cookie {
-                    if &cookie_name != c_filter {
-                        continue;
-                    }
-                }
-                targets.push((scope, cookie_name, meta.domain));
+                targets.push((scope, cookie_name, domain_owned));
             }
 
             let mut removed_items = Vec::new();
@@ -1180,5 +1374,152 @@ mod tests {
         assert!(cookie_path_matches("/docs/guide", "/docs/"));
         assert!(!cookie_path_matches("/docs-v2", "/docs"));
         assert!(!cookie_path_matches("/other", "/docs"));
+    }
+
+    #[test]
+    #[ignore = "manual release micro-benchmark for Loop 3 Track L3-07"]
+    fn bench_profile_inherit_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Build 2,000-cookie Netscape export & JSON fixture
+        let mut netscape = String::with_capacity(2000 * 96);
+        netscape.push_str("# Netscape HTTP Cookie File\n");
+        let mut json_items = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            let domain = match i % 5 {
+                0 => format!(".docs{}.example.com", i % 20),
+                1 => format!(".checkout{}.stripe.com", i % 10),
+                2 => format!(".news{}.example.org", i % 25),
+                3 => format!(".sso.corp{}.example.com", i % 10),
+                _ => format!(".app{}.example.net", i % 30),
+            };
+            let name = match i % 7 {
+                0 => format!("id_token_{i}"),
+                1 => format!("pref_theme_{i}"),
+                2 => format!("visitor_session_{i}"),
+                3 => format!("refresh_token_{i}"),
+                _ => format!("cookie_key_{i}"),
+            };
+            let prefix = if i % 3 == 0 { "#HttpOnly_" } else { "" };
+            let path = if i % 4 == 0 { "/docs" } else { "/" };
+            let secure = if i % 2 == 0 { "TRUE" } else { "FALSE" };
+            netscape.push_str(&format!(
+                "{prefix}{domain}\tTRUE\t{path}\t{secure}\t1900000000\t{name}\tvalue_payload_{i:06}\n"
+            ));
+            json_items.push(json!({
+                "domain": domain,
+                "name": name,
+                "value": format!("value_payload_{i:06}"),
+                "path": path,
+                "secure": i % 2 == 0,
+                "httpOnly": i % 3 == 0,
+                "expirationDate": 1900000000.0
+            }));
+        }
+        let json_fixture = json!({
+            "browser": "Chrome",
+            "cookies": json_items,
+        })
+        .to_string();
+
+        // 1. Netscape parse x 20 iters
+        let t0 = Instant::now();
+        let mut ns_count = 0usize;
+        for _ in 0..20 {
+            let parsed = parse_browser_export(black_box(&netscape)).unwrap();
+            ns_count += parsed.cookies.len();
+        }
+        let ns_us = t0.elapsed().as_micros();
+
+        // 2. JSON parse x 20 iters
+        let t1 = Instant::now();
+        let mut js_count = 0usize;
+        for _ in 0..20 {
+            let parsed = parse_browser_export(black_box(&json_fixture)).unwrap();
+            js_count += parsed.cookies.len();
+        }
+        let js_us = t1.elapsed().as_micros();
+
+        let parsed = parse_browser_export(&netscape).unwrap();
+
+        // 3. classify_sensitive x 50 iters over 2,000 cookies
+        let t2 = Instant::now();
+        let mut sens_hits = 0usize;
+        for _ in 0..50 {
+            for c in &parsed.cookies {
+                if classify_sensitive(black_box(&c.domain), black_box(&c.name)).is_some() {
+                    sens_hits += 1;
+                }
+            }
+        }
+        let sens_us = t2.elapsed().as_micros();
+
+        // 4. build_encrypted_cookie_payload x 20 iters over 2,000 cookies
+        let t3 = Instant::now();
+        let mut payload_bytes = 0usize;
+        for _ in 0..20 {
+            for c in &parsed.cookies {
+                let s = build_encrypted_cookie_payload(
+                    "bench-prof",
+                    black_box(c),
+                    Some("chrome_mac_ja"),
+                    "chrome",
+                    1_750_000_000,
+                )
+                .unwrap();
+                payload_bytes += s.len();
+            }
+        }
+        let payload_us = t3.elapsed().as_micros();
+
+        // 5. decode_inherit_scope + domain/path matching + Cookie header formatting across 2,000 keys x 20 iters
+        let keys: Vec<(String, String)> = parsed
+            .cookies
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let prof = if i % 2 == 0 {
+                    "target-prof"
+                } else {
+                    "other-prof"
+                };
+                let meta = InheritScopeMeta {
+                    profile: prof.to_owned(),
+                    domain: c.domain.clone(),
+                    persona: Some("chrome_mac_ja".to_owned()),
+                    source_browser: "chrome".to_owned(),
+                    imported_at_unix: 1_750_000_000,
+                };
+                (encode_inherit_scope(&meta), c.name.clone())
+            })
+            .collect();
+        let pairs: Vec<(String, String)> = parsed
+            .cookies
+            .iter()
+            .take(500)
+            .map(|c| (c.name.clone(), c.value.clone()))
+            .collect();
+        let t4 = Instant::now();
+        let mut scope_hits = 0usize;
+        let mut hdr_bytes = 0usize;
+        for _ in 0..20 {
+            for (scope, _name) in &keys {
+                if let Some(meta) = decode_inherit_scope_ref(black_box(scope)) {
+                    if meta.profile == "target-prof"
+                        && domain_matches("docs0.example.com", meta.domain)
+                    {
+                        scope_hits += 1;
+                    }
+                }
+            }
+            let cookie_header = format_cookie_header(black_box(&pairs));
+            hdr_bytes += black_box(cookie_header.len());
+        }
+        let scope_hdr_us = t4.elapsed().as_micros();
+
+        println!(
+            "BENCH_INHERIT netscape_us={ns_us} count={ns_count} | json_us={js_us} count={js_count} | sensitive_us={sens_us} hits={sens_hits} | enc_payload_us={payload_us} bytes={payload_bytes} | scope_hdr_us={scope_hdr_us} hits={scope_hits} hdr_bytes={hdr_bytes}"
+        );
     }
 }
