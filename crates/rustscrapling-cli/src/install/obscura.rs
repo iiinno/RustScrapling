@@ -6,6 +6,7 @@
 //! SHA-256 match. On the platform it is built for, the unpacked binary must
 //! also answer `--version`; otherwise nothing is installed.
 
+use std::io::{BufReader, Read};
 use std::path::{Component, Path};
 use std::time::Duration;
 
@@ -15,10 +16,12 @@ use rustscrapling_browser::installed::{
 use serde_json::{json, Value};
 
 use super::{
-    copy_within, extract, fail, fetch, install_root, io_failure, missing_libraries, runtime,
-    user_digest, verify, write_record, Failure, InstallArgs, MAX_ARCHIVE_BYTES,
-    MAX_EXTRACTED_BYTES,
+    copy_within, extract_file, fail, fetch, fetch_to_file, install_root, io_failure,
+    missing_libraries, runtime, user_digest, verify_digest_and_size, write_record, Failure,
+    InstallArgs, MAX_ARCHIVE_BYTES, MAX_EXTRACTED_BYTES, STREAM_BUF_BYTES,
 };
+#[cfg(test)]
+use super::{extract, verify};
 
 const VERSION: &str = "0.2.8";
 const RELEASES: &str = "https://github.com/h4ckf0r0day/obscura/releases/download";
@@ -154,10 +157,10 @@ fn is_contained(path: &Path) -> bool {
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
-/// Unpack a `.tar.gz` of plain files and directories, writing at most `limit`
-/// bytes. Links and special files are refused.
-pub(super) fn extract_tar_gz(
-    archive: &[u8],
+/// Unpack a `.tar.gz` stream of plain files and directories, writing at most
+/// `limit` bytes. Links and special files are refused.
+fn extract_tar_gz_reader<R: Read>(
+    reader: R,
     destination: &Path,
     limit: u64,
 ) -> Result<u64, Failure> {
@@ -170,7 +173,7 @@ pub(super) fn extract_tar_gz(
     };
     let mut budget = limit;
     let mut files = 0;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(reader));
     for entry in tar.entries().map_err(damaged)? {
         let mut entry = entry.map_err(damaged)?;
         let relative = entry.path().map_err(damaged)?.into_owned();
@@ -209,6 +212,29 @@ pub(super) fn extract_tar_gz(
         files += 1;
     }
     Ok(files)
+}
+
+/// Unpack a `.tar.gz` archive from disk via a buffered file reader (zero full-archive RAM buffering).
+pub(super) fn extract_tar_gz_file(
+    path: &Path,
+    destination: &Path,
+    limit: u64,
+) -> Result<u64, Failure> {
+    let file = std::fs::File::open(path).map_err(io_failure)?;
+    extract_tar_gz_reader(
+        BufReader::with_capacity(STREAM_BUF_BYTES, file),
+        destination,
+        limit,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn extract_tar_gz(
+    archive: &[u8],
+    destination: &Path,
+    limit: u64,
+) -> Result<u64, Failure> {
+    extract_tar_gz_reader(archive, destination, limit)
 }
 
 /// `obscura --version`, which must succeed before the build is activated.
@@ -251,6 +277,7 @@ struct Placed {
 /// Verify `archive`, unpack it through a staging directory and move it to
 /// `directory`. Every failure removes the staging directory and leaves an
 /// existing installation as it was.
+#[cfg(test)]
 fn place(archive: &[u8], pin: &Pin, root: &Path, directory: &Path) -> Result<Placed, Failure> {
     let sha256 = verify(archive, Some(pin.sha256), Some(pin.size))?;
     let staging = root.join(format!(".rustscrapling-install-{}", std::process::id()));
@@ -335,9 +362,33 @@ pub(super) fn run(args: InstallArgs) -> Result<(), Failure> {
         return Ok(());
     }
     std::fs::create_dir_all(&root).map_err(io_failure)?;
+    let archive_path = root.join(format!(
+        ".rustscrapling-obscura-archive-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&archive_path);
     eprintln!("Downloading {url}");
-    let archive = runtime()?.block_on(fetch(&url, Duration::from_secs(900), MAX_ARCHIVE_BYTES))?;
-    let placed = place(&archive, pin, &root, &directory)?;
+    let placed_result = (|| -> Result<Placed, Failure> {
+        let (streamed_digest, streamed_size) = runtime()?.block_on(fetch_to_file(
+            &url,
+            &archive_path,
+            Duration::from_secs(900),
+            MAX_ARCHIVE_BYTES,
+        ))?;
+        place_file_verified(
+            &archive_path,
+            &streamed_digest,
+            streamed_size,
+            pin.platform,
+            pin.asset,
+            pin.sha256,
+            Some(pin.size),
+            &root,
+            &directory,
+        )
+    })();
+    let _ = std::fs::remove_file(&archive_path);
+    let placed = placed_result?;
     if runs_here {
         write_record(
             &root,
@@ -457,8 +508,11 @@ fn parse_obscura_sha256sums(text: &str, asset: &str) -> Option<String> {
     None
 }
 
-fn place_verified(
-    archive: &[u8],
+#[allow(clippy::too_many_arguments)]
+fn place_file_verified(
+    archive_path: &Path,
+    actual_sha256: &str,
+    actual_size: u64,
     platform: &str,
     asset: &str,
     expected_sha256: &str,
@@ -466,15 +520,20 @@ fn place_verified(
     root: &Path,
     directory: &Path,
 ) -> Result<Placed, Failure> {
-    let sha256 = verify(archive, Some(expected_sha256), expected_size)?;
+    let sha256 = verify_digest_and_size(
+        actual_sha256,
+        actual_size,
+        Some(expected_sha256),
+        expected_size,
+    )?;
     let staging = root.join(format!(".rustscrapling-install-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     let result = (|| {
         std::fs::create_dir_all(&staging).map_err(io_failure)?;
         let files = if asset.ends_with(".zip") {
-            extract(archive, &staging, MAX_EXTRACTED_BYTES)?
+            extract_file(archive_path, &staging, MAX_EXTRACTED_BYTES)?
         } else {
-            extract_tar_gz(archive, &staging, MAX_EXTRACTED_BYTES)?
+            extract_tar_gz_file(archive_path, &staging, MAX_EXTRACTED_BYTES)?
         };
         let executable = staging.join(executable_name(platform));
         if !executable.is_file() {
@@ -584,17 +643,35 @@ pub(crate) async fn auto_install_obscura_with_config(
     };
 
     std::fs::create_dir_all(&root).map_err(io_failure)?;
+    let archive_path = root.join(format!(
+        ".rustscrapling-obscura-auto-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&archive_path);
     eprintln!("Obscura not found; auto-installing Obscura v{VERSION} from {url}");
-    let archive = fetch(&url, Duration::from_secs(900), MAX_ARCHIVE_BYTES).await?;
-    let placed = place_verified(
-        &archive,
-        pin.platform,
-        pin.asset,
-        &expected_sha256,
-        expected_size,
-        &root,
-        &directory,
-    )?;
+    let placed_result = async {
+        let (streamed_digest, streamed_size) = fetch_to_file(
+            &url,
+            &archive_path,
+            Duration::from_secs(900),
+            MAX_ARCHIVE_BYTES,
+        )
+        .await?;
+        place_file_verified(
+            &archive_path,
+            &streamed_digest,
+            streamed_size,
+            pin.platform,
+            pin.asset,
+            &expected_sha256,
+            expected_size,
+            &root,
+            &directory,
+        )
+    }
+    .await;
+    let _ = std::fs::remove_file(&archive_path);
+    let placed = placed_result?;
 
     write_record(
         &root,
