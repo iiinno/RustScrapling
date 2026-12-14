@@ -7,8 +7,9 @@
 //! **Rung 0** with automatic fallback and self-healing re-distillation when
 //! the endpoint breaks (`401`/`403`, schema drift, or empty output).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -650,6 +651,10 @@ pub fn distill_from_exchanges(
     let mut candidates = Vec::new();
     let mut considered_json = 0usize;
     let mut total_redacted = 0usize;
+    let mut json_tokens: HashSet<String> = HashSet::with_capacity(256);
+    let mut path_buf = String::with_capacity(64);
+    let mut ascii_buf = String::with_capacity(32);
+    let mut cjk_buf = String::with_capacity(16);
 
     for ex in exchanges {
         if !is_candidate_exchange(ex) {
@@ -666,32 +671,27 @@ pub fn distill_from_exchanges(
         }
         considered_json += 1;
 
-        let mut string_entries: Vec<(String, String)> = Vec::new();
-        collect_json_strings(&json_val, "$", &mut string_entries, 0);
-        if string_entries.is_empty() {
+        json_tokens.clear();
+        path_buf.clear();
+        path_buf.push('$');
+        let mut scan = JsonTokenScan {
+            target_tokens: &target_tokens,
+            json_tokens: &mut json_tokens,
+            matched_paths: Vec::new(),
+            overlap: 0,
+            string_count: 0,
+            total_text_len: 0,
+            ascii_buf: &mut ascii_buf,
+            cjk_buf: &mut cjk_buf,
+        };
+        scan_json_strings(&json_val, &mut path_buf, &mut scan, 0);
+        if scan.string_count == 0 || scan.overlap == 0 {
             continue;
         }
 
-        let mut json_tokens = BTreeSet::new();
-        let mut matched_paths = Vec::new();
-        for (path, text) in &string_entries {
-            let toks = extract_tokens(text);
-            let mut path_hit = false;
-            for t in toks {
-                if target_tokens.contains(&t) {
-                    path_hit = true;
-                }
-                json_tokens.insert(t);
-            }
-            if path_hit && matched_paths.len() < 8 && !matched_paths.contains(path) {
-                matched_paths.push(path.clone());
-            }
-        }
-
-        let overlap = target_tokens.intersection(&json_tokens).count();
-        if overlap == 0 {
-            continue;
-        }
+        let overlap = scan.overlap;
+        let matched_paths = scan.matched_paths;
+        let total_text_len = scan.total_text_len;
         let coverage = overlap as f64 / target_tokens.len().max(1) as f64;
         let precision = overlap as f64 / json_tokens.len().max(1) as f64;
         let f1 = if coverage + precision > 0.0 {
@@ -711,11 +711,7 @@ pub fn distill_from_exchanges(
         } else {
             0.0
         };
-        let rich_text_bonus = if string_entries.iter().map(|(_, s)| s.len()).sum::<usize>() >= 120 {
-            0.07
-        } else {
-            0.0
-        };
+        let rich_text_bonus = if total_text_len >= 120 { 0.07 } else { 0.0 };
         let score = (coverage * 0.65 + f1 * 0.35 + api_path_bonus + rich_text_bonus).min(1.0);
 
         let (endpoint, redacted_count, _) =
@@ -981,8 +977,7 @@ fn is_candidate_exchange(ex: &CapturedExchange) -> bool {
             return false;
         }
     }
-    let method = ex.method.to_ascii_uppercase();
-    if method != "GET" && method != "POST" {
+    if !ex.method.eq_ignore_ascii_case("GET") && !ex.method.eq_ignore_ascii_case("POST") {
         return false;
     }
     let Ok(parsed) = Url::parse(&ex.url) else {
@@ -992,23 +987,30 @@ fn is_candidate_exchange(ex: &CapturedExchange) -> bool {
         return false;
     }
     if let Some(host) = parsed.host_str() {
-        let lower = host.to_ascii_lowercase();
-        if TELEMETRY_HOST_SUFFIXES
-            .iter()
-            .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
-        {
+        let host_bytes = host.as_bytes();
+        if TELEMETRY_HOST_SUFFIXES.iter().any(|suffix| {
+            host.eq_ignore_ascii_case(suffix)
+                || (host_bytes.len() > suffix.len()
+                    && host_bytes[host_bytes.len() - suffix.len() - 1] == b'.'
+                    && crate::util::ends_with_ascii_ci(host_bytes, suffix.as_bytes()))
+        }) {
             return false;
         }
     }
     if let Some(rt) = ex.resource_type.as_deref() {
-        let rt_l = rt.to_ascii_lowercase();
-        if !matches!(rt_l.as_str(), "xhr" | "fetch" | "other" | "") {
+        if !rt.is_empty()
+            && !rt.eq_ignore_ascii_case("xhr")
+            && !rt.eq_ignore_ascii_case("fetch")
+            && !rt.eq_ignore_ascii_case("other")
+        {
             return false;
         }
     }
     if let Some(mime) = ex.mime_type.as_deref() {
-        let mime_l = mime.to_ascii_lowercase();
-        if !mime_l.contains("json") && !mime_l.contains("graphql") && !mime_l.contains("text/plain")
+        let mime_bytes = mime.as_bytes();
+        if !crate::util::contains_ascii_ci(mime_bytes, b"json")
+            && !crate::util::contains_ascii_ci(mime_bytes, b"graphql")
+            && !crate::util::contains_ascii_ci(mime_bytes, b"text/plain")
         {
             return false;
         }
@@ -1019,8 +1021,10 @@ fn is_candidate_exchange(ex: &CapturedExchange) -> bool {
 }
 
 fn is_graphql_exchange(ex: &CapturedExchange) -> bool {
-    let url_l = ex.url.to_ascii_lowercase();
-    if url_l.contains("graphql") || url_l.contains("/gql") {
+    let url_bytes = ex.url.as_bytes();
+    if crate::util::contains_ascii_ci(url_bytes, b"graphql")
+        || crate::util::contains_ascii_ci(url_bytes, b"/gql")
+    {
         return true;
     }
     ex.request_body
@@ -1305,8 +1309,24 @@ fn redact_url_for_display(raw: &str) -> String {
     u.to_string()
 }
 
-fn collect_json_strings(val: &Value, path: &str, out: &mut Vec<(String, String)>, depth: usize) {
-    if depth > 12 || out.len() >= 512 {
+struct JsonTokenScan<'a> {
+    target_tokens: &'a HashSet<String>,
+    json_tokens: &'a mut HashSet<String>,
+    matched_paths: Vec<String>,
+    overlap: usize,
+    string_count: usize,
+    total_text_len: usize,
+    ascii_buf: &'a mut String,
+    cjk_buf: &'a mut String,
+}
+
+fn scan_json_strings(
+    val: &Value,
+    path_buf: &mut String,
+    scan: &mut JsonTokenScan<'_>,
+    depth: usize,
+) {
+    if depth > 12 || scan.string_count >= 512 {
         return;
     }
     match val {
@@ -1316,92 +1336,151 @@ fn collect_json_strings(val: &Value, path: &str, out: &mut Vec<(String, String)>
                 && !trimmed.starts_with("http://")
                 && !trimmed.starts_with("https://")
             {
-                out.push((path.to_owned(), trimmed.to_owned()));
+                scan.string_count += 1;
+                scan.total_text_len += trimmed.len();
+                let mut path_hit = false;
+                for_each_token(trimmed, scan.ascii_buf, scan.cjk_buf, |tok| {
+                    let is_target = scan.target_tokens.contains(tok);
+                    if is_target {
+                        path_hit = true;
+                    }
+                    if !scan.json_tokens.contains(tok) {
+                        scan.json_tokens.insert(tok.to_owned());
+                        if is_target {
+                            scan.overlap += 1;
+                        }
+                    }
+                });
+                if path_hit
+                    && scan.matched_paths.len() < 8
+                    && !scan.matched_paths.iter().any(|p| p == path_buf)
+                {
+                    scan.matched_paths.push(path_buf.clone());
+                }
             }
         }
         Value::Array(arr) => {
+            let base_len = path_buf.len();
+            path_buf.push_str("[]");
             for item in arr.iter().take(64) {
-                let child_path = format!("{path}[]");
-                collect_json_strings(item, &child_path, out, depth + 1);
+                if scan.string_count >= 512 {
+                    break;
+                }
+                scan_json_strings(item, path_buf, scan, depth + 1);
             }
+            path_buf.truncate(base_len);
         }
         Value::Object(map) => {
+            let base_len = path_buf.len();
             for (k, v) in map {
+                if scan.string_count >= 512 {
+                    break;
+                }
                 if is_sensitive_header_name(k) {
                     continue;
                 }
-                let child_path = format!("{path}.{k}");
-                collect_json_strings(v, &child_path, out, depth + 1);
+                path_buf.push('.');
+                path_buf.push_str(k);
+                scan_json_strings(v, path_buf, scan, depth + 1);
+                path_buf.truncate(base_len);
             }
         }
         _ => {}
     }
 }
 
-fn extract_tokens(text: &str) -> BTreeSet<String> {
-    let mut tokens = BTreeSet::new();
-    let mut ascii_buf = String::new();
-    let mut cjk_buf = String::new();
+fn for_each_token(
+    text: &str,
+    ascii_buf: &mut String,
+    cjk_buf: &mut String,
+    mut emit: impl FnMut(&str),
+) {
+    ascii_buf.clear();
+    cjk_buf.clear();
+    let mut cjk_len = 0usize;
 
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() {
-            if cjk_buf.chars().count() >= 2 {
-                tokens.insert(cjk_buf.clone());
+            if cjk_len >= 2 {
+                emit(cjk_buf.as_str());
             }
             cjk_buf.clear();
+            cjk_len = 0;
             ascii_buf.push(ch.to_ascii_lowercase());
         } else if crate::is_cjk_char(ch) {
             if ascii_buf.len() >= 3 {
-                tokens.insert(ascii_buf.clone());
+                emit(ascii_buf.as_str());
             }
             ascii_buf.clear();
             cjk_buf.push(ch);
-            if cjk_buf.chars().count() >= 4 {
-                tokens.insert(cjk_buf.clone());
+            cjk_len += 1;
+            if cjk_len >= 4 {
+                emit(cjk_buf.as_str());
                 cjk_buf.clear();
+                cjk_len = 0;
             }
         } else {
             if ascii_buf.len() >= 3 {
-                tokens.insert(ascii_buf.clone());
+                emit(ascii_buf.as_str());
             }
             ascii_buf.clear();
-            if cjk_buf.chars().count() >= 2 {
-                tokens.insert(cjk_buf.clone());
+            if cjk_len >= 2 {
+                emit(cjk_buf.as_str());
             }
             cjk_buf.clear();
+            cjk_len = 0;
         }
     }
     if ascii_buf.len() >= 3 {
-        tokens.insert(ascii_buf);
+        emit(ascii_buf.as_str());
     }
-    if cjk_buf.chars().count() >= 2 {
-        tokens.insert(cjk_buf);
+    if cjk_len >= 2 {
+        emit(cjk_buf.as_str());
     }
+}
+
+fn extract_tokens(text: &str) -> HashSet<String> {
+    let mut tokens = HashSet::with_capacity((text.len() / 16).clamp(16, 4096));
+    let mut ascii_buf = String::with_capacity(32);
+    let mut cjk_buf = String::with_capacity(16);
+    for_each_token(text, &mut ascii_buf, &mut cjk_buf, |tok| {
+        if !tokens.contains(tok) {
+            tokens.insert(tok.to_owned());
+        }
+    });
     tokens
 }
 
 fn render_json_as_html(playbook_id: &str, endpoint_url: &str, val: &Value) -> (String, usize) {
-    let mut sections = Vec::new();
+    let mut html = String::with_capacity(4096);
+    html.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>");
+    crate::util::push_html_escaped(&mut html, playbook_id);
+    html.push_str("</title></head><body><main data-distilled-api=\"");
+    crate::util::push_html_escaped(&mut html, &redact_url_for_display(endpoint_url));
+    html.push_str("\">");
     let mut total_chars = 0usize;
-    render_json_node(val, None, &mut sections, &mut total_chars, 0);
-    let body = sections.join("\n");
-    let escaped_id = html_escape(playbook_id);
-    let escaped_url = html_escape(&redact_url_for_display(endpoint_url));
-    let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{escaped_id}</title></head>\
-         <body><main data-distilled-api=\"{escaped_url}\">{body}</main></body></html>"
+    let mut section_count = 0usize;
+    render_json_node(
+        val,
+        None,
+        &mut html,
+        &mut section_count,
+        &mut total_chars,
+        0,
     );
+    html.push_str("</main></body></html>");
     (html, total_chars)
 }
 
 fn render_json_node(
     val: &Value,
     key: Option<&str>,
-    out: &mut Vec<String>,
+    out: &mut String,
+    section_count: &mut usize,
     total_chars: &mut usize,
     depth: usize,
 ) {
-    if depth > 10 || out.len() >= 400 {
+    if depth > 10 || *section_count >= 400 {
         return;
     }
     match val {
@@ -1411,22 +1490,44 @@ fn render_json_node(
                 return;
             }
             *total_chars += trimmed.chars().count();
-            let esc = html_escape(trimmed);
-            match key.map(str::to_ascii_lowercase).as_deref() {
-                Some("title" | "headline" | "name") if depth <= 3 => {
-                    out.push(format!("<h2>{esc}</h2>"));
-                }
-                _ => out.push(format!("<p>{esc}</p>")),
+            if *section_count > 0 {
+                out.push('\n');
             }
+            let is_heading = depth <= 3
+                && key.is_some_and(|k| {
+                    k.eq_ignore_ascii_case("title")
+                        || k.eq_ignore_ascii_case("headline")
+                        || k.eq_ignore_ascii_case("name")
+                });
+            if is_heading {
+                out.push_str("<h2>");
+                crate::util::push_html_escaped(out, trimmed);
+                out.push_str("</h2>");
+            } else {
+                out.push_str("<p>");
+                crate::util::push_html_escaped(out, trimmed);
+                out.push_str("</p>");
+            }
+            *section_count += 1;
         }
         Value::Array(arr) => {
             for item in arr.iter().take(100) {
+                if *section_count >= 400 {
+                    break;
+                }
                 if item.is_object() {
-                    out.push("<article>".to_owned());
-                    render_json_node(item, None, out, total_chars, depth + 1);
-                    out.push("</article>".to_owned());
+                    if *section_count > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str("<article>");
+                    *section_count += 1;
+                    render_json_node(item, None, out, section_count, total_chars, depth + 1);
+                    if *section_count < 400 {
+                        out.push_str("\n</article>");
+                        *section_count += 1;
+                    }
                 } else {
-                    render_json_node(item, None, out, total_chars, depth + 1);
+                    render_json_node(item, None, out, section_count, total_chars, depth + 1);
                 }
             }
         }
@@ -1443,7 +1544,14 @@ fn render_json_node(
                 "text",
             ] {
                 if let Some(v) = map.get(preferred) {
-                    render_json_node(v, Some(preferred), out, total_chars, depth + 1);
+                    render_json_node(
+                        v,
+                        Some(preferred),
+                        out,
+                        section_count,
+                        total_chars,
+                        depth + 1,
+                    );
                 }
             }
             for (k, v) in map {
@@ -1461,25 +1569,26 @@ fn render_json_node(
                 {
                     continue;
                 }
-                render_json_node(v, Some(k), out, total_chars, depth + 1);
+                render_json_node(v, Some(k), out, section_count, total_chars, depth + 1);
             }
         }
         Value::Number(n) => {
             if let Some(k) = key {
-                let text = format!("{k}: {n}");
-                *total_chars += text.chars().count();
-                out.push(format!("<p>{}</p>", html_escape(&text)));
+                if *section_count > 0 {
+                    out.push('\n');
+                }
+                let start_len = out.len();
+                out.push_str("<p>");
+                crate::util::push_html_escaped(out, k);
+                out.push_str(": ");
+                let _ = write!(out, "{n}");
+                *total_chars += out[start_len + 3..].chars().count();
+                out.push_str("</p>");
+                *section_count += 1;
             }
         }
         _ => {}
     }
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn now_epoch_s() -> u64 {

@@ -14,7 +14,8 @@
 //! acquisition. Callers that print text keep the upstream `Response.text`
 //! default (replacement characters) through [`crate::FetchResponse::text`].
 
-use crate::{blocked_page, is_challenge, FetchError, FetchErrorKind, FetchResponse, FetchTier};
+use crate::util::{contains_ascii_ci, starts_with_ascii_ci};
+use crate::{is_challenge, FetchError, FetchErrorKind, FetchResponse, FetchTier};
 use encoding_rs::{Encoding, UTF_8};
 use regex::Regex;
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
@@ -23,6 +24,7 @@ use rustscrapling_extract::{
     ExtractedPage, PdfError, PdfExtractOptions,
 };
 use rustscrapling_http::HttpResponse;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 /// Borrowed acquisition metadata. Browser tiers contain UTF-8 DOM, not HTTP bytes.
@@ -130,7 +132,7 @@ impl<'a> ContentInput<'a> {
             return false;
         }
         self.browser_dom()
-            || self.content_type().to_ascii_lowercase().contains("html")
+            || contains_ascii_ci(self.content_type().as_bytes(), b"html")
             || looks_html(self.body)
     }
 
@@ -157,21 +159,32 @@ impl<'a> ContentInput<'a> {
         Ok((encoding, 0))
     }
 
-    /// Decode the body for acceptance. A browser DOM must be UTF-8; HTML must
-    /// match its declared charset strictly; other bodies keep upstream's
-    /// replacement-tolerant decode.
-    pub fn decode_source(&self) -> Result<String, FetchError> {
+    /// Zero-copy decode when the body is already valid UTF-8, allocating only
+    /// when transcoding from a non-UTF-8 charset or replacing invalid bytes.
+    pub(crate) fn decode_source_cow(&self) -> Result<Cow<'a, str>, FetchError> {
         if self.browser_dom() {
             return std::str::from_utf8(self.body)
-                .map(str::to_owned)
+                .map(Cow::Borrowed)
                 .map_err(|_| {
                     self.failure(FetchErrorKind::DecodeFailed, "Browser DOM is not UTF-8")
                 });
         }
         let (encoding, skip) = self.source_encoding()?;
         let bytes = &self.body[skip..];
+        if encoding == UTF_8 {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return Ok(Cow::Borrowed(text));
+            }
+            if self.html_document() {
+                return Err(self.failure(
+                    FetchErrorKind::DecodeFailed,
+                    "Body does not match its declared charset",
+                ));
+            }
+            return Ok(String::from_utf8_lossy(bytes));
+        }
         if let Some(text) = encoding.decode_without_bom_handling_and_without_replacement(bytes) {
-            return Ok(text.into_owned());
+            return Ok(text);
         }
         if self.html_document() {
             return Err(self.failure(
@@ -181,7 +194,14 @@ impl<'a> ContentInput<'a> {
         }
         // Non-document body: upstream keeps the raw bytes and decodes text
         // callers with replacement, so the acquisition still succeeded.
-        Ok(encoding.decode_without_bom_handling(bytes).0.into_owned())
+        Ok(encoding.decode_without_bom_handling(bytes).0)
+    }
+
+    /// Decode the body for acceptance. A browser DOM must be UTF-8; HTML must
+    /// match its declared charset strictly; other bodies keep upstream's
+    /// replacement-tolerant decode.
+    pub fn decode_source(&self) -> Result<String, FetchError> {
+        self.decode_source_cow().map(Cow::into_owned)
     }
 
     fn is_html(&self, source: &str) -> bool {
@@ -189,7 +209,7 @@ impl<'a> ContentInput<'a> {
             return false;
         }
         self.browser_dom()
-            || self.content_type().to_ascii_lowercase().contains("html")
+            || contains_ascii_ci(self.content_type().as_bytes(), b"html")
             || looks_html(source.as_bytes())
     }
 
@@ -237,13 +257,13 @@ impl<'a> ContentInput<'a> {
         {
             return Vec::new();
         }
-        let Ok(source) = self.decode_source() else {
+        let Ok(source) = self.decode_source_cow() else {
             return Vec::new();
         };
         if !self.is_html(&source) {
             return Vec::new();
         }
-        let meaningful = content_text_len(&source);
+        let meaningful = content_text_len_bounded(&source, THIN_CONTENT_WARNING_CHARS);
         if meaningful > 0 && meaningful < THIN_CONTENT_WARNING_CHARS {
             vec!["thin_content".into()]
         } else {
@@ -276,6 +296,7 @@ impl<'a> ContentInput<'a> {
         query: Option<&str>,
         pdf_options: Option<PdfExtractOptions>,
     ) -> Result<DecodedContent, FetchError> {
+        let need_extracted = pdf_options.is_some();
         let is_raw_2xx_pdf = (200..300).contains(&self.status)
             && !self.browser_dom()
             && self.body.starts_with(b"%PDF-");
@@ -295,7 +316,12 @@ impl<'a> ContentInput<'a> {
             .with_status(self.status)
             .with_retry_after_s(retry_after_s));
         }
-        if !is_raw_2xx_pdf && blocked_page(self.status, self.body) {
+        // `waf_defect()` already evaluated `classify_waf(status, headers, body)`
+        // (which is a strict superset of `classify_waf(status, &[], body)` and
+        // `is_challenge(body)`), so only bare 403/429 statuses or challenge bodies
+        // remain here.
+        if !is_raw_2xx_pdf && (self.status == 403 || self.status == 429 || is_challenge(self.body))
+        {
             return Err(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
         if !(200..300).contains(&self.status) && self.status != 304 {
@@ -358,20 +384,29 @@ impl<'a> ContentInput<'a> {
                 warnings: Vec::new(),
             });
         }
-        let source = self.decode_source()?;
+        let source_cow = self.decode_source_cow()?;
+        let source: &str = &source_cow;
+        let html = self.is_html(source);
+        // Single fused bounded body scan shared by Akamai reference check,
+        // interstitial detection, empty-body check, render-error detection,
+        // and thin_content warning.
+        let (collapsed_text, collapsed_too_long) =
+            extract_collapsed_body_text(source, INTERSTITIAL_MAX_TEXT);
         if !is_raw_2xx_pdf
-            && crate::waf::is_akamai_error_reference_source(
-                &source,
+            && crate::waf::is_akamai_error_reference_from_collapsed(
+                &collapsed_text,
+                collapsed_too_long,
                 crate::waf::has_akamai_headers(self.headers),
             )
         {
             return Err(self.waf_error(crate::waf::WafVendor::Akamai));
         }
-        if is_challenge(source.as_bytes()) {
+        // Only re-check `is_challenge` on decoded source when transcoding
+        // produced different bytes than `self.body` (e.g. Shift_JIS / UTF-16).
+        if matches!(source_cow, Cow::Owned(_)) && is_challenge(source.as_bytes()) {
             return Err(self.failure(FetchErrorKind::Blocked, "Source returned a challenge"));
         }
-        let html = self.is_html(&source);
-        if html && is_interstitial(&source) {
+        if html && is_interstitial_from_collapsed(&collapsed_text, collapsed_too_long) {
             return Err(self.failure(
                 FetchErrorKind::Blocked,
                 "Source returned a bot check instead of the page",
@@ -379,21 +414,26 @@ impl<'a> ContentInput<'a> {
         }
         if self.allows_empty_body(html) && source.trim().is_empty() {
             return Ok(DecodedContent {
-                source,
+                source: if need_extracted {
+                    source_cow.into_owned()
+                } else {
+                    String::new()
+                },
                 extracted: None,
                 binary: None,
                 warnings: Vec::new(),
             });
         }
         if html {
-            let visible_raw = content_text_len(&source);
-            if visible_raw == 0 && !self.allows_empty_body(html) {
-                if let Some(reason) = crate::login_wall::detect_login_wall(self.url, &source, 0) {
+            if collapsed_text.is_empty() && !self.allows_empty_body(html) {
+                if let Some(reason) = crate::login_wall::detect_login_wall(self.url, source, 0) {
                     return Err(self.login_wall_error(reason));
                 }
-                return Err(self.empty_or_renderable(&source));
+                return Err(self.empty_or_renderable(source));
             }
-            if let Some(snippet) = detect_render_error(&source) {
+            if let Some(snippet) =
+                detect_render_error_from_collapsed(&collapsed_text, collapsed_too_long)
+            {
                 return Err(FetchError::new(
                     FetchErrorKind::RenderFailed,
                     format!("Rendered page contains a client-side error: {snippet}"),
@@ -401,8 +441,26 @@ impl<'a> ContentInput<'a> {
                 )
                 .with_status(self.status));
             }
+            // Fast path for `defect()` (`!need_extracted`): when the page has
+            // rich non-chrome visible prose (>= 120 chars outside nav/header/
+            // footer/aside/script/style) and no login-wall signal, HTML5
+            // readability extraction is guaranteed to succeed with non-empty
+            // output and no thin-browser defect.
+            if !need_extracted
+                && collapsed_too_long
+                && !crate::login_wall::is_login_url(self.url)
+                && !crate::login_wall::has_password_input_fast(source)
+                && has_non_chrome_visible_text(source, MIN_BROWSER_SCRIPTED_TEXT)
+            {
+                return Ok(DecodedContent {
+                    source: String::new(),
+                    extracted: None,
+                    binary: None,
+                    warnings: Vec::new(),
+                });
+            }
             let page = extract(
-                &source,
+                source,
                 ExtractOptions {
                     page_url: Some(self.url),
                     query,
@@ -411,7 +469,7 @@ impl<'a> ContentInput<'a> {
             )
             .map_err(|_| self.failure(FetchErrorKind::DecodeFailed, "HTML extraction failed"))?;
             if let Some(reason) =
-                crate::login_wall::detect_login_wall(self.url, &source, page.stats.extracted_chars)
+                crate::login_wall::detect_login_wall(self.url, source, page.stats.extracted_chars)
             {
                 return Err(self.login_wall_error(reason));
             }
@@ -420,22 +478,41 @@ impl<'a> ContentInput<'a> {
             {
                 return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
             }
-            if let Some(err) = self.thin_scripted_browser_defect(&source, page.stats.page_chars) {
+            if let Some(err) = self.thin_scripted_browser_defect(source, page.stats.page_chars) {
                 return Err(err);
             }
-            let warnings = self.warnings();
+            let warnings = if !need_extracted {
+                Vec::new()
+            } else if !collapsed_too_long {
+                let meaningful = meaningful_char_count(&collapsed_text);
+                if meaningful > 0 && meaningful < THIN_CONTENT_WARNING_CHARS {
+                    vec!["thin_content".into()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             return Ok(DecodedContent {
-                source,
+                source: if need_extracted {
+                    source_cow.into_owned()
+                } else {
+                    String::new()
+                },
                 extracted: Some(page),
                 binary: None,
                 warnings,
             });
         }
-        if meaningful_char_count(&source) == 0 {
+        if meaningful_char_count(source) == 0 {
             return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
         }
         Ok(DecodedContent {
-            source,
+            source: if need_extracted {
+                source_cow.into_owned()
+            } else {
+                String::new()
+            },
             extracted: None,
             binary: None,
             warnings: Vec::new(),
@@ -543,10 +620,12 @@ fn charset_parameter(value: &str) -> Option<String> {
 
 fn looks_html(body: &[u8]) -> bool {
     let prefix = &body[..body.len().min(256)];
-    let text = String::from_utf8_lossy(prefix)
-        .trim_start()
-        .to_ascii_lowercase();
-    text.starts_with("<!doctype html") || text.starts_with("<html")
+    let start = prefix
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(prefix.len());
+    let trimmed = &prefix[start..];
+    starts_with_ascii_ci(trimmed, b"<!doctype html") || starts_with_ascii_ci(trimmed, b"<html")
 }
 
 fn html_charset(body: &[u8]) -> Option<String> {
@@ -573,6 +652,9 @@ fn html_charset(body: &[u8]) -> Option<String> {
 }
 
 pub(crate) fn has_executable_script(source: &str) -> bool {
+    if !contains_ascii_ci(source.as_bytes(), b"<script") {
+        return false;
+    }
     let Ok(dom) = parse_html(source, &Html5Options::default()) else {
         return false;
     };
@@ -580,15 +662,11 @@ pub(crate) fn has_executable_script(source: &str) -> bool {
         if dom.node(id).tag != "script" {
             return false;
         }
-        let kind = dom
-            .attr(id, "type")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        matches!(
-            kind.as_str(),
-            "" | "module" | "text/javascript" | "application/javascript"
-        )
+        let kind = dom.attr(id, "type").unwrap_or("").trim();
+        kind.is_empty()
+            || kind.eq_ignore_ascii_case("module")
+            || kind.eq_ignore_ascii_case("text/javascript")
+            || kind.eq_ignore_ascii_case("application/javascript")
     })
 }
 
@@ -607,19 +685,85 @@ pub(crate) fn meaningful_char_count(s: &str) -> usize {
     s.chars().filter(|&ch| !is_ignorable_char(ch)).count()
 }
 
-/// Visible text length of an HTML source, ignoring document metadata,
-/// whitespace, and zero-width characters.
-///
-/// `<head>`, `<title>`, `<script>`, `<style>` and comments do not count as
-/// content: a page that only carries a title, script tag, or zero-width
-/// characters is not usable.
-pub(crate) fn content_text_len(source: &str) -> usize {
+/// Bounded visible text length of an HTML source, ignoring document metadata,
+/// whitespace, and zero-width characters, stopping once `limit` meaningful
+/// characters have been counted.
+pub(crate) fn content_text_len_bounded(source: &str, limit: usize) -> usize {
     let mut count = 0usize;
     walk_text_slices(source, |slice| {
-        count += meaningful_char_count(slice);
+        for ch in slice.chars() {
+            if !is_ignorable_char(ch) {
+                count += 1;
+                if count >= limit {
+                    return false;
+                }
+            }
+        }
         true
     });
     count
+}
+
+/// Fast zero-allocation check for whether `source` contains at least `min_chars`
+/// meaningful visible characters outside `<head>`, `<script>`, `<style>`,
+/// `<title>`, `<nav>`, `<header>`, `<footer>`, `<aside>`, `<noscript>`,
+/// `<template>`, and HTML comments.
+fn has_non_chrome_visible_text(source: &str, min_chars: usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut index = 0usize;
+    let mut count = 0usize;
+    while index < bytes.len() {
+        let Some(rel) = bytes[index..].iter().position(|&b| b == b'<') else {
+            for ch in source[index..].chars() {
+                if !is_ignorable_char(ch) {
+                    count += 1;
+                    if count >= min_chars {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        let tag_pos = index + rel;
+        if index < tag_pos {
+            for ch in source[index..tag_pos].chars() {
+                if !is_ignorable_char(ch) {
+                    count += 1;
+                    if count >= min_chars {
+                        return true;
+                    }
+                }
+            }
+        }
+        let rest = &bytes[tag_pos..];
+        let advance = if rest.starts_with(b"<!--") {
+            skip_past(rest, b"-->")
+        } else if starts_tag(rest, b"<script") {
+            skip_element(rest, b"</script")
+        } else if starts_tag(rest, b"<style") {
+            skip_element(rest, b"</style")
+        } else if starts_tag(rest, b"<head") {
+            skip_head(rest)
+        } else if starts_tag(rest, b"<title") {
+            skip_element(rest, b"</title")
+        } else if starts_tag(rest, b"<nav") {
+            skip_element(rest, b"</nav")
+        } else if starts_tag(rest, b"<header") {
+            skip_element(rest, b"</header")
+        } else if starts_tag(rest, b"<footer") {
+            skip_element(rest, b"</footer")
+        } else if starts_tag(rest, b"<aside") {
+            skip_element(rest, b"</aside")
+        } else if starts_tag(rest, b"<noscript") {
+            skip_element(rest, b"</noscript")
+        } else if starts_tag(rest, b"<template") {
+            skip_element(rest, b"</template")
+        } else {
+            skip_tag(rest)
+        };
+        index = tag_pos + advance;
+    }
+    false
 }
 
 /// Feeds contiguous UTF-8 text slices outside comments, `<head>`, `<script>`,
@@ -627,39 +771,33 @@ pub(crate) fn content_text_len(source: &str) -> usize {
 fn walk_text_slices<'a>(source: &'a str, mut visit: impl FnMut(&'a str) -> bool) {
     let bytes = source.as_bytes();
     let mut index = 0usize;
-    let mut text_start = 0usize;
     while index < bytes.len() {
-        let rest = &bytes[index..];
-        let skip = if rest.starts_with(b"<!--") {
-            Some((skip_past(rest, b"-->"), false))
-        } else if starts_tag(rest, b"<script") {
-            Some((skip_element(rest, b"</script"), false))
-        } else if starts_tag(rest, b"<style") {
-            Some((skip_element(rest, b"</style"), false))
-        } else if starts_tag(rest, b"<head") {
-            Some((skip_head(rest), false))
-        } else if starts_tag(rest, b"<title") {
-            Some((skip_element(rest, b"</title"), false))
-        } else if rest[0] == b'<' {
-            Some((skip_tag(rest), true))
-        } else {
-            None
+        let Some(rel) = bytes[index..].iter().position(|&b| b == b'<') else {
+            let _ = visit(&source[index..]);
+            return;
         };
-        if let Some((advance, separator)) = skip {
-            if text_start < index && !visit(&source[text_start..index]) {
-                return;
-            }
-            if separator && !visit(" ") {
-                return;
-            }
-            index += advance;
-            text_start = index;
-            continue;
+        let tag_pos = index + rel;
+        if index < tag_pos && !visit(&source[index..tag_pos]) {
+            return;
         }
-        index += 1;
-    }
-    if text_start < bytes.len() {
-        let _ = visit(&source[text_start..]);
+        let rest = &bytes[tag_pos..];
+        let (advance, separator) = if rest.starts_with(b"<!--") {
+            (skip_past(rest, b"-->"), false)
+        } else if starts_tag(rest, b"<script") {
+            (skip_element(rest, b"</script"), false)
+        } else if starts_tag(rest, b"<style") {
+            (skip_element(rest, b"</style"), false)
+        } else if starts_tag(rest, b"<head") {
+            (skip_head(rest), false)
+        } else if starts_tag(rest, b"<title") {
+            (skip_element(rest, b"</title"), false)
+        } else {
+            (skip_tag(rest), true)
+        };
+        if separator && !visit(" ") {
+            return;
+        }
+        index = tag_pos + advance;
     }
 }
 
@@ -727,9 +865,8 @@ const APP_ERROR_PHRASES: &[&str] = &[
 
 /// Detect client-side app error screens / uncaught JS exceptions when the
 /// rendered body is thin/error-only, returning a concise snippet for the error.
-pub(crate) fn detect_render_error(source: &str) -> Option<String> {
-    let (text, too_long) = extract_collapsed_body_text(source, RENDER_ERROR_MAX_TEXT);
-    if too_long || text.is_empty() {
+fn detect_render_error_from_collapsed(text: &str, too_long: bool) -> Option<String> {
+    if too_long || text.is_empty() || text.chars().count() > RENDER_ERROR_MAX_TEXT {
         return None;
     }
     let exception_pos = JS_EXCEPTION_MARKERS.iter().find_map(|marker| {
@@ -743,13 +880,13 @@ pub(crate) fn detect_render_error(source: &str) -> Option<String> {
         })
     });
     let match_pos = exception_pos.or_else(|| {
-        let lower = text.to_ascii_lowercase();
+        let bytes = text.as_bytes();
         APP_ERROR_PHRASES
             .iter()
-            .find_map(|phrase| lower.find(phrase))
+            .find_map(|phrase| crate::util::find_ascii_ci(bytes, phrase.as_bytes()))
     })?;
     if text.chars().count() <= 220 {
-        return Some(text);
+        return Some(text.to_owned());
     }
     let start = if text.is_char_boundary(match_pos) {
         match_pos
@@ -795,21 +932,52 @@ const INTERSTITIAL_PROMPTS: &[&str] = &[
 
 pub fn is_interstitial(source: &str) -> bool {
     let (text, too_long) = extract_collapsed_body_text(source, INTERSTITIAL_MAX_TEXT);
-    if too_long {
+    is_interstitial_from_collapsed(&text, too_long)
+}
+
+fn is_interstitial_from_collapsed(text: &str, too_long: bool) -> bool {
+    if too_long || text.is_empty() {
         return false;
     }
-    let text = text
-        .to_ascii_lowercase()
-        .replace('\u{2019}', "'")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'");
+    let mut normalized = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if bytes[i..].starts_with(b"&#39;") {
+                normalized.push('\'');
+                i += 5;
+                continue;
+            }
+            if starts_with_ascii_ci(&bytes[i..], b"&apos;") {
+                normalized.push('\'');
+                i += 6;
+                continue;
+            }
+        }
+        if bytes[i] == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x99 {
+            normalized.push('\'');
+            i += 3;
+            continue;
+        }
+        let b = bytes[i];
+        if b.is_ascii() {
+            normalized.push(b.to_ascii_lowercase() as char);
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            normalized.push(ch);
+            i += ch.len_utf8();
+        }
+    }
     INTERSTITIAL_PROMPTS
         .iter()
-        .any(|prompt| text.contains(prompt))
+        .any(|prompt| normalized.contains(prompt))
 }
 
 /// Whether `bytes` begins with the tag `name` rather than a longer tag such as
 /// `<header>` for `<head`.
+#[inline]
 fn starts_tag(bytes: &[u8], name: &[u8]) -> bool {
     if bytes.len() < name.len() + 1 || !bytes[..name.len()].eq_ignore_ascii_case(name) {
         return false;
@@ -822,8 +990,19 @@ fn starts_tag(bytes: &[u8], name: &[u8]) -> bool {
 
 /// Offset just past the next occurrence of `needle`, or the end of the slice.
 fn skip_past(bytes: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let first = needle[0];
     let mut index = 0usize;
     while index + needle.len() <= bytes.len() {
+        let Some(rel) = bytes[index..bytes.len() - needle.len() + 1]
+            .iter()
+            .position(|&b| b == first)
+        else {
+            break;
+        };
+        index += rel;
         if bytes[index..].starts_with(needle) {
             return index + needle.len();
         }
@@ -837,6 +1016,10 @@ fn skip_past(bytes: &[u8], needle: &[u8]) -> usize {
 fn skip_head(bytes: &[u8]) -> usize {
     let mut index = 0usize;
     while index < bytes.len() {
+        let Some(rel) = bytes[index..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        index += rel;
         let rest = &bytes[index..];
         if starts_tag(rest, b"</head") || starts_tag(rest, b"<body") {
             return index + skip_tag(rest);
@@ -850,6 +1033,13 @@ fn skip_head(bytes: &[u8]) -> usize {
 fn skip_element(bytes: &[u8], close: &[u8]) -> usize {
     let mut index = 0usize;
     while index + close.len() <= bytes.len() {
+        let Some(rel) = bytes[index..bytes.len() - close.len() + 1]
+            .iter()
+            .position(|&b| b == b'<')
+        else {
+            break;
+        };
+        index += rel;
         if starts_tag(&bytes[index..], close) {
             return index + skip_tag(&bytes[index..]);
         }
@@ -861,19 +1051,25 @@ fn skip_element(bytes: &[u8], close: &[u8]) -> usize {
 /// Offset just past one tag, honouring quoted attribute values.
 fn skip_tag(bytes: &[u8]) -> usize {
     let mut index = 0usize;
-    let mut quote = 0u8;
     while index < bytes.len() {
+        let Some(rel) = bytes[index..]
+            .iter()
+            .position(|&b| b == b'>' || b == b'"' || b == b'\'')
+        else {
+            break;
+        };
+        index += rel;
         let byte = bytes[index];
-        if quote != 0 {
-            if byte == quote {
-                quote = 0;
-            }
-        } else if byte == b'"' || byte == b'\'' {
-            quote = byte;
-        } else if byte == b'>' {
+        if byte == b'>' {
             return index + 1;
         }
+        // Inside quoted attribute value: jump directly to matching closing quote.
+        let quote = byte;
         index += 1;
+        let Some(qrel) = bytes[index..].iter().position(|&b| b == quote) else {
+            return bytes.len();
+        };
+        index += qrel + 1;
     }
     bytes.len()
 }

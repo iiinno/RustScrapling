@@ -454,11 +454,13 @@ impl Fetcher {
                         &response.final_url,
                     ) else {
                         let ms = started.elapsed().as_millis() as u64;
-                        let metrics =
-                            content_metrics(&response.headers, &response.body, &response.final_url);
-                        let thin = (200..300).contains(&response.status)
-                            && self.options.detect_blocks
-                            && metrics.is_some_and(|(visible, threshold)| visible < threshold);
+                        let is_2xx = (200..300).contains(&response.status);
+                        let metrics = if is_2xx && self.options.detect_blocks {
+                            content_metrics(&response.headers, &response.body, &response.final_url)
+                        } else {
+                            None
+                        };
+                        let thin = metrics.is_some_and(|(visible, threshold)| visible < threshold);
                         // Only a thin HTTP page that runs scripts is rendered: a
                         // short static page is what the page is, a thin browser
                         // page too, and no headed window is opened for either.

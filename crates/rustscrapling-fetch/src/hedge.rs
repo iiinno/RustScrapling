@@ -196,11 +196,12 @@ impl Fetcher {
                     &response.final_url,
                 ) else {
                     let is_2xx = (200..300).contains(&response.status);
-                    let metrics =
-                        content_metrics(&response.headers, &response.body, &response.final_url);
-                    let thin = is_2xx
-                        && self.options.detect_blocks
-                        && metrics.is_some_and(|(visible, threshold)| visible < threshold);
+                    let metrics = if is_2xx && self.options.detect_blocks {
+                        content_metrics(&response.headers, &response.body, &response.final_url)
+                    } else {
+                        None
+                    };
+                    let thin = metrics.is_some_and(|(visible, threshold)| visible < threshold);
                     if thin
                         && choice == FetchTier::Http
                         && self.browser.is_some()

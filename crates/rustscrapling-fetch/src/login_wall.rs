@@ -96,12 +96,20 @@ pub fn is_login_url(final_url: &str) -> bool {
     false
 }
 
+/// Fast zero-allocation pre-check for whether `html` could possibly contain
+/// an `<input type="password">` element.
+#[inline]
+pub(crate) fn has_password_input_fast(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    crate::util::contains_ascii_ci(bytes, b"password")
+        && crate::util::contains_ascii_ci(bytes, b"<input")
+}
+
 /// Whether `html` contains an `<input type="password">` outside chrome
 /// containers (`<aside>`, `<nav>`, `<header>`, `<footer>`, or `.sidebar`).
 pub fn has_main_password_input(html: &str) -> bool {
-    // Fast pre-check before parsing HTML.
-    let lower = html.to_ascii_lowercase();
-    if !lower.contains("password") || !lower.contains("<input") {
+    // Fast zero-alloc pre-check before parsing HTML.
+    if !has_password_input_fast(html) {
         return false;
     }
     let Ok(dom) = parse_html(html, &Html5Options::default()) else {
