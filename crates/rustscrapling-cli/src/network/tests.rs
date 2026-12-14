@@ -527,3 +527,202 @@ fn auto_fast_path_eligibility_respects_tier_and_browser_flags() {
         );
     }
 }
+
+#[test]
+fn auto_genuine_404_remains_terminal_on_http_tier() {
+    let html_headers = vec![(
+        "content-type".to_string(),
+        "text/html; charset=utf-8".to_string(),
+    )];
+
+    // 1. Plain 404 page with no bot-wall markers stays terminal on HTTP.
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &html_headers,
+            b"<!doctype html><html><head><title>404 Not Found</title></head><body><h1>Page Not Found</h1><p>The requested page does not exist.</p></body></html>",
+            "https://example.com/missing-page"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+
+    // 2. Genuine 404 behind Cloudflare CDN (cf-ray alone, normal 404 body) stays on HTTP.
+    let cf_plain_404 = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("cf-ray".to_string(), "8e1234567890abcd-NRT".to_string()),
+        ("server".to_string(), "cloudflare".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &cf_plain_404,
+            b"<!doctype html><html><body><h1>404 Not Found</h1><p>No such article.</p></body></html>",
+            "https://blog.example.com/no-such-post"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+
+    // 3. Genuine 404 behind Vercel CDN (x-vercel-id alone, normal Next.js 404 body) stays on HTTP.
+    let vercel_plain_404 = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("x-vercel-id".to_string(), "hnd1::abcde-12345".to_string()),
+        ("server".to_string(), "Vercel".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &vercel_plain_404,
+            b"<!doctype html><html><head><title>404: This page could not be found</title></head><body><h1>404</h1><p>This page could not be found.</p><script src=\"/_next/static/app.js\"></script></body></html>",
+            "https://react.dev/does-not-exist"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+
+    // 4. Empty 404 on a non-root missing subpath behind a CDN stays on HTTP.
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &vercel_plain_404,
+            b"",
+            "https://react.dev/missing-asset.json"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+}
+
+#[test]
+fn auto_soft_404_with_bot_wall_markers_escalates_to_browser() {
+    let html_headers = vec![(
+        "content-type".to_string(),
+        "text/html; charset=utf-8".to_string(),
+    )];
+
+    // 1. 404 with x-vercel-mitigated header (react.dev / Vercel WAF soft-404).
+    let vercel_mitigated = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("x-vercel-mitigated".to_string(), "challenge".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &vercel_mitigated,
+            b"<html><body>Not Found</body></html>",
+            "https://react.dev/"
+        ),
+        AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
+    );
+
+    // 2. 404 with cf-mitigated header.
+    let cf_mitigated = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("cf-mitigated".to_string(), "challenge".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &cf_mitigated,
+            b"<html><body>Blocked</body></html>",
+            "https://protected.example/"
+        ),
+        AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
+    );
+
+    // 3. 404 with cf-ray + challenge/JS-check body.
+    let cf_ray_headers = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("cf-ray".to_string(), "8e9876543210fedc-NRT".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &cf_ray_headers,
+            b"<!doctype html><html><head><title>Just a moment...</title></head><body><p>Checking your browser before accessing.</p></body></html>",
+            "https://protected.example/docs"
+        ),
+        AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
+    );
+
+    // 4. 404 with DataDome header.
+    let dd_headers = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("x-datadome".to_string(), "protected".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &dd_headers,
+            b"<html><body>Not Found</body></html>",
+            "https://shop.example/product"
+        ),
+        AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
+    );
+
+    // 5. 404 with PerimeterX header (x-px-*).
+    let px_headers = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("x-px-block".to_string(), "1".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &px_headers,
+            b"<html><body>Not Found</body></html>",
+            "https://retail.example/item"
+        ),
+        AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
+    );
+
+    // 6. 404 with standalone JS interstitial / bot verification body (no WAF headers).
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &html_headers,
+            b"<!doctype html><html><head><title>Vercel Security Checkpoint</title></head><body><p>We're verifying your browser...</p></body></html>",
+            "https://react.dev/"
+        ),
+        AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
+    );
+
+    // 7. Root-path CDN soft-404 with empty body or JS-only interstitial (no "404"/"not found").
+    let vercel_root = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("x-vercel-id".to_string(), "hnd1::abcde-12345".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(404, &vercel_root, b"", "https://react.dev/"),
+        AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
+    );
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &vercel_root,
+            b"<!doctype html><html><body><script>window.__challenge=1;</script></body></html>",
+            "https://react.dev/"
+        ),
+        AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall")
+    );
+}

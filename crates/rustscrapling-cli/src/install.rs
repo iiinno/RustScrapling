@@ -630,6 +630,8 @@ pub fn run_doctor() -> Result<(), String> {
         .unwrap_or_default();
     let sandbox = rustscrapling_browser::check_sandbox_availability();
     let no_sandbox_env = rustscrapling_browser::chrome_no_sandbox_from_env();
+    let probe_x = crate::sources_x::doctor::doctor_probe_x_env_enabled();
+    let x_backends = crate::sources_x::doctor::collect_or_probe_x_backends_for_doctor(probe_x);
     let ok = (chrome.is_some() && chrome_missing.is_empty() && (sandbox.usable || no_sandbox_env))
         || (obscura.is_some() && obscura_missing.is_empty());
     let mut report = json!({
@@ -647,6 +649,7 @@ pub fn run_doctor() -> Result<(), String> {
         },
         "chrome_sandbox": sandbox,
         "chrome_no_sandbox_env": no_sandbox_env,
+        "x_backends": x_backends.to_json(),
     });
     if no_sandbox_env {
         report["warnings"] = json!([rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING]);
