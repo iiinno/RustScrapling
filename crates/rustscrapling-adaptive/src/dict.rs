@@ -61,7 +61,16 @@ pub struct ElementDict {
 
 /// Python `str.strip()` semantics (Unicode whitespace, plus the C0
 /// separators Python also strips).
+#[inline]
 pub fn py_strip(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if first > b' ' && first < 0x7f && last > b' ' && last < 0x7f {
+            return s;
+        }
+    }
     s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }
 
