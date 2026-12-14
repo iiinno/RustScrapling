@@ -28,6 +28,7 @@ mod logging;
 mod map;
 mod mcp_cmd;
 mod media_download;
+mod mission;
 mod network;
 mod open_browser;
 mod output_controls;
@@ -156,6 +157,7 @@ fn run() -> Result<(), String> {
         Command::Map(args) => map::run(args),
         Command::Dossier(args) => dossier::run(args, cli.no_input),
         Command::Ledger { action } => ledger::run(action),
+        Command::Mission(args) => mission::run(args),
         Command::X(args) => sources_x::run(args),
         Command::Reddit(args) => sources_reddit::run(args),
         Command::Social(args) => sources_social::run(args),
