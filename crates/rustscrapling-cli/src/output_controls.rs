@@ -1724,7 +1724,8 @@ Second section begins here with additional details that exceed the budget.
         let mut docs_f: Vec<Value> = (0..iters_fields).map(|_| base_doc.clone()).collect();
         let t0 = Instant::now();
         for doc in &mut docs_f {
-            black_box(filter_json_fields(doc, "url,metadata,content", true).unwrap());
+            filter_json_fields(doc, "url,metadata,content", true).unwrap();
+            black_box(doc);
         }
         let d_fields = t0.elapsed();
 
