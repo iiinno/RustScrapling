@@ -145,6 +145,30 @@ pub(super) fn sanitize_post(post: &mut XPost, wrap: bool) -> usize {
         *h = clean;
         escaped += nh;
     }
+    if let Some(reply_h) = post.in_reply_to_handle.take() {
+        let (clean, nr) = escape_untrusted_markers(&strip_control_chars(&reply_h));
+        post.in_reply_to_handle = Some(clean);
+        escaped += nr;
+    }
+    for media in &mut post.media_items {
+        if let Some(alt) = media.alt_text.take() {
+            let (clean, na) = escape_untrusted_markers(&strip_control_chars(&alt));
+            media.alt_text = Some(clean);
+            escaped += na;
+        }
+    }
+    if let Some(card) = post.card.as_mut() {
+        if let Some(t) = card.title.take() {
+            let (clean, nt) = escape_untrusted_markers(&strip_control_chars(&t));
+            card.title = Some(clean);
+            escaped += nt;
+        }
+        if let Some(d) = card.description.take() {
+            let (clean, nd) = escape_untrusted_markers(&strip_control_chars(&d));
+            card.description = Some(clean);
+            escaped += nd;
+        }
+    }
     if let Some(quote) = post.quote.as_deref_mut() {
         escaped += sanitize_post(quote, wrap);
     }
@@ -398,7 +422,158 @@ pub(super) fn extract_fx_media_urls(obj: &Value) -> Vec<String> {
             }
         }
     }
+    // Syndication `mediaDetails`
+    if let Some(arr) = obj.get("mediaDetails").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(u) = value_str(item, &["media_url_https", "url"]) {
+                push_url(&u);
+            }
+        }
+    }
     urls
+}
+
+pub(super) fn extract_fx_media_items(obj: &Value) -> Vec<XMediaItem> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_item = |item: XMediaItem| {
+        if !item.url.is_empty() && seen.insert(item.url.clone()) {
+            items.push(item);
+        }
+    };
+
+    let parse_entry = |entry: &Value, default_kind: Option<&str>| -> Option<XMediaItem> {
+        let url = value_str(entry, &["url", "media_url_https"])?;
+        let kind = value_str(entry, &["type", "kind"]).or_else(|| default_kind.map(str::to_owned));
+        let alt_text = value_str(entry, &["altText", "alt_text", "ext_alt_text", "alt"]);
+        let width = value_u64(entry, &["width"]).or_else(|| {
+            entry
+                .get("original_info")
+                .and_then(|o| value_u64(o, &["width"]))
+        });
+        let height = value_u64(entry, &["height"]).or_else(|| {
+            entry
+                .get("original_info")
+                .and_then(|o| value_u64(o, &["height"]))
+        });
+        Some(XMediaItem {
+            url,
+            kind,
+            alt_text,
+            width,
+            height,
+        })
+    };
+
+    if let Some(media) = obj.get("media") {
+        if let Some(arr) = media.as_array() {
+            for entry in arr {
+                if let Some(m) = parse_entry(entry, None) {
+                    push_item(m);
+                }
+            }
+        } else if let Some(map) = media.as_object() {
+            for (key, default_kind) in [
+                ("all", None),
+                ("photos", Some("photo")),
+                ("videos", Some("video")),
+            ] {
+                if let Some(arr) = map.get(key).and_then(Value::as_array) {
+                    for entry in arr {
+                        if let Some(m) = parse_entry(entry, default_kind) {
+                            push_item(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = obj.get("mediaDetails").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(m) = parse_entry(entry, None) {
+                push_item(m);
+            }
+        }
+    }
+
+    items
+}
+
+pub(super) fn extract_fx_card(obj: &Value) -> Option<XCardPreview> {
+    // 1. Direct `card` object (FxEmbed or Syndication)
+    if let Some(card) = obj.get("card").and_then(Value::as_object) {
+        if let Some(bv) = card.get("binding_values").and_then(Value::as_object) {
+            let bv_str = |k: &str| {
+                bv.get(k)
+                    .and_then(|v| v.get("string_value"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            let bv_img = |k: &str| {
+                bv.get(k)
+                    .and_then(|v| v.get("image_value"))
+                    .and_then(|i| i.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let title = bv_str("title");
+            let description = bv_str("description");
+            let url = bv_str("card_url")
+                .or_else(|| card.get("url").and_then(Value::as_str).map(str::to_owned));
+            let domain = bv_str("domain").or_else(|| bv_str("vanity_url"));
+            let image_url = bv_img("summary_photo_image_large")
+                .or_else(|| bv_img("summary_photo_image"))
+                .or_else(|| bv_img("thumbnail_image_large"))
+                .or_else(|| bv_img("thumbnail_image"));
+            if title.is_some() || description.is_some() || url.is_some() {
+                return Some(XCardPreview {
+                    title,
+                    description,
+                    url,
+                    domain,
+                    image_url,
+                });
+            }
+        }
+        let card_val = Value::Object(card.clone());
+        let title = value_str(&card_val, &["title", "headline"]);
+        let description = value_str(&card_val, &["description", "summary"]);
+        let url = value_str(&card_val, &["url", "card_url"]);
+        let domain = value_str(&card_val, &["domain", "site_name"]);
+        let image_url = value_str(&card_val, &["image", "image_url", "thumbnail_url"]);
+        if title.is_some() || description.is_some() || url.is_some() {
+            return Some(XCardPreview {
+                title,
+                description,
+                url,
+                domain,
+                image_url,
+            });
+        }
+    }
+
+    // 2. FxEmbed `media.external`
+    if let Some(ext) = obj.get("media").and_then(|m| m.get("external")) {
+        let url = value_str(ext, &["url"]);
+        let title = value_str(ext, &["title"]);
+        let description = value_str(ext, &["description"]);
+        let domain = value_str(ext, &["domain", "provider"]);
+        let image_url = value_str(ext, &["thumbnail_url", "image"]);
+        if title.is_some() || description.is_some() || url.is_some() {
+            return Some(XCardPreview {
+                title,
+                description,
+                url,
+                domain,
+                image_url,
+            });
+        }
+    }
+
+    None
 }
 
 pub(super) fn parse_fx_tweet(obj: &Value, channel: &str) -> Option<XPost> {
@@ -452,7 +627,23 @@ fn parse_fx_tweet_inner(obj: &Value, channel: &str, depth: u8) -> Option<XPost> 
             .and_then(|r| value_str(r, &["status", "id", "status_id"]))
     });
 
+    let in_reply_to_handle = value_str(
+        obj,
+        &[
+            "replying_to",
+            "in_reply_to_screen_name",
+            "in_reply_to_handle",
+        ],
+    )
+    .or_else(|| {
+        obj.get("replying_to")
+            .and_then(|r| value_str(r, &["screen_name", "username", "handle"]))
+    });
+    let conversation_id = value_str(obj, &["conversation_id", "conversation_id_str"]);
+
     let media_urls = extract_fx_media_urls(obj);
+    let media_items = extract_fx_media_items(obj);
+    let card = extract_fx_card(obj);
     let quote = if depth == 0 {
         obj.get("quote")
             .or_else(|| obj.get("quoted_status"))
@@ -478,9 +669,15 @@ fn parse_fx_tweet_inner(obj: &Value, channel: &str, depth: u8) -> Option<XPost> 
         retweets: value_u64(obj, &["retweets", "reposts", "retweet_count"]),
         replies: value_u64(obj, &["replies", "reply_count", "conversation_count"]),
         views: value_u64(obj, &["views", "view_count"]),
+        bookmarks: value_u64(obj, &["bookmarks", "bookmark_count"]),
+        quotes_count: value_u64(obj, &["quotes", "quote_count"]),
         lang: value_str(obj, &["lang"]),
         in_reply_to_id,
+        in_reply_to_handle,
+        conversation_id,
         media_urls,
+        media_items,
+        card,
         quote,
         author_profile,
         source_channel: Some(channel.to_owned()),

@@ -41,8 +41,8 @@ use url::Url;
 use crate::policy;
 use crate::sources_common::{
     classify_status_kind, decode_response_text, decode_xml_entities, env_non_empty,
-    extract_xml_attr, extract_xml_blocks, extract_xml_tag, is_loopback_host, resolve_base_url,
-    response_header, strip_cdata, typed_error,
+    extract_structured_page_post, extract_xml_attr, extract_xml_blocks, extract_xml_tag,
+    is_loopback_host, resolve_base_url, response_header, strip_cdata, typed_error,
     validate_redirect_target as common_validate_redirect_target, SourceErrorKind,
 };
 pub use crate::sources_common::{
@@ -212,6 +212,12 @@ pub enum SocialPlatform {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Extract structured post content from Threads / OGP-heavy JS-gated SNS URLs via pure HTTP.
+    #[command(alias = "ogp", alias = "ig")]
+    Threads {
+        /// Target post or profile URL (e.g. `https://www.threads.net/@user/post/...`).
+        url: String,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -293,11 +299,71 @@ pub enum MastodonAction {
         #[arg(long, value_name = "URL")]
         instance: Option<String>,
     },
+    /// Look up a Mastodon account (`/api/v1/accounts/lookup`) and fetch recent statuses.
+    #[command(alias = "user", alias = "account")]
+    Profile {
+        /// Account handle (`@user`, `user@instance.tld`, or `https://instance/@user`).
+        actor: String,
+        /// Mastodon instance base URL (inferred from URL/handle when omitted).
+        #[arg(long, value_name = "URL")]
+        instance: Option<String>,
+        /// Maximum number of statuses to return (1..=40).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
 // Core Data Model & Errors
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocialMediaItem {
+    pub url: String,
+    pub kind: Option<String>,
+    pub alt_text: Option<String>,
+}
+
+impl SocialMediaItem {
+    fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("url".to_owned(), json!(self.url));
+        if let Some(k) = &self.kind {
+            map.insert("kind".to_owned(), json!(k));
+        }
+        if let Some(alt) = &self.alt_text {
+            map.insert("alt_text".to_owned(), json!(alt));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocialCard {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub image_url: Option<String>,
+}
+
+impl SocialCard {
+    fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(t) = &self.title {
+            map.insert("title".to_owned(), json!(t));
+        }
+        if let Some(d) = &self.description {
+            map.insert("description".to_owned(), json!(d));
+        }
+        if let Some(u) = &self.url {
+            map.insert("url".to_owned(), json!(u));
+        }
+        if let Some(i) = &self.image_url {
+            map.insert("image_url".to_owned(), json!(i));
+        }
+        Value::Object(map)
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct SocialItem {
@@ -312,6 +378,10 @@ pub struct SocialItem {
     pub tags: Vec<String>,
     pub metrics: BTreeMap<String, Value>,
     pub links: Vec<String>,
+    pub media: Vec<SocialMediaItem>,
+    pub card: Option<SocialCard>,
+    pub quote: Option<Box<SocialItem>>,
+    pub in_reply_to: Option<String>,
 }
 
 impl SocialItem {
@@ -333,6 +403,9 @@ impl SocialItem {
         if let Some(ts) = &self.created_at {
             map.insert("created_at".to_owned(), json!(ts));
         }
+        if let Some(parent) = &self.in_reply_to {
+            map.insert("in_reply_to".to_owned(), json!(parent));
+        }
         if !self.tags.is_empty() {
             map.insert("tags".to_owned(), json!(self.tags));
         }
@@ -341,6 +414,18 @@ impl SocialItem {
         }
         if !self.links.is_empty() {
             map.insert("links".to_owned(), json!(self.links));
+        }
+        if !self.media.is_empty() {
+            map.insert(
+                "media".to_owned(),
+                Value::Array(self.media.iter().map(SocialMediaItem::to_json).collect()),
+            );
+        }
+        if let Some(card) = &self.card {
+            map.insert("card".to_owned(), card.to_json());
+        }
+        if let Some(quote) = &self.quote {
+            map.insert("quote".to_owned(), quote.to_json());
         }
         Value::Object(map)
     }
@@ -358,38 +443,66 @@ struct SocialConfig {
     allow_empty: bool,
 }
 
+fn sanitize_single_item(item: &mut SocialItem, wrap: bool) -> usize {
+    let mut collisions = 0usize;
+    let source = if item.url.is_empty() {
+        item.platform.as_str()
+    } else {
+        item.url.as_str()
+    };
+    let (wrapped_text, c1) = sanitize_and_wrap_untrusted(&item.text, source, wrap);
+    item.text = wrapped_text;
+    collisions += c1;
+
+    if let Some(title) = item.title.take() {
+        let (wrapped_title, c2) = sanitize_and_wrap_untrusted(&title, source, wrap);
+        item.title = Some(wrapped_title);
+        collisions += c2;
+    }
+    if let Some(author) = item.author.take() {
+        let (clean, c3) = escape_untrusted_markers(&strip_control_chars(&author));
+        item.author = Some(clean);
+        collisions += c3;
+    }
+    if let Some(handle) = item.author_handle.take() {
+        let (clean, c4) = escape_untrusted_markers(&strip_control_chars(&handle));
+        item.author_handle = Some(clean);
+        collisions += c4;
+    }
+    for tag in &mut item.tags {
+        let (clean, c5) = escape_untrusted_markers(&strip_control_chars(tag));
+        *tag = clean;
+        collisions += c5;
+    }
+    for media in &mut item.media {
+        if let Some(alt) = media.alt_text.take() {
+            let (clean, cm) = escape_untrusted_markers(&strip_control_chars(&alt));
+            media.alt_text = Some(clean);
+            collisions += cm;
+        }
+    }
+    if let Some(card) = item.card.as_mut() {
+        if let Some(t) = card.title.take() {
+            let (clean, ct) = escape_untrusted_markers(&strip_control_chars(&t));
+            card.title = Some(clean);
+            collisions += ct;
+        }
+        if let Some(d) = card.description.take() {
+            let (clean, cd) = escape_untrusted_markers(&strip_control_chars(&d));
+            card.description = Some(clean);
+            collisions += cd;
+        }
+    }
+    if let Some(quote) = item.quote.as_deref_mut() {
+        collisions += sanitize_single_item(quote, wrap);
+    }
+    collisions
+}
+
 fn sanitize_items(items: &mut [SocialItem], wrap: bool) -> usize {
     let mut collisions = 0usize;
     for item in items {
-        let source = if item.url.is_empty() {
-            item.platform.as_str()
-        } else {
-            item.url.as_str()
-        };
-        let (wrapped_text, c1) = sanitize_and_wrap_untrusted(&item.text, source, wrap);
-        item.text = wrapped_text;
-        collisions += c1;
-
-        if let Some(title) = item.title.take() {
-            let (wrapped_title, c2) = sanitize_and_wrap_untrusted(&title, source, wrap);
-            item.title = Some(wrapped_title);
-            collisions += c2;
-        }
-        if let Some(author) = item.author.take() {
-            let (clean, c3) = escape_untrusted_markers(&strip_control_chars(&author));
-            item.author = Some(clean);
-            collisions += c3;
-        }
-        if let Some(handle) = item.author_handle.take() {
-            let (clean, c4) = escape_untrusted_markers(&strip_control_chars(&handle));
-            item.author_handle = Some(clean);
-            collisions += c4;
-        }
-        for tag in &mut item.tags {
-            let (clean, c5) = escape_untrusted_markers(&strip_control_chars(tag));
-            *tag = clean;
-            collisions += c5;
-        }
+        collisions += sanitize_single_item(item, wrap);
     }
     collisions
 }
@@ -723,6 +836,7 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
                 tags,
                 metrics: BTreeMap::new(),
                 links: Vec::new(),
+                ..Default::default()
             });
         }
         return items;
@@ -771,6 +885,7 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
             tags: Vec::new(),
             metrics: BTreeMap::new(),
             links: Vec::new(),
+            ..Default::default()
         });
     }
     items
@@ -838,6 +953,165 @@ fn bsky_uri_to_web_url(uri: &str, handle: Option<&str>) -> String {
     uri.to_owned()
 }
 
+fn parse_bluesky_embedded_record(rec: &Value) -> Option<SocialItem> {
+    // Handle `app.bsky.embed.record#viewRecord` (nested inside `embed.record` or `embed.record.record`)
+    let target = if rec.get("record").is_some_and(Value::is_object) && rec.get("value").is_none() {
+        rec.get("record")?
+    } else {
+        rec
+    };
+    let uri = target.get("uri").and_then(Value::as_str)?;
+    let value = target.get("value").or_else(|| target.get("record"))?;
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let created_at = value
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .or_else(|| target.get("indexedAt").and_then(Value::as_str))
+        .map(str::to_owned);
+    let author_obj = target.get("author");
+    let handle = author_obj
+        .and_then(|a| a.get("handle"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let display_name = author_obj
+        .and_then(|a| a.get("displayName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let url = bsky_uri_to_web_url(uri, handle.as_deref());
+    let mut metrics = BTreeMap::new();
+    for (src, dst) in [
+        ("likeCount", "likes"),
+        ("repostCount", "reposts"),
+        ("replyCount", "replies"),
+        ("quoteCount", "quotes"),
+    ] {
+        if let Some(v) = target.get(src).and_then(Value::as_u64) {
+            metrics.insert(dst.to_owned(), json!(v));
+        }
+    }
+    Some(SocialItem {
+        id: uri.to_owned(),
+        platform: "bluesky".to_owned(),
+        url,
+        author: display_name.or_else(|| handle.clone()),
+        author_handle: handle.map(|h| format!("@{h}")),
+        text,
+        created_at,
+        metrics,
+        ..Default::default()
+    })
+}
+
+fn extract_bluesky_embed(
+    embed: &Value,
+    links: &mut Vec<String>,
+    media: &mut Vec<SocialMediaItem>,
+    card: &mut Option<SocialCard>,
+    quote: &mut Option<Box<SocialItem>>,
+) {
+    // Images embed (`app.bsky.embed.images#view`)
+    if let Some(images) = embed.get("images").and_then(Value::as_array) {
+        for img in images {
+            let url = img
+                .get("fullsize")
+                .or_else(|| img.get("thumb"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !url.is_empty() {
+                let alt_text = img
+                    .get("alt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                media.push(SocialMediaItem {
+                    url: url.to_owned(),
+                    kind: Some("image".to_owned()),
+                    alt_text,
+                });
+            }
+        }
+    }
+
+    // Video embed (`app.bsky.embed.video#view`)
+    if let Some(playlist) = embed
+        .get("playlist")
+        .or_else(|| embed.get("thumbnail"))
+        .and_then(Value::as_str)
+    {
+        if !playlist.is_empty() {
+            media.push(SocialMediaItem {
+                url: playlist.to_owned(),
+                kind: Some("video".to_owned()),
+                alt_text: embed
+                    .get("alt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            });
+        }
+    }
+
+    // External card (`app.bsky.embed.external#view`)
+    if let Some(ext) = embed.get("external").and_then(Value::as_object) {
+        let uri = ext
+            .get("uri")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref u) = uri {
+            if !links.iter().any(|l| l == u) {
+                links.push(u.clone());
+            }
+        }
+        let title = ext
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let description = ext
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let image_url = ext
+            .get("thumb")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if card.is_none() && (title.is_some() || description.is_some() || uri.is_some()) {
+            *card = Some(SocialCard {
+                title,
+                description,
+                url: uri,
+                image_url,
+            });
+        }
+    }
+
+    // Quoted record (`app.bsky.embed.record#view`)
+    if quote.is_none() {
+        if let Some(rec) = embed.get("record") {
+            if let Some(q) = parse_bluesky_embedded_record(rec) {
+                *quote = Some(Box::new(q));
+            }
+        }
+    }
+
+    // Combined `app.bsky.embed.recordWithMedia#view`
+    if let Some(inner_media) = embed.get("media") {
+        extract_bluesky_embed(inner_media, links, media, card, quote);
+    }
+}
+
 pub fn parse_bluesky_post_view(post: &Value) -> Option<SocialItem> {
     let uri = post.get("uri").and_then(Value::as_str).unwrap_or("");
     let record = post.get("record")?;
@@ -850,6 +1124,12 @@ pub fn parse_bluesky_post_view(post: &Value) -> Option<SocialItem> {
         .get("createdAt")
         .and_then(Value::as_str)
         .or_else(|| post.get("indexedAt").and_then(Value::as_str))
+        .map(str::to_owned);
+    let in_reply_to = record
+        .get("reply")
+        .and_then(|r| r.get("parent"))
+        .and_then(|p| p.get("uri"))
+        .and_then(Value::as_str)
         .map(str::to_owned);
     let author_obj = post.get("author");
     let handle = author_obj
@@ -876,13 +1156,11 @@ pub fn parse_bluesky_post_view(post: &Value) -> Option<SocialItem> {
     }
 
     let mut links = Vec::new();
-    if let Some(embed_uri) = post
-        .get("embed")
-        .and_then(|e| e.get("external"))
-        .and_then(|ext| ext.get("uri"))
-        .and_then(Value::as_str)
-    {
-        links.push(embed_uri.to_owned());
+    let mut media = Vec::new();
+    let mut card = None;
+    let mut quote = None;
+    if let Some(embed) = post.get("embed") {
+        extract_bluesky_embed(embed, &mut links, &mut media, &mut card, &mut quote);
     }
 
     let mut tags = Vec::new();
@@ -917,21 +1195,31 @@ pub fn parse_bluesky_post_view(post: &Value) -> Option<SocialItem> {
         tags,
         metrics,
         links,
+        media,
+        card,
+        quote,
+        in_reply_to,
     })
 }
 
-fn flatten_bsky_thread(node: &Value, out: &mut Vec<SocialItem>) {
+fn flatten_bsky_thread(
+    node: &Value,
+    out: &mut Vec<SocialItem>,
+    seen: &mut std::collections::HashSet<String>,
+) {
     if let Some(parent) = node.get("parent") {
-        flatten_bsky_thread(parent, out);
+        flatten_bsky_thread(parent, out, seen);
     }
     if let Some(post) = node.get("post") {
         if let Some(item) = parse_bluesky_post_view(post) {
-            out.push(item);
+            if item.id.is_empty() || seen.insert(item.id.clone()) {
+                out.push(item);
+            }
         }
     }
     if let Some(replies) = node.get("replies").and_then(Value::as_array) {
         for reply in replies {
-            flatten_bsky_thread(reply, out);
+            flatten_bsky_thread(reply, out, seen);
         }
     }
 }
@@ -945,7 +1233,7 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
     );
     let client = build_http_client(cfg.timeout, cfg.direct)?;
 
-    let (mut url, mode, meta_extra) = match action {
+    let (mut url, mode, mut meta_extra, profile_url) = match action {
         BlueskyAction::Search { query, limit, sort } => {
             let mut u =
                 Url::parse(&format!("{base}/xrpc/app.bsky.feed.searchPosts")).map_err(|e| {
@@ -959,7 +1247,7 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
                 .append_pair("q", query)
                 .append_pair("limit", &(*limit).clamp(1, 100).to_string())
                 .append_pair("sort", sort);
-            (u, "search", json!({ "query": query, "sort": sort }))
+            (u, "search", json!({ "query": query, "sort": sort }), None)
         }
         BlueskyAction::Profile { actor, limit } => {
             let clean_actor = normalize_bluesky_actor(actor);
@@ -974,7 +1262,16 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
             u.query_pairs_mut()
                 .append_pair("actor", &clean_actor)
                 .append_pair("limit", &(*limit).clamp(1, 100).to_string());
-            (u, "profile", json!({ "actor": clean_actor }))
+            let mut pu =
+                Url::parse(&format!("{base}/xrpc/app.bsky.actor.getProfile")).map_err(|e| {
+                    typed_error(
+                        "invalid_request",
+                        format!("Invalid base URL: {e}"),
+                        "Check --base-url",
+                    )
+                })?;
+            pu.query_pairs_mut().append_pair("actor", &clean_actor);
+            (u, "profile", json!({ "actor": clean_actor }), Some(pu))
         }
         BlueskyAction::Thread { target, depth } => {
             let uri = normalize_bluesky_post_uri(target)?;
@@ -989,18 +1286,52 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
             u.query_pairs_mut()
                 .append_pair("uri", &uri)
                 .append_pair("depth", &(*depth).clamp(1, 20).to_string());
-            (u, "thread", json!({ "uri": uri, "depth": depth }))
+            (u, "thread", json!({ "uri": uri, "depth": depth }), None)
         }
     };
 
     let _ = &mut url;
-    let (final_url, body) = fetch_checked(
-        &client,
-        url.as_str(),
-        "application/json",
-        cfg.max_body_bytes,
-    )
-    .await?;
+    let (main_res, profile_res) = if let Some(ref pu) = profile_url {
+        let (m, p) = tokio::join!(
+            fetch_checked(
+                &client,
+                url.as_str(),
+                "application/json",
+                cfg.max_body_bytes
+            ),
+            fetch_checked(&client, pu.as_str(), "application/json", cfg.max_body_bytes),
+        );
+        (m, Some(p))
+    } else {
+        (
+            fetch_checked(
+                &client,
+                url.as_str(),
+                "application/json",
+                cfg.max_body_bytes,
+            )
+            .await,
+            None,
+        )
+    };
+    let (final_url, body) = main_res?;
+    if let Some(Ok((_, prof_body))) = profile_res {
+        if let Ok(prof_val) = serde_json::from_str::<Value>(&prof_body) {
+            if let Some(obj) = meta_extra.as_object_mut() {
+                obj.insert(
+                    "profile".to_owned(),
+                    json!({
+                        "handle": prof_val.get("handle"),
+                        "display_name": prof_val.get("displayName"),
+                        "description": prof_val.get("description"),
+                        "followers": prof_val.get("followersCount"),
+                        "following": prof_val.get("followsCount"),
+                        "posts": prof_val.get("postsCount"),
+                    }),
+                );
+            }
+        }
+    }
     let parsed: Value = serde_json::from_str(&body).map_err(|e| {
         typed_error(
             "parse_error",
@@ -1049,7 +1380,8 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
                         ));
                     }
                 }
-                flatten_bsky_thread(thread, &mut items);
+                let mut seen = std::collections::HashSet::new();
+                flatten_bsky_thread(thread, &mut items, &mut seen);
             }
         }
     }
@@ -1082,6 +1414,18 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
 // ---------------------------------------------------------------------------
 
 pub fn parse_mastodon_status(status: &Value) -> Option<SocialItem> {
+    // Unwrap pure boost/reblog wrapper when outer content is empty
+    let raw_outer_content = status
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw_outer_content.is_empty() {
+        if let Some(reblog) = status.get("reblog").filter(|v| v.is_object()) {
+            return parse_mastodon_status(reblog);
+        }
+    }
+
     let id = status.get("id").and_then(Value::as_str)?.to_owned();
     let url = status
         .get("url")
@@ -1101,9 +1445,20 @@ pub fn parse_mastodon_status(status: &Value) -> Option<SocialItem> {
         .map(str::to_owned);
     let raw_html = status.get("content").and_then(Value::as_str).unwrap_or("");
     let text = html_fragment_to_text(raw_html);
+    let title = status
+        .get("spoiler_text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let created_at = status
         .get("created_at")
         .and_then(Value::as_str)
+        .map(str::to_owned);
+    let in_reply_to = status
+        .get("in_reply_to_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
     let mut metrics = BTreeMap::new();
@@ -1127,12 +1482,64 @@ pub fn parse_mastodon_status(status: &Value) -> Option<SocialItem> {
     }
 
     let mut links = Vec::new();
-    if let Some(card_url) = status
-        .get("card")
-        .and_then(|c| c.get("url"))
-        .and_then(Value::as_str)
-    {
-        links.push(card_url.to_owned());
+    let mut card = None;
+    if let Some(c) = status.get("card").and_then(Value::as_object) {
+        let card_url = c
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref u) = card_url {
+            links.push(u.clone());
+        }
+        let card_title = c
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let card_desc = c
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let card_img = c
+            .get("image")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if card_title.is_some() || card_desc.is_some() || card_url.is_some() {
+            card = Some(SocialCard {
+                title: card_title,
+                description: card_desc,
+                url: card_url,
+                image_url: card_img,
+            });
+        }
+    }
+
+    let mut media = Vec::new();
+    if let Some(atts) = status.get("media_attachments").and_then(Value::as_array) {
+        for att in atts {
+            if let Some(u) = att
+                .get("url")
+                .or_else(|| att.get("preview_url"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                media.push(SocialMediaItem {
+                    url: u.to_owned(),
+                    kind: att.get("type").and_then(Value::as_str).map(str::to_owned),
+                    alt_text: att
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                });
+            }
+        }
     }
 
     Some(SocialItem {
@@ -1141,12 +1548,16 @@ pub fn parse_mastodon_status(status: &Value) -> Option<SocialItem> {
         url,
         author: display_name.or_else(|| acct.clone()),
         author_handle: acct,
-        title: None,
+        title,
         text,
         created_at,
         tags,
         metrics,
         links,
+        media,
+        card,
+        quote: None,
+        in_reply_to,
     })
 }
 
@@ -1385,72 +1796,295 @@ async fn run_mastodon(cfg: &SocialConfig, action: &MastodonAction) -> Result<Val
             let status_url = format!("{base}/api/v1/statuses/{status_id}");
             let context_url = format!("{base}/api/v1/statuses/{status_id}/context");
 
-            let (final_url, status_body) =
-                fetch_checked(&client, &status_url, "application/json", cfg.max_body_bytes).await?;
-            let root_val: Value = serde_json::from_str(&status_body).map_err(|e| {
-                typed_error(
-                    "parse_error",
-                    format!("Invalid Mastodon status JSON: {e}"),
-                    "Check status ID",
-                )
-            })?;
+            // Fetch status + conversation context in parallel for sub-second thread retrieval.
+            let (status_res, ctx_res) = tokio::join!(
+                fetch_checked(&client, &status_url, "application/json", cfg.max_body_bytes),
+                fetch_checked(
+                    &client,
+                    &context_url,
+                    "application/json",
+                    cfg.max_body_bytes
+                ),
+            );
 
-            let mut items = Vec::new();
-            if let Ok((_, ctx_body)) = fetch_checked(
+            match status_res {
+                Ok((final_url, status_body)) => {
+                    let root_val: Value = serde_json::from_str(&status_body).map_err(|e| {
+                        typed_error(
+                            "parse_error",
+                            format!("Invalid Mastodon status JSON: {e}"),
+                            "Check status ID",
+                        )
+                    })?;
+
+                    let mut items = Vec::new();
+                    if let Ok((_, ctx_body)) = ctx_res {
+                        if let Ok(ctx_val) = serde_json::from_str::<Value>(&ctx_body) {
+                            if let Some(ancestors) =
+                                ctx_val.get("ancestors").and_then(Value::as_array)
+                            {
+                                for st in ancestors {
+                                    if let Some(item) = parse_mastodon_status(st) {
+                                        items.push(item);
+                                    }
+                                }
+                            }
+                            if let Some(root_item) = parse_mastodon_status(&root_val) {
+                                items.push(root_item);
+                            }
+                            if let Some(descendants) =
+                                ctx_val.get("descendants").and_then(Value::as_array)
+                            {
+                                for st in descendants {
+                                    if let Some(item) = parse_mastodon_status(st) {
+                                        items.push(item);
+                                    }
+                                }
+                            }
+                        } else if let Some(root_item) = parse_mastodon_status(&root_val) {
+                            items.push(root_item);
+                        }
+                    } else if let Some(root_item) = parse_mastodon_status(&root_val) {
+                        items.push(root_item);
+                    }
+
+                    ensure_non_empty(
+                        &items,
+                        cfg.allow_empty,
+                        "Mastodon thread",
+                        "Verify the status ID/URL or pass --allow-empty to return exit 0",
+                    )?;
+
+                    let freshness = freshest_timestamp(&items);
+                    let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                    Ok(build_payload(
+                        "social.mastodon",
+                        "mastodon",
+                        "mastodon_api",
+                        &final_url,
+                        started.elapsed().as_millis() as u64,
+                        freshness,
+                        cfg.wrap_untrusted,
+                        collisions,
+                        json!({ "mode": "thread", "status_id": status_id, "instance": base }),
+                        &items,
+                    ))
+                }
+                Err(api_err) => {
+                    // Automatic HTML fallback when target is an HTTP(S) URL and the Fediverse
+                    // instance disables unauthenticated `/api/v1/statuses/<id>`.
+                    if target.starts_with("http://") || target.starts_with("https://") {
+                        if let Ok((html_url, html)) = fetch_checked(
+                            &client,
+                            target,
+                            "text/html,application/xhtml+xml",
+                            cfg.max_body_bytes,
+                        )
+                        .await
+                        {
+                            if let Some((item, src)) =
+                                parse_structured_social_html(&html, &html_url, "mastodon")
+                            {
+                                let mut items = vec![item];
+                                let freshness = freshest_timestamp(&items);
+                                let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                                return Ok(build_payload(
+                                    "social.mastodon",
+                                    "mastodon",
+                                    "mastodon_html_fallback",
+                                    &html_url,
+                                    started.elapsed().as_millis() as u64,
+                                    freshness,
+                                    cfg.wrap_untrusted,
+                                    collisions,
+                                    json!({
+                                        "mode": "thread",
+                                        "status_id": status_id,
+                                        "instance": base,
+                                        "extraction_source": src,
+                                    }),
+                                    &items,
+                                ));
+                            }
+                        }
+                    }
+                    Err(api_err)
+                }
+            }
+        }
+        MastodonAction::Profile {
+            actor,
+            instance,
+            limit,
+        } => {
+            let trimmed = actor.trim();
+            let (inferred_origin, acct) = if let Ok(u) = Url::parse(trimmed) {
+                let origin = u.origin().ascii_serialization();
+                let seg = u
+                    .path_segments()
+                    .and_then(|mut s| s.find(|p| !p.is_empty()))
+                    .unwrap_or("")
+                    .trim_start_matches('@')
+                    .to_owned();
+                (Some(origin), seg)
+            } else {
+                let clean = trimmed.trim_start_matches('@');
+                if let Some((user, host)) = clean.split_once('@') {
+                    (Some(format!("https://{host}")), user.to_owned())
+                } else {
+                    (None, clean.to_owned())
+                }
+            };
+            if acct.is_empty() {
+                return Err(typed_error(
+                    "invalid_request",
+                    format!("Could not parse Mastodon actor '{actor}'"),
+                    "Pass @user, user@instance.tld, or https://instance/@user",
+                ));
+            }
+            let base = if cfg.base_url.is_some() || instance.is_some() {
+                resolve_mastodon_instance(cfg, instance.as_deref())
+            } else if let Some(origin) = inferred_origin {
+                origin
+            } else {
+                resolve_mastodon_instance(cfg, None)
+            };
+
+            let mut lookup_url =
+                Url::parse(&format!("{base}/api/v1/accounts/lookup")).map_err(|e| {
+                    typed_error(
+                        "invalid_request",
+                        format!("Invalid Mastodon URL: {e}"),
+                        "Check --instance",
+                    )
+                })?;
+            lookup_url.query_pairs_mut().append_pair("acct", &acct);
+
+            match fetch_checked(
                 &client,
-                &context_url,
+                lookup_url.as_str(),
                 "application/json",
                 cfg.max_body_bytes,
             )
             .await
             {
-                if let Ok(ctx_val) = serde_json::from_str::<Value>(&ctx_body) {
-                    if let Some(ancestors) = ctx_val.get("ancestors").and_then(Value::as_array) {
-                        for st in ancestors {
-                            if let Some(item) = parse_mastodon_status(st) {
-                                items.push(item);
-                            }
-                        }
-                    }
-                    if let Some(root_item) = parse_mastodon_status(&root_val) {
-                        items.push(root_item);
-                    }
-                    if let Some(descendants) = ctx_val.get("descendants").and_then(Value::as_array)
-                    {
-                        for st in descendants {
-                            if let Some(item) = parse_mastodon_status(st) {
-                                items.push(item);
-                            }
-                        }
-                    }
-                } else if let Some(root_item) = parse_mastodon_status(&root_val) {
-                    items.push(root_item);
+                Ok((_, acct_body)) => {
+                    let acct_val: Value = serde_json::from_str(&acct_body).map_err(|e| {
+                        typed_error(
+                            "parse_error",
+                            format!("Invalid Mastodon account JSON: {e}"),
+                            "Check instance API",
+                        )
+                    })?;
+                    let account_id =
+                        acct_val.get("id").and_then(Value::as_str).ok_or_else(|| {
+                            typed_error(
+                                "not_found",
+                                format!("Mastodon account '{acct}' not found"),
+                                "Verify handle and --instance",
+                            )
+                        })?;
+                    let mut statuses_url =
+                        Url::parse(&format!("{base}/api/v1/accounts/{account_id}/statuses"))
+                            .map_err(|e| {
+                                typed_error(
+                                    "invalid_request",
+                                    format!("Invalid Mastodon URL: {e}"),
+                                    "Check --instance",
+                                )
+                            })?;
+                    statuses_url
+                        .query_pairs_mut()
+                        .append_pair("limit", &(*limit).clamp(1, 40).to_string());
+                    let (final_url, st_body) = fetch_checked(
+                        &client,
+                        statuses_url.as_str(),
+                        "application/json",
+                        cfg.max_body_bytes,
+                    )
+                    .await?;
+                    let arr: Vec<Value> = serde_json::from_str(&st_body).map_err(|e| {
+                        typed_error(
+                            "parse_error",
+                            format!("Invalid Mastodon statuses JSON: {e}"),
+                            "Check instance API",
+                        )
+                    })?;
+                    let mut items: Vec<SocialItem> =
+                        arr.iter().filter_map(parse_mastodon_status).collect();
+                    ensure_non_empty(
+                        &items,
+                        cfg.allow_empty,
+                        "Mastodon profile",
+                        "Verify the account has public statuses or pass --allow-empty",
+                    )?;
+                    let freshness = freshest_timestamp(&items);
+                    let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                    let profile_meta = json!({
+                        "id": account_id,
+                        "acct": acct_val.get("acct"),
+                        "display_name": acct_val.get("display_name"),
+                        "followers": acct_val.get("followers_count"),
+                        "following": acct_val.get("following_count"),
+                        "statuses": acct_val.get("statuses_count"),
+                    });
+                    Ok(build_payload(
+                        "social.mastodon",
+                        "mastodon",
+                        "mastodon_api",
+                        &final_url,
+                        started.elapsed().as_millis() as u64,
+                        freshness,
+                        cfg.wrap_untrusted,
+                        collisions,
+                        json!({
+                            "mode": "profile",
+                            "acct": acct,
+                            "instance": base,
+                            "profile": profile_meta,
+                        }),
+                        &items,
+                    ))
                 }
-            } else if let Some(root_item) = parse_mastodon_status(&root_val) {
-                items.push(root_item);
+                Err(api_err) => {
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        if let Ok((html_url, html)) = fetch_checked(
+                            &client,
+                            trimmed,
+                            "text/html,application/xhtml+xml",
+                            cfg.max_body_bytes,
+                        )
+                        .await
+                        {
+                            if let Some((item, src)) =
+                                parse_structured_social_html(&html, &html_url, "mastodon")
+                            {
+                                let mut items = vec![item];
+                                let freshness = freshest_timestamp(&items);
+                                let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                                return Ok(build_payload(
+                                    "social.mastodon",
+                                    "mastodon",
+                                    "mastodon_html_fallback",
+                                    &html_url,
+                                    started.elapsed().as_millis() as u64,
+                                    freshness,
+                                    cfg.wrap_untrusted,
+                                    collisions,
+                                    json!({
+                                        "mode": "profile",
+                                        "acct": acct,
+                                        "instance": base,
+                                        "extraction_source": src,
+                                    }),
+                                    &items,
+                                ));
+                            }
+                        }
+                    }
+                    Err(api_err)
+                }
             }
-
-            ensure_non_empty(
-                &items,
-                cfg.allow_empty,
-                "Mastodon thread",
-                "Verify the status ID/URL or pass --allow-empty to return exit 0",
-            )?;
-
-            let freshness = freshest_timestamp(&items);
-            let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
-            Ok(build_payload(
-                "social.mastodon",
-                "mastodon",
-                "mastodon_api",
-                &final_url,
-                started.elapsed().as_millis() as u64,
-                freshness,
-                cfg.wrap_untrusted,
-                collisions,
-                json!({ "mode": "thread", "status_id": status_id, "instance": base }),
-                &items,
-            ))
         }
     }
 }
@@ -1581,6 +2215,7 @@ pub fn parse_telegram_channel_html(html: &str, channel: &str, limit: usize) -> V
             tags: Vec::new(),
             metrics,
             links,
+            ..Default::default()
         });
     }
 
@@ -1767,6 +2402,7 @@ pub fn parse_hatena_jsonlite(
             tags,
             metrics: BTreeMap::new(),
             links: Vec::new(),
+            ..Default::default()
         });
     }
 
@@ -1849,8 +2485,260 @@ async fn run_hatena(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Zenn / note / Qiita / Substack Public Feeds & APIs
+// 5. Structured HTML Extraction (JSON-LD / __NEXT_DATA__ / OGP) &
+//    Zenn / note / Qiita / Substack / Threads Hardened Adapters
 // ---------------------------------------------------------------------------
+
+pub fn parse_structured_social_html(
+    html: &str,
+    url: &str,
+    platform: &str,
+) -> Option<(SocialItem, String)> {
+    let extracted = extract_structured_page_post(html, url, platform)?;
+    let media = extracted
+        .media_urls
+        .into_iter()
+        .map(|u| SocialMediaItem {
+            url: u,
+            kind: Some("image".to_owned()),
+            alt_text: None,
+        })
+        .collect();
+    let item = SocialItem {
+        id: url.to_owned(),
+        platform: platform.to_owned(),
+        url: url.to_owned(),
+        author: extracted.author,
+        author_handle: extracted.author_handle,
+        title: extracted.title,
+        text: extracted.text,
+        created_at: extracted.created_at,
+        tags: extracted.tags,
+        metrics: extracted.metrics,
+        links: extracted.links,
+        media,
+        card: None,
+        quote: None,
+        in_reply_to: None,
+    };
+    Some((item, extracted.extraction_source))
+}
+
+fn extract_zenn_article_slug(raw: &str) -> Option<String> {
+    let u = Url::parse(raw).ok()?;
+    let segs: Vec<&str> = u.path_segments()?.filter(|s| !s.is_empty()).collect();
+    // /<user>/articles/<slug>
+    for pair in segs.windows(2) {
+        if pair[0] == "articles" && !pair[1].is_empty() {
+            return Some(pair[1].to_owned());
+        }
+    }
+    None
+}
+
+fn extract_note_article_key(raw: &str) -> Option<String> {
+    let u = Url::parse(raw).ok()?;
+    let segs: Vec<&str> = u.path_segments()?.filter(|s| !s.is_empty()).collect();
+    // /<user>/n/<note_key>
+    for pair in segs.windows(2) {
+        if pair[0] == "n" && !pair[1].is_empty() {
+            return Some(pair[1].to_owned());
+        }
+    }
+    None
+}
+
+fn extract_qiita_item_id(raw: &str) -> Option<String> {
+    let u = Url::parse(raw).ok()?;
+    let segs: Vec<&str> = u.path_segments()?.filter(|s| !s.is_empty()).collect();
+    // /<user>/items/<item_id>
+    for pair in segs.windows(2) {
+        if pair[0] == "items" && !pair[1].is_empty() {
+            return Some(pair[1].to_owned());
+        }
+    }
+    None
+}
+
+fn parse_zenn_article_api_json(val: &Value, fallback_url: &str) -> Option<SocialItem> {
+    let art = val.get("article").unwrap_or(val);
+    let slug = art
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let title = art
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let raw_body = art
+        .get("body_html")
+        .or_else(|| art.get("body"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text = if raw_body.contains('<') && raw_body.contains('>') {
+        html_fragment_to_text(raw_body)
+    } else {
+        raw_body.trim().to_owned()
+    };
+    if text.is_empty() && title.is_none() {
+        return None;
+    }
+    let user = art.get("user");
+    let author = user
+        .and_then(|u| u.get("name").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let username = user
+        .and_then(|u| u.get("username").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let path = art.get("path").and_then(Value::as_str);
+    let url = path
+        .map(|p| format!("https://zenn.dev{p}"))
+        .unwrap_or_else(|| fallback_url.to_owned());
+    let created_at = art
+        .get("published_at")
+        .or_else(|| art.get("created_at"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let tags = art
+        .get("topics")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    t.get("display_name")
+                        .or_else(|| t.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut metrics = BTreeMap::new();
+    for (src, dst) in [
+        ("liked_count", "likes"),
+        ("bookmarked_count", "bookmarks"),
+        ("comments_count", "replies"),
+    ] {
+        if let Some(v) = art.get(src).and_then(Value::as_u64) {
+            metrics.insert(dst.to_owned(), json!(v));
+        }
+    }
+    Some(SocialItem {
+        id: if slug.is_empty() { url.clone() } else { slug },
+        platform: "zenn".to_owned(),
+        url,
+        author: author.or_else(|| username.clone()),
+        author_handle: username.map(|u| format!("@{u}")),
+        title,
+        text,
+        created_at,
+        tags,
+        metrics,
+        ..Default::default()
+    })
+}
+
+fn parse_note_api_v3_json(val: &Value, fallback_url: &str) -> Option<SocialItem> {
+    let data = val.get("data").unwrap_or(val);
+    let key = data
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let title = data
+        .get("name")
+        .or_else(|| data.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let raw_body = data
+        .get("body")
+        .or_else(|| data.get("free_body"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text = if raw_body.contains('<') && raw_body.contains('>') {
+        html_fragment_to_text(raw_body)
+    } else {
+        raw_body.trim().to_owned()
+    };
+    if text.is_empty() && title.is_none() {
+        return None;
+    }
+    let user = data.get("user");
+    let author = user
+        .and_then(|u| {
+            u.get("nickname")
+                .or_else(|| u.get("name"))
+                .and_then(Value::as_str)
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let urlname = user
+        .and_then(|u| u.get("urlname").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let url = data
+        .get("note_url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| fallback_url.to_owned());
+    let created_at = data
+        .get("publish_at")
+        .or_else(|| data.get("publishAt"))
+        .or_else(|| data.get("created_at"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let tags = data
+        .get("hashtag_notes")
+        .or_else(|| data.get("hashtags"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|h| {
+                    h.as_str()
+                        .or_else(|| {
+                            h.get("hashtag")
+                                .and_then(|inner| inner.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .or_else(|| h.get("name").and_then(Value::as_str))
+                        .map(|s| s.trim_start_matches('#').to_owned())
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut metrics = BTreeMap::new();
+    for (src, dst) in [
+        ("like_count", "likes"),
+        ("likeCount", "likes"),
+        ("comment_count", "replies"),
+        ("commentCount", "replies"),
+    ] {
+        if let Some(v) = data.get(src).and_then(Value::as_u64) {
+            metrics.insert(dst.to_owned(), json!(v));
+        }
+    }
+    Some(SocialItem {
+        id: if key.is_empty() { url.clone() } else { key },
+        platform: "note".to_owned(),
+        url,
+        author: author.or_else(|| urlname.clone()),
+        author_handle: urlname.map(|u| format!("@{u}")),
+        title,
+        text,
+        created_at,
+        tags,
+        metrics,
+        ..Default::default()
+    })
+}
 
 async fn run_zenn(
     cfg: &SocialConfig,
@@ -1861,6 +2749,69 @@ async fn run_zenn(
 ) -> Result<Value, String> {
     let started = Instant::now();
     let base = resolve_base_url(cfg.base_url.as_deref(), ZENN_BASE_ENV, DEFAULT_ZENN_BASE);
+    let client = build_http_client(cfg.timeout, cfg.direct)?;
+
+    // Fast-path: single Zenn article URL -> `/api/articles/<slug>` with HTML structured fallback.
+    if topic.is_none() && user.is_none() {
+        if let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(slug) = extract_zenn_article_slug(raw) {
+                let api_url = format!("{base}/api/articles/{slug}");
+                if let Ok((final_url, body)) =
+                    fetch_checked(&client, &api_url, "application/json", cfg.max_body_bytes).await
+                {
+                    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                        if let Some(item) = parse_zenn_article_api_json(&val, raw) {
+                            let mut items = vec![item];
+                            let freshness = freshest_timestamp(&items);
+                            let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                            return Ok(build_payload(
+                                "social.zenn",
+                                "zenn",
+                                "zenn_api",
+                                &final_url,
+                                started.elapsed().as_millis() as u64,
+                                freshness,
+                                cfg.wrap_untrusted,
+                                collisions,
+                                json!({ "mode": "article", "slug": slug, "target": raw }),
+                                &items,
+                            ));
+                        }
+                    }
+                }
+                // Fallback to structured HTML (__NEXT_DATA__ / JSON-LD / OGP)
+                let (html_url, html) = fetch_checked(
+                    &client,
+                    raw,
+                    "text/html,application/xhtml+xml",
+                    cfg.max_body_bytes,
+                )
+                .await?;
+                if let Some((item, src)) = parse_structured_social_html(&html, &html_url, "zenn") {
+                    let mut items = vec![item];
+                    let freshness = freshest_timestamp(&items);
+                    let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                    return Ok(build_payload(
+                        "social.zenn",
+                        "zenn",
+                        "zenn_structured_html",
+                        &html_url,
+                        started.elapsed().as_millis() as u64,
+                        freshness,
+                        cfg.wrap_untrusted,
+                        collisions,
+                        json!({
+                            "mode": "article",
+                            "slug": slug,
+                            "target": raw,
+                            "extraction_source": src,
+                        }),
+                        &items,
+                    ));
+                }
+            }
+        }
+    }
 
     let feed_url = if let Some(t) = topic {
         format!("{base}/topics/{}/feed", t.trim().trim_start_matches('#'))
@@ -1885,7 +2836,6 @@ async fn run_zenn(
         format!("{base}/feed")
     };
 
-    let client = build_http_client(cfg.timeout, cfg.direct)?;
     let (final_url, xml) = fetch_checked(
         &client,
         &feed_url,
@@ -1926,6 +2876,68 @@ async fn run_note(
 ) -> Result<Value, String> {
     let started = Instant::now();
     let base = resolve_base_url(cfg.base_url.as_deref(), NOTE_BASE_ENV, DEFAULT_NOTE_BASE);
+    let client = build_http_client(cfg.timeout, cfg.direct)?;
+
+    // Fast-path: single note.com article URL -> `/api/v3/notes/<key>` with HTML structured fallback.
+    if hashtag.is_none() {
+        if let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(note_key) = extract_note_article_key(raw) {
+                let api_url = format!("{base}/api/v3/notes/{note_key}");
+                if let Ok((final_url, body)) =
+                    fetch_checked(&client, &api_url, "application/json", cfg.max_body_bytes).await
+                {
+                    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                        if let Some(item) = parse_note_api_v3_json(&val, raw) {
+                            let mut items = vec![item];
+                            let freshness = freshest_timestamp(&items);
+                            let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                            return Ok(build_payload(
+                                "social.note",
+                                "note",
+                                "note_api_v3",
+                                &final_url,
+                                started.elapsed().as_millis() as u64,
+                                freshness,
+                                cfg.wrap_untrusted,
+                                collisions,
+                                json!({ "mode": "article", "note_key": note_key, "target": raw }),
+                                &items,
+                            ));
+                        }
+                    }
+                }
+                let (html_url, html) = fetch_checked(
+                    &client,
+                    raw,
+                    "text/html,application/xhtml+xml",
+                    cfg.max_body_bytes,
+                )
+                .await?;
+                if let Some((item, src)) = parse_structured_social_html(&html, &html_url, "note") {
+                    let mut items = vec![item];
+                    let freshness = freshest_timestamp(&items);
+                    let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                    return Ok(build_payload(
+                        "social.note",
+                        "note",
+                        "note_structured_html",
+                        &html_url,
+                        started.elapsed().as_millis() as u64,
+                        freshness,
+                        cfg.wrap_untrusted,
+                        collisions,
+                        json!({
+                            "mode": "article",
+                            "note_key": note_key,
+                            "target": raw,
+                            "extraction_source": src,
+                        }),
+                        &items,
+                    ));
+                }
+            }
+        }
+    }
 
     let feed_url = if let Some(tag) = hashtag.map(str::trim).filter(|s| !s.is_empty()) {
         format!("{base}/hashtag/{}/rss", tag.trim_start_matches('#'))
@@ -1950,7 +2962,6 @@ async fn run_note(
         ));
     };
 
-    let client = build_http_client(cfg.timeout, cfg.direct)?;
     let (final_url, xml) = fetch_checked(
         &client,
         &feed_url,
@@ -1993,6 +3004,126 @@ async fn run_qiita(
     let started = Instant::now();
     let base = resolve_base_url(cfg.base_url.as_deref(), QIITA_BASE_ENV, DEFAULT_QIITA_BASE);
     let client = build_http_client(cfg.timeout, cfg.direct)?;
+
+    // Fast-path: single Qiita article URL -> `/api/v2/items/<id>` with HTML structured fallback.
+    if tag.is_none() && user.is_none() {
+        if let Some(raw) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(item_id) = extract_qiita_item_id(raw) {
+                let api_url = format!("{base}/api/v2/items/{item_id}");
+                if let Ok((final_url, body)) =
+                    fetch_checked(&client, &api_url, "application/json", cfg.max_body_bytes).await
+                {
+                    if let Ok(entry) = serde_json::from_str::<Value>(&body) {
+                        let title = entry
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let text = entry
+                            .get("body")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if !text.is_empty() || title.is_some() {
+                            let user_id = entry
+                                .get("user")
+                                .and_then(|u| u.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let user_name = entry
+                                .get("user")
+                                .and_then(|u| u.get("name"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            let tags: Vec<String> = entry
+                                .get("tags")
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut metrics = BTreeMap::new();
+                            for (src, dst) in [
+                                ("likes_count", "likes"),
+                                ("stocks_count", "stocks"),
+                                ("comments_count", "replies"),
+                            ] {
+                                if let Some(v) = entry.get(src).and_then(Value::as_u64) {
+                                    metrics.insert(dst.to_owned(), json!(v));
+                                }
+                            }
+                            let mut items = vec![SocialItem {
+                                id: item_id.clone(),
+                                platform: "qiita".to_owned(),
+                                url: entry
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(raw)
+                                    .to_owned(),
+                                author: user_name.or_else(|| user_id.clone()),
+                                author_handle: user_id.map(|u| format!("@{u}")),
+                                title,
+                                text,
+                                created_at: entry
+                                    .get("created_at")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                tags,
+                                metrics,
+                                ..Default::default()
+                            }];
+                            let freshness = freshest_timestamp(&items);
+                            let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                            return Ok(build_payload(
+                                "social.qiita",
+                                "qiita",
+                                "qiita_api",
+                                &final_url,
+                                started.elapsed().as_millis() as u64,
+                                freshness,
+                                cfg.wrap_untrusted,
+                                collisions,
+                                json!({ "mode": "article", "item_id": item_id, "target": raw }),
+                                &items,
+                            ));
+                        }
+                    }
+                }
+                let (html_url, html) = fetch_checked(
+                    &client,
+                    raw,
+                    "text/html,application/xhtml+xml",
+                    cfg.max_body_bytes,
+                )
+                .await?;
+                if let Some((item, src)) = parse_structured_social_html(&html, &html_url, "qiita") {
+                    let mut items = vec![item];
+                    let freshness = freshest_timestamp(&items);
+                    let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+                    return Ok(build_payload(
+                        "social.qiita",
+                        "qiita",
+                        "qiita_structured_html",
+                        &html_url,
+                        started.elapsed().as_millis() as u64,
+                        freshness,
+                        cfg.wrap_untrusted,
+                        collisions,
+                        json!({
+                            "mode": "article",
+                            "item_id": item_id,
+                            "target": raw,
+                            "extraction_source": src,
+                        }),
+                        &items,
+                    ));
+                }
+            }
+        }
+    }
 
     if tag.is_some() || user.is_some() {
         let feed_url = if let Some(t) = tag {
@@ -2132,6 +3263,7 @@ async fn run_qiita(
             tags,
             metrics,
             links: Vec::new(),
+            ..Default::default()
         });
     }
     ensure_non_empty(
@@ -2330,6 +3462,42 @@ pub fn render_markdown(payload: &Value) -> String {
                     out.push_str(&format!("Tags: {}\n\n", tag_list.join(", ")));
                 }
             }
+            if let Some(media) = item.get("media").and_then(Value::as_array) {
+                for m in media {
+                    let m_url = m.get("url").and_then(Value::as_str).unwrap_or("");
+                    let kind = m.get("kind").and_then(Value::as_str).unwrap_or("media");
+                    if let Some(alt) = m.get("alt_text").and_then(Value::as_str) {
+                        if !alt.is_empty() {
+                            out.push_str(&format!("- [{kind}] {m_url} (alt: {alt})\n"));
+                            continue;
+                        }
+                    }
+                    if !m_url.is_empty() {
+                        out.push_str(&format!("- [{kind}] {m_url}\n"));
+                    }
+                }
+                if !media.is_empty() {
+                    out.push('\n');
+                }
+            }
+            if let Some(card) = item.get("card").and_then(Value::as_object) {
+                let title = card.get("title").and_then(Value::as_str).unwrap_or("");
+                let card_url = card.get("url").and_then(Value::as_str).unwrap_or("");
+                if !title.is_empty() || !card_url.is_empty() {
+                    out.push_str(&format!("> Card: {title} {card_url}\n\n"));
+                }
+            }
+            if let Some(quote) = item.get("quote").and_then(Value::as_object) {
+                let q_author = quote
+                    .get("author_handle")
+                    .or_else(|| quote.get("author"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let q_text = quote.get("text").and_then(Value::as_str).unwrap_or("");
+                if !q_text.is_empty() {
+                    out.push_str(&format!("> Quoted {q_author}: {q_text}\n\n"));
+                }
+            }
         }
     }
     out
@@ -2412,6 +3580,53 @@ fn emit_output(cfg: &SocialConfig, payload: &Value) -> Result<(), String> {
 // Entry Point
 // ---------------------------------------------------------------------------
 
+async fn run_threads(cfg: &SocialConfig, url_raw: &str) -> Result<Value, String> {
+    let started = Instant::now();
+    let trimmed = url_raw.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(typed_error(
+            "invalid_request",
+            format!("Threads/OGP target must be an HTTP(S) URL: '{url_raw}'"),
+            "Pass a full post URL like https://www.threads.net/@user/post/...",
+        ));
+    }
+    let client = build_http_client(cfg.timeout, cfg.direct)?;
+    let (final_url, html) = fetch_checked(
+        &client,
+        trimmed,
+        "text/html,application/xhtml+xml",
+        cfg.max_body_bytes,
+    )
+    .await?;
+
+    let mut items = Vec::new();
+    let mut source_kind = "none".to_owned();
+    if let Some((item, src)) = parse_structured_social_html(&html, &final_url, "threads") {
+        source_kind = src;
+        items.push(item);
+    }
+    ensure_non_empty(
+        &items,
+        cfg.allow_empty,
+        "Threads / structured SNS page",
+        "No JSON-LD, __NEXT_DATA__, or OGP metadata was found on the page",
+    )?;
+    let freshness = freshest_timestamp(&items);
+    let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
+    Ok(build_payload(
+        "social.threads",
+        "threads",
+        "structured_html_meta",
+        &final_url,
+        started.elapsed().as_millis() as u64,
+        freshness,
+        cfg.wrap_untrusted,
+        collisions,
+        json!({ "extraction_source": source_kind, "target": trimmed }),
+        &items,
+    ))
+}
+
 pub fn run(args: SocialArgs) -> Result<(), String> {
     let cfg = SocialConfig {
         timeout: Duration::from_secs(args.common.timeout.max(1)),
@@ -2488,6 +3703,7 @@ pub fn run(args: SocialArgs) -> Result<(), String> {
             SocialPlatform::Substack { publication, limit } => {
                 run_substack(&cfg, publication, *limit).await
             }
+            SocialPlatform::Threads { url } => run_threads(&cfg, url).await,
         }
     })?;
 
@@ -2704,5 +3920,412 @@ mod tests {
                 .unwrap_err();
         let v: Value = serde_json::from_str(&err).unwrap();
         assert_eq!(v["error"]["kind"], "parse_error");
+    }
+
+    struct LocalSocialMock {
+        base_url: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LocalSocialMock {
+        fn spawn<F>(handler: F) -> Self
+        where
+            F: Fn(&str) -> (u16, &'static str, String) + Send + Sync + 'static,
+        {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind local social mock");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking social mock");
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let handler = Arc::new(handler);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let h = Arc::clone(&handler);
+                            std::thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut buf = [0u8; 8192];
+                                let n = stream.read(&mut buf).unwrap_or(0);
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let path = req
+                                    .lines()
+                                    .next()
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .unwrap_or("/");
+                                let (status, content_type, body) = h(path);
+                                let reason = match status {
+                                    200 => "OK",
+                                    404 => "Not Found",
+                                    429 => "Too Many Requests",
+                                    500 => "Internal Server Error",
+                                    _ => "Error",
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            });
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                base_url: format!("http://127.0.0.1:{}", addr.port()),
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for LocalSocialMock {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn test_social_cfg(base_url: Option<String>) -> SocialConfig {
+        SocialConfig {
+            timeout: Duration::from_secs(5),
+            direct: true,
+            base_url,
+            wrap_untrusted: false,
+            format: SocialOutputFormat::Json,
+            out: None,
+            max_chars: None,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            allow_empty: false,
+        }
+    }
+
+    #[test]
+    fn bluesky_mock_thread_and_profile_extract_quotes_embeds_and_metadata() {
+        let mock = LocalSocialMock::spawn(|path| {
+            if path.starts_with("/xrpc/com.atproto.identity.resolveHandle") {
+                (
+                    200,
+                    "application/json",
+                    r#"{"did":"did:plc:alice123"}"#.to_owned(),
+                )
+            } else if path.starts_with("/xrpc/app.bsky.feed.getPostThread") {
+                (
+                    200,
+                    "application/json",
+                    r#"{
+                        "thread": {
+                            "parent": {
+                                "post": {
+                                    "uri": "at://did:plc:parent1/app.bsky.feed.post/p0",
+                                    "author": {"handle": "parent.bsky.social", "displayName": "Parent"},
+                                    "record": {"text": "Root question about ATProto", "createdAt": "2026-12-12T08:00:00Z"},
+                                    "likeCount": 12
+                                }
+                            },
+                            "post": {
+                                "uri": "at://did:plc:alice123/app.bsky.feed.post/r1",
+                                "author": {"handle": "alice.bsky.social", "displayName": "Alice"},
+                                "record": {
+                                    "text": "ATProto public AppView returns full threads in one HTTP call!",
+                                    "createdAt": "2026-12-12T08:05:00Z",
+                                    "reply": {"parent": {"uri": "at://did:plc:parent1/app.bsky.feed.post/p0"}}
+                                },
+                                "likeCount": 88,
+                                "repostCount": 21,
+                                "replyCount": 4,
+                                "quoteCount": 7,
+                                "embed": {
+                                    "$type": "app.bsky.embed.recordWithMedia#view",
+                                    "media": {
+                                        "$type": "app.bsky.embed.images#view",
+                                        "images": [{"fullsize": "https://cdn.bsky.app/img/demo.jpg", "alt": "Latency chart"}]
+                                    },
+                                    "record": {
+                                        "record": {
+                                            "uri": "at://did:plc:bob99/app.bsky.feed.post/q1",
+                                            "author": {"handle": "bob.bsky.social", "displayName": "Bob"},
+                                            "value": {"text": "Quoted spec release notes", "createdAt": "2026-12-11T12:00:00Z"}
+                                        }
+                                    }
+                                }
+                            },
+                            "replies": [
+                                {
+                                    "post": {
+                                        "uri": "at://did:plc:carol7/app.bsky.feed.post/c1",
+                                        "author": {"handle": "carol.bsky.social", "displayName": "Carol"},
+                                        "record": {"text": "Sub-second and zero browser!", "createdAt": "2026-12-12T08:10:00Z"},
+                                        "likeCount": 5
+                                    }
+                                }
+                            ]
+                        }
+                    }"#
+                    .to_owned(),
+                )
+            } else if path.starts_with("/xrpc/app.bsky.actor.getProfile") {
+                (
+                    200,
+                    "application/json",
+                    r#"{"did":"did:plc:alice123","handle":"alice.bsky.social","displayName":"Alice","description":"Rust & ATProto engineer","followersCount":4200,"followsCount":180,"postsCount":310}"#.to_owned(),
+                )
+            } else if path.starts_with("/xrpc/app.bsky.feed.getAuthorFeed") {
+                (
+                    200,
+                    "application/json",
+                    r#"{"feed":[{"post":{"uri":"at://did:plc:alice123/app.bsky.feed.post/r1","author":{"handle":"alice.bsky.social","displayName":"Alice"},"record":{"text":"Profile feed item","createdAt":"2026-12-12T08:05:00Z"},"likeCount":10}}]}"#.to_owned(),
+                )
+            } else {
+                (404, "application/json", "{}".to_owned())
+            }
+        });
+
+        let cfg = test_social_cfg(Some(mock.base_url.clone()));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let thread_res = rt
+            .block_on(run_bluesky(
+                &cfg,
+                &BlueskyAction::Thread {
+                    target: "https://bsky.app/profile/alice.bsky.social/post/r1".to_owned(),
+                    depth: 6,
+                },
+            ))
+            .expect("Bluesky thread must succeed via public AppView");
+        assert_eq!(thread_res["count"], 3);
+        let root = &thread_res["items"][1];
+        assert_eq!(
+            root["in_reply_to"],
+            "at://did:plc:parent1/app.bsky.feed.post/p0"
+        );
+        assert_eq!(root["media"][0]["alt_text"], "Latency chart");
+        assert_eq!(root["quote"]["author_handle"], "@bob.bsky.social");
+        assert_eq!(root["metrics"]["quotes"], 7);
+
+        let profile_res = rt
+            .block_on(run_bluesky(
+                &cfg,
+                &BlueskyAction::Profile {
+                    actor: "@alice.bsky.social".to_owned(),
+                    limit: 10,
+                },
+            ))
+            .expect("Bluesky profile must succeed with parallel actor metadata");
+        assert_eq!(profile_res["meta"]["details"]["profile"]["followers"], 4200);
+        assert_eq!(
+            profile_res["meta"]["details"]["profile"]["handle"],
+            "alice.bsky.social"
+        );
+        assert_eq!(profile_res["count"], 1);
+    }
+
+    #[test]
+    fn mastodon_mock_thread_profile_and_html_fallback() {
+        let mock = LocalSocialMock::spawn(|path| {
+            if path == "/api/v1/statuses/1001" {
+                (
+                    200,
+                    "application/json",
+                    r#"{
+                        "id": "1001",
+                        "url": "https://mstdn.test/@alice/1001",
+                        "created_at": "2026-12-12T09:00:00Z",
+                        "content": "<p>Parallel Mastodon status + context fetch</p>",
+                        "spoiler_text": "CW: perf",
+                        "in_reply_to_id": "1000",
+                        "favourites_count": 34,
+                        "reblogs_count": 9,
+                        "replies_count": 2,
+                        "account": {"display_name": "Alice", "acct": "alice"},
+                        "media_attachments": [{"type": "image", "url": "https://files.mstdn.test/img.png", "description": "Flamegraph"}],
+                        "card": {"url": "https://rust-lang.org", "title": "Rust", "description": "Systems programming"}
+                    }"#
+                    .to_owned(),
+                )
+            } else if path == "/api/v1/statuses/1001/context" {
+                (
+                    200,
+                    "application/json",
+                    r#"{
+                        "ancestors": [{"id": "1000", "url": "https://mstdn.test/@alice/1000", "content": "<p>Parent post</p>", "account": {"display_name": "Alice", "acct": "alice"}}],
+                        "descendants": [{"id": "1002", "url": "https://mstdn.test/@bob/1002", "content": "<p>Reply post</p>", "account": {"display_name": "Bob", "acct": "bob"}}]
+                    }"#
+                    .to_owned(),
+                )
+            } else if path.starts_with("/api/v1/accounts/lookup") {
+                (
+                    200,
+                    "application/json",
+                    r#"{"id":"42","acct":"alice","display_name":"Alice","note":"<p>Fediverse dev</p>","followers_count":900,"following_count":120,"statuses_count":555,"url":"https://mstdn.test/@alice"}"#.to_owned(),
+                )
+            } else if path.starts_with("/api/v1/accounts/42/statuses") {
+                (
+                    200,
+                    "application/json",
+                    r#"[{"id":"1001","url":"https://mstdn.test/@alice/1001","content":"<p>Profile status</p>","account":{"display_name":"Alice","acct":"alice"}}]"#.to_owned(),
+                )
+            } else if path == "/api/v1/statuses/9999" {
+                // Simulate instance with gated/disabled public API -> must fall back to HTML extraction.
+                (
+                    401,
+                    "application/json",
+                    r#"{"error":"Authorized fetch required"}"#.to_owned(),
+                )
+            } else if path == "/@alice/9999" {
+                (
+                    200,
+                    "text/html; charset=utf-8",
+                    r#"<html><head><meta property="og:title" content="Alice (@alice@mstdn.test)"/><meta property="og:description" content="Recovered from Mastodon HTML fallback without API!"/><meta property="og:image" content="https://files.mstdn.test/fallback.png"/></head><body>Login required</body></html>"#.to_owned(),
+                )
+            } else {
+                (404, "application/json", "{}".to_owned())
+            }
+        });
+
+        let cfg = test_social_cfg(None);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let thread_res = rt
+            .block_on(run_mastodon(
+                &cfg,
+                &MastodonAction::Thread {
+                    target: "1001".to_owned(),
+                    instance: Some(mock.base_url.clone()),
+                },
+            ))
+            .expect("Mastodon parallel status+context must succeed");
+        assert_eq!(thread_res["count"], 3);
+        let main_post = &thread_res["items"][1];
+        assert_eq!(main_post["title"], "CW: perf");
+        assert_eq!(main_post["media"][0]["alt_text"], "Flamegraph");
+        assert_eq!(main_post["card"]["title"], "Rust");
+
+        let profile_res = rt
+            .block_on(run_mastodon(
+                &cfg,
+                &MastodonAction::Profile {
+                    actor: "@alice".to_owned(),
+                    instance: Some(mock.base_url.clone()),
+                    limit: 5,
+                },
+            ))
+            .expect("Mastodon account lookup + statuses must succeed");
+        assert_eq!(profile_res["meta"]["profile"]["followers"], 900);
+        assert_eq!(profile_res["meta"]["profile"]["display_name"], "Alice");
+        assert_eq!(profile_res["count"], 1);
+
+        let fallback_url = format!("{}/@alice/9999", mock.base_url);
+        let fallback_res = rt
+            .block_on(run_mastodon(
+                &cfg,
+                &MastodonAction::Thread {
+                    target: fallback_url,
+                    instance: Some(mock.base_url.clone()),
+                },
+            ))
+            .expect("Mastodon HTML fallback must recover when API returns 401");
+        assert_eq!(fallback_res["channel"], "mastodon_html_fallback");
+        assert_eq!(
+            fallback_res["items"][0]["text"],
+            "Recovered from Mastodon HTML fallback without API!"
+        );
+    }
+
+    #[test]
+    fn js_gated_sns_structured_extraction_zenn_note_qiita_and_threads() {
+        let mock = LocalSocialMock::spawn(|path| {
+            if path == "/api/articles/rust-hardening" {
+                (
+                    200,
+                    "application/json",
+                    r#"{"article":{"title":"Zenn Rust Hardening","body_html":"<p>Zero browser Zenn API article body</p>","published_at":"2026-12-10T00:00:00Z","liked_count":150,"comments_count":12,"user":{"username":"zenn_dev","name":"Zenn Dev"},"topics":[{"name":"rust"}]}}"#.to_owned(),
+                )
+            } else if path == "/api/v3/notes/n12345abc" {
+                (403, "application/json", r#"{"error":"blocked"}"#.to_owned())
+            } else if path == "/creator/n/n12345abc" {
+                (
+                    200,
+                    "text/html; charset=utf-8",
+                    r#"<html><head><script type="application/ld+json">{"@type":"Article","headline":"Note Fallback Essay","articleBody":"Clean structured JSON-LD content despite login nag","datePublished":"2026-12-11T05:00:00Z","author":{"name":"Note Author"}}</script></head><body>Please sign in to continue</body></html>"#.to_owned(),
+                )
+            } else if path == "/api/v2/items/abcdef123456" {
+                (
+                    200,
+                    "application/json",
+                    r#"{"id":"abcdef123456","title":"Qiita Direct API Item","body":"Direct v2 item markdown body","created_at":"2026-12-12T01:00:00+09:00","likes_count":77,"stocks_count":41,"comments_count":3,"user":{"id":"qiita_dev","name":"Qiita Dev"},"tags":[{"name":"Rust"}]}"#.to_owned(),
+                )
+            } else if path == "/@threads_dev/post/C9demo" {
+                (
+                    200,
+                    "text/html; charset=utf-8",
+                    r#"<html><head><meta property="og:title" content="Threads Dev (@threads_dev) on Threads"/><meta property="og:description" content="Pure HTTP Threads extraction beats JS login walls."/><meta property="og:image" content="https://cdn.threads.test/pic.jpg"/></head><body><noscript>Enable JavaScript</noscript></body></html>"#.to_owned(),
+                )
+            } else {
+                (404, "text/plain", "not found".to_owned())
+            }
+        });
+
+        let cfg = test_social_cfg(Some(mock.base_url.clone()));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let zenn_url = format!("{}/zenn_dev/articles/rust-hardening", mock.base_url);
+        let zenn_res = rt
+            .block_on(run_zenn(&cfg, Some(&zenn_url), None, None, 5))
+            .expect("Zenn article API fast-path must succeed");
+        assert_eq!(zenn_res["channel"], "zenn_api");
+        assert_eq!(
+            zenn_res["items"][0]["text"],
+            "Zero browser Zenn API article body"
+        );
+        assert_eq!(zenn_res["items"][0]["metrics"]["likes"], 150);
+
+        let note_url = format!("{}/creator/n/n12345abc", mock.base_url);
+        let note_res = rt
+            .block_on(run_note(&cfg, Some(&note_url), None, 5))
+            .expect("Note HTML JSON-LD fallback must succeed when API is blocked");
+        assert_eq!(note_res["channel"], "note_structured_html");
+        assert_eq!(
+            note_res["items"][0]["text"],
+            "Clean structured JSON-LD content despite login nag"
+        );
+
+        let qiita_url = format!("{}/qiita_dev/items/abcdef123456", mock.base_url);
+        let qiita_res = rt
+            .block_on(run_qiita(&cfg, Some(&qiita_url), None, None, 5))
+            .expect("Qiita single-item API fast-path must succeed");
+        assert_eq!(qiita_res["channel"], "qiita_api");
+        assert_eq!(qiita_res["items"][0]["metrics"]["stocks"], 41);
+
+        let threads_url = format!("{}/@threads_dev/post/C9demo", mock.base_url);
+        let threads_res = rt
+            .block_on(run_threads(&cfg, &threads_url))
+            .expect("Threads pure-HTTP structured extraction must succeed");
+        assert_eq!(threads_res["platform"], "threads");
+        assert_eq!(threads_res["items"][0]["author_handle"], "@threads_dev");
+        assert_eq!(
+            threads_res["items"][0]["text"],
+            "Pure HTTP Threads extraction beats JS login walls."
+        );
+        assert_eq!(
+            threads_res["items"][0]["media"][0]["url"],
+            "https://cdn.threads.test/pic.jpg"
+        );
     }
 }

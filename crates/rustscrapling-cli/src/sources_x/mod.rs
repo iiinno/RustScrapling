@@ -46,6 +46,8 @@ use render::emit_output;
 
 pub(super) const DEFAULT_FXEMBED_BASE: &str = "https://api.fxtwitter.com";
 pub(super) const DEFAULT_SYNDICATION_URL: &str = "https://cdn.syndication.twimg.com/tweet-result";
+pub(super) const DEFAULT_VXTWITTER_BASE: &str = "https://api.vxtwitter.com";
+pub(super) const DEFAULT_X_HEDGE_DELAY_MS: u64 = 180;
 pub(super) const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub(super) const MAX_REDIRECTS: usize = 5;
 pub(super) const NITTER_CACHE_TTL_SECS: u64 = 30 * 60; // 30 minutes
@@ -264,7 +266,9 @@ pub enum XAction {
 pub(super) struct XConfig {
     pub(super) fx_base_url: String,
     pub(super) syndication_url: String,
+    pub(super) vx_base_url: Option<String>,
     pub(super) yahoo_realtime_base_url: String,
+    pub(super) hedge_delay_ms: u64,
     pub(super) nitter_instances: Vec<String>,
     pub(super) nitter_explicit: bool,
     pub(super) cache_path: PathBuf,
@@ -374,6 +378,66 @@ pub(super) fn attempts_to_json(attempts: &[ChannelAttempt]) -> Value {
     Value::Array(attempts.iter().map(ChannelAttempt::to_json).collect())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XMediaItem {
+    pub url: String,
+    pub kind: Option<String>,
+    pub alt_text: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+}
+
+impl XMediaItem {
+    pub(super) fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("url".to_owned(), json!(self.url));
+        if let Some(v) = &self.kind {
+            map.insert("kind".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.alt_text {
+            map.insert("alt_text".to_owned(), json!(v));
+        }
+        if let Some(v) = self.width {
+            map.insert("width".to_owned(), json!(v));
+        }
+        if let Some(v) = self.height {
+            map.insert("height".to_owned(), json!(v));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XCardPreview {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub domain: Option<String>,
+    pub image_url: Option<String>,
+}
+
+impl XCardPreview {
+    pub(super) fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(v) = &self.title {
+            map.insert("title".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.description {
+            map.insert("description".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.url {
+            map.insert("url".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.domain {
+            map.insert("domain".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.image_url {
+            map.insert("image_url".to_owned(), json!(v));
+        }
+        Value::Object(map)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct XPost {
     pub id: String,
@@ -387,9 +451,15 @@ pub struct XPost {
     pub retweets: Option<u64>,
     pub replies: Option<u64>,
     pub views: Option<u64>,
+    pub bookmarks: Option<u64>,
+    pub quotes_count: Option<u64>,
     pub lang: Option<String>,
     pub in_reply_to_id: Option<String>,
+    pub in_reply_to_handle: Option<String>,
+    pub conversation_id: Option<String>,
     pub media_urls: Vec<String>,
+    pub media_items: Vec<XMediaItem>,
+    pub card: Option<XCardPreview>,
     pub mentions: Vec<String>,
     pub hashtags: Vec<String>,
     pub quote: Option<Box<XPost>>,
@@ -429,14 +499,35 @@ impl XPost {
         if let Some(v) = self.views {
             map.insert("views".to_owned(), json!(v));
         }
+        if let Some(v) = self.bookmarks {
+            map.insert("bookmarks".to_owned(), json!(v));
+        }
+        if let Some(v) = self.quotes_count {
+            map.insert("quotes".to_owned(), json!(v));
+        }
         if let Some(v) = &self.lang {
             map.insert("lang".to_owned(), json!(v));
         }
         if let Some(v) = &self.in_reply_to_id {
             map.insert("in_reply_to_id".to_owned(), json!(v));
         }
+        if let Some(v) = &self.in_reply_to_handle {
+            map.insert("in_reply_to_handle".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.conversation_id {
+            map.insert("conversation_id".to_owned(), json!(v));
+        }
         if !self.media_urls.is_empty() {
             map.insert("media_urls".to_owned(), json!(self.media_urls));
+        }
+        if !self.media_items.is_empty() {
+            map.insert(
+                "media".to_owned(),
+                Value::Array(self.media_items.iter().map(XMediaItem::to_json).collect()),
+            );
+        }
+        if let Some(c) = &self.card {
+            map.insert("card".to_owned(), c.to_json());
         }
         if !self.mentions.is_empty() {
             map.insert("mentions".to_owned(), json!(self.mentions));
@@ -701,10 +792,29 @@ pub(super) fn resolve_config(common: &XCommonArgs) -> Result<XConfig, String> {
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_MAX_BODY_BYTES);
 
+    let vx_base_url = env_non_empty("RUSTSCRAPLING_X_VXTWITTER_URL")
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .or_else(|| {
+            if fx_base_url.contains("127.0.0.1") || fx_base_url.contains("localhost") {
+                None
+            } else {
+                Some(DEFAULT_VXTWITTER_BASE.to_owned())
+            }
+        });
+    if let Some(ref vx) = vx_base_url {
+        validate_base_url(vx, "vx_base_url")?;
+    }
+
+    let hedge_delay_ms = env_non_empty("RUSTSCRAPLING_X_HEDGE_DELAY_MS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_X_HEDGE_DELAY_MS);
+
     Ok(XConfig {
         fx_base_url,
         syndication_url,
+        vx_base_url,
         yahoo_realtime_base_url,
+        hedge_delay_ms,
         nitter_instances,
         nitter_explicit,
         cache_path,

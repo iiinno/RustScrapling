@@ -40,8 +40,46 @@ pub(super) fn render_post_md(post: &Value) -> String {
     if let Some(v) = post.get("views").and_then(Value::as_u64) {
         stats.push(format!("views: {v}"));
     }
+    if let Some(v) = post.get("bookmarks").and_then(Value::as_u64) {
+        stats.push(format!("bookmarks: {v}"));
+    }
+    if let Some(v) = post.get("quotes").and_then(Value::as_u64) {
+        stats.push(format!("quotes: {v}"));
+    }
     if !stats.is_empty() {
         out.push_str(&format!("\n- {}\n", stats.join(" | ")));
+    }
+    if let Some(media) = post.get("media").and_then(Value::as_array) {
+        for m in media {
+            let m_url = m.get("url").and_then(Value::as_str).unwrap_or("");
+            let kind = m.get("kind").and_then(Value::as_str).unwrap_or("media");
+            if let Some(alt) = m.get("alt_text").and_then(Value::as_str) {
+                if !alt.is_empty() {
+                    out.push_str(&format!("- [{kind}] {m_url} (alt: {alt})\n"));
+                    continue;
+                }
+            }
+            if !m_url.is_empty() {
+                out.push_str(&format!("- [{kind}] {m_url}\n"));
+            }
+        }
+    }
+    if let Some(card) = post.get("card").and_then(Value::as_object) {
+        let title = card.get("title").and_then(Value::as_str).unwrap_or("");
+        let card_url = card.get("url").and_then(Value::as_str).unwrap_or("");
+        if !title.is_empty() || !card_url.is_empty() {
+            out.push_str(&format!("\n> Card: {title} {card_url}\n"));
+        }
+    }
+    if let Some(quote) = post.get("quote").and_then(Value::as_object) {
+        let q_handle = quote
+            .get("author_handle")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let q_text = quote.get("text").and_then(Value::as_str).unwrap_or("");
+        if !q_text.is_empty() {
+            out.push_str(&format!("\n> Quoted @{q_handle}: {q_text}\n"));
+        }
     }
     if let Some(matched) = post.get("all_terms_matched").and_then(Value::as_bool) {
         let cov = post
