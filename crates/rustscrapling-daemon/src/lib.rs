@@ -5,13 +5,18 @@
 //! its HTTP dependency is available on the integration branch.
 
 mod persistence;
+pub mod pool;
 mod protocol;
 mod service;
 
 pub use persistence::learned_routes;
+pub use pool::{
+    PoolError, PoolKey, SlotFactory, SpawnFuture, WarmBrowserPool, WarmPoolConfig, WarmSlot,
+    WarmSlotGuard,
+};
 pub use protocol::{
     AuthMetadata, DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult, FetchTier,
-    LimitBreakInfo, NetworkRecord, Status,
+    LimitBreakInfo, NetworkRecord, Status, WarmPoolStatus,
 };
 pub use service::{
     reclaim_stale_state, sweep_stale_profiles, DaemonClient, DaemonConfig, DaemonServer,

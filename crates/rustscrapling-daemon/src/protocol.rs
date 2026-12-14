@@ -128,6 +128,25 @@ pub struct LimitBreakInfo {
     pub profile: Option<String>,
 }
 
+/// Atomic telemetry snapshot for the daemon's warm browser-context pool
+/// (De-Obscura Pillar B). Absent from older daemons, where all fields default
+/// to zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmPoolStatus {
+    #[serde(default)]
+    pub warm_hits: u64,
+    #[serde(default)]
+    pub cold_spawns: u64,
+    #[serde(default)]
+    pub evictions: u64,
+    #[serde(default)]
+    pub active_slots: u64,
+    #[serde(default)]
+    pub idle_slots: u64,
+    #[serde(default)]
+    pub avg_acquire_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub pid: u32,
@@ -166,6 +185,10 @@ pub struct Status {
     /// Number of failed browser session requests (#154).
     #[serde(default)]
     pub session_browser_errors: u64,
+    /// Warm browser context pool telemetry (De-Obscura Pillar B). Absent from
+    /// an older daemon's answer, which is read as all zeroes.
+    #[serde(default)]
+    pub warm_pool: WarmPoolStatus,
 }
 
 /// Sanitized metadata for one completed upstream daemon fetch.
@@ -317,5 +340,6 @@ mod tests {
         assert_eq!(status.session_http_errors, 0);
         assert_eq!(status.session_browser, 0);
         assert_eq!(status.session_browser_errors, 0);
+        assert_eq!(status.warm_pool, WarmPoolStatus::default());
     }
 }
