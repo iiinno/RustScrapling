@@ -114,6 +114,651 @@ pub struct SchedulerConfig {
     pub crawl_strategy: CrawlStrategy,
 }
 
+/// Primary-source domains receiving an information-gain boost.
+const PRIMARY_SOURCE_DOMAINS: &[&str] = &[
+    "arxiv.org",
+    "doi.org",
+    "dx.doi.org",
+    "github.com",
+    "raw.githubusercontent.com",
+    "rfc-editor.org",
+    "datatracker.ietf.org",
+    "w3.org",
+    "openreview.net",
+    "aclanthology.org",
+    "aclweb.org",
+    "ieee.org",
+    "acm.org",
+    "nature.com",
+    "science.org",
+    "zenodo.org",
+    "huggingface.co",
+];
+
+/// Primary-source institutional / government / academic TLD suffixes.
+const PRIMARY_SOURCE_TLDS: &[&str] = &[
+    ".gov", ".edu", ".ac.jp", ".go.jp", ".ac.uk", ".gov.uk", ".edu.au",
+];
+
+/// Primary-source technical documentation / specification host prefixes.
+const PRIMARY_SOURCE_PREFIXES: &[&str] = &[
+    "docs.",
+    "developer.",
+    "developers.",
+    "spec.",
+    "specs.",
+    "standards.",
+    "research.",
+];
+
+/// Known SEO content-farm / low-signal aggregator domains receiving a penalty.
+const SEO_FARM_DOMAINS: &[&str] = &[
+    "pinterest.com",
+    "quora.com",
+    "ehow.com",
+    "ezinearticles.com",
+    "answers.com",
+    "ask.com",
+    "buzzfeed.com",
+    "hubpages.com",
+    "buzzle.com",
+    "softonic.com",
+    "top10best.com",
+    "bestreviews.com",
+    "scribd.com",
+    "coursehero.com",
+    "chegg.com",
+];
+
+/// Low-signal aggregator / navigation path segments.
+const LOW_SIGNAL_PATH_SEGMENTS: &[&str] = &[
+    "/tag/",
+    "/tags/",
+    "/category/",
+    "/categories/",
+    "/author/",
+    "/share",
+    "/login",
+    "/signup",
+    "/cart",
+    "/checkout",
+];
+
+fn default_bm25_k1() -> f64 {
+    1.2
+}
+fn default_bm25_b() -> f64 {
+    0.75
+}
+fn default_avg_doc_len() -> f64 {
+    12.0
+}
+fn default_anchor_weight() -> f64 {
+    2.0
+}
+fn default_url_path_weight() -> f64 {
+    1.0
+}
+fn default_primary_source_boost() -> f64 {
+    2.5
+}
+fn default_pdf_format_boost() -> f64 {
+    1.5
+}
+fn default_seo_farm_penalty() -> f64 {
+    3.0
+}
+fn default_domain_decay_rate() -> f64 {
+    0.35
+}
+fn default_priority_scale() -> f64 {
+    100.0
+}
+
+/// Optional pre-fetch frontier scoring configuration that turns the scheduler
+/// into an information-gain research frontier.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct InformationGainConfig {
+    /// Target query terms used for pure-Rust BM25 / token-overlap relevance.
+    pub query_terms: Vec<String>,
+    #[serde(default = "default_bm25_k1")]
+    pub bm25_k1: f64,
+    #[serde(default = "default_bm25_b")]
+    pub bm25_b: f64,
+    #[serde(default = "default_avg_doc_len")]
+    pub avg_doc_len: f64,
+    #[serde(default = "default_anchor_weight")]
+    pub anchor_weight: f64,
+    #[serde(default = "default_url_path_weight")]
+    pub url_path_weight: f64,
+    #[serde(default = "default_primary_source_boost")]
+    pub primary_source_boost: f64,
+    #[serde(default = "default_pdf_format_boost")]
+    pub pdf_format_boost: f64,
+    #[serde(default = "default_seo_farm_penalty")]
+    pub seo_farm_penalty: f64,
+    #[serde(default = "default_domain_decay_rate")]
+    pub domain_decay_rate: f64,
+    #[serde(default = "default_priority_scale")]
+    pub priority_scale: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_primary_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_penalized_domains: Vec<String>,
+}
+
+impl Default for InformationGainConfig {
+    fn default() -> Self {
+        Self {
+            query_terms: Vec::new(),
+            bm25_k1: default_bm25_k1(),
+            bm25_b: default_bm25_b(),
+            avg_doc_len: default_avg_doc_len(),
+            anchor_weight: default_anchor_weight(),
+            url_path_weight: default_url_path_weight(),
+            primary_source_boost: default_primary_source_boost(),
+            pdf_format_boost: default_pdf_format_boost(),
+            seo_farm_penalty: default_seo_farm_penalty(),
+            domain_decay_rate: default_domain_decay_rate(),
+            priority_scale: default_priority_scale(),
+            extra_primary_domains: Vec::new(),
+            extra_penalized_domains: Vec::new(),
+        }
+    }
+}
+
+impl InformationGainConfig {
+    /// Build a default configuration from a free-text research query string.
+    pub fn from_query(query: &str) -> Self {
+        let mut terms = Vec::new();
+        for part in query.split(|c: char| !c.is_alphanumeric()) {
+            if !part.is_empty() {
+                terms.push(part.to_owned());
+            }
+        }
+        Self {
+            query_terms: terms,
+            ..Self::default()
+        }
+    }
+}
+
+/// Breakdown of a candidate link's pre-fetch information-gain score.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InformationGainScore {
+    pub total: f64,
+    pub bm25_relevance: f64,
+    pub primary_source_boost: f64,
+    pub penalty: f64,
+    pub domain_decay: f64,
+    pub priority: i32,
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^= x >> 33;
+    x
+}
+
+#[inline]
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Ext A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+    )
+}
+
+#[inline]
+fn hash_cjk_pair(a: char, b: char) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = (h ^ (a as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+    h = (h ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+    mix64(h ^ 0x517c_c1b7_2722_0a95)
+}
+
+#[inline]
+fn hash_single_char(ch: char) -> u64 {
+    mix64((0xcbf2_9ce4_8422_2325u64 ^ (ch as u64)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// Zero-allocation ASCII + Unicode tokenizer emitting 64-bit hashes and byte
+/// lengths for each token. CJK runs emit overlapping 2-char bigrams (or single
+/// char when length 1) so multi-character CJK queries match inside compound
+/// phrases without requiring a morphological dictionary.
+fn for_each_token_hash(text: &str, mut emit: impl FnMut(u64, usize)) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        let len = bytes.len();
+        while i < len {
+            while i < len && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let start = i;
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            while i < len && bytes[i].is_ascii_alphanumeric() {
+                h = (h ^ u64::from(bytes[i].to_ascii_lowercase()))
+                    .wrapping_mul(0x0000_0100_0000_01b3);
+                i += 1;
+            }
+            emit(mix64(h), i - start);
+        }
+        return;
+    }
+
+    let mut in_word = false;
+    let mut word_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut word_len = 0usize;
+    let mut prev_cjk: Option<char> = None;
+    let mut cjk_run_len = 0usize;
+
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            if in_word {
+                emit(mix64(word_hash), word_len);
+                in_word = false;
+                word_hash = 0xcbf2_9ce4_8422_2325;
+                word_len = 0;
+            }
+            if let Some(prev) = prev_cjk {
+                emit(hash_cjk_pair(prev, ch), 2);
+            }
+            prev_cjk = Some(ch);
+            cjk_run_len += 1;
+        } else if ch.is_alphanumeric() {
+            if let Some(prev) = prev_cjk.take() {
+                if cjk_run_len == 1 {
+                    emit(hash_single_char(prev), 1);
+                }
+                cjk_run_len = 0;
+            }
+            in_word = true;
+            if ch.is_ascii() {
+                word_hash = (word_hash ^ u64::from((ch as u8).to_ascii_lowercase()))
+                    .wrapping_mul(0x0000_0100_0000_01b3);
+                word_len += 1;
+            } else {
+                let mut buf = [0u8; 4];
+                for lc in ch.to_lowercase() {
+                    let encoded = lc.encode_utf8(&mut buf);
+                    for &b in encoded.as_bytes() {
+                        word_hash = (word_hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    word_len += 1;
+                }
+            }
+        } else {
+            if in_word {
+                emit(mix64(word_hash), word_len);
+                in_word = false;
+                word_hash = 0xcbf2_9ce4_8422_2325;
+                word_len = 0;
+            }
+            if let Some(prev) = prev_cjk.take() {
+                if cjk_run_len == 1 {
+                    emit(hash_single_char(prev), 1);
+                }
+                cjk_run_len = 0;
+            }
+        }
+    }
+    if in_word {
+        emit(mix64(word_hash), word_len);
+    }
+    if let Some(prev) = prev_cjk {
+        if cjk_run_len == 1 {
+            emit(hash_single_char(prev), 1);
+        }
+    }
+}
+
+/// Zero-allocation extraction of `(host, path)` from an HTTP(S) URL.
+#[inline]
+fn extract_host_and_path(url: &str) -> (&str, &str) {
+    let rest = if let Some(pos) = url.find("://") {
+        &url[pos + 3..]
+    } else {
+        url
+    };
+    let bytes = rest.as_bytes();
+    let mut auth_end = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'/' | b'?' | b'#') {
+            auth_end = i;
+            break;
+        }
+    }
+    let authority = &rest[..auth_end];
+    let after_at = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let host = if after_at.starts_with('[') {
+        match after_at.find(']') {
+            Some(end) => &after_at[..=end],
+            None => after_at,
+        }
+    } else {
+        match after_at.find(':') {
+            Some(colon) => &after_at[..colon],
+            None => after_at,
+        }
+    };
+    let tail = &rest[auth_end..];
+    let path = if tail.starts_with('/') {
+        let end = tail.find(['?', '#']).unwrap_or(tail.len());
+        &tail[..end]
+    } else {
+        ""
+    };
+    (host, path)
+}
+
+#[inline]
+fn hash_host_icase(host: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in host.as_bytes() {
+        h = (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    mix64(h)
+}
+
+#[inline]
+fn host_matches_icase(host: &str, domain: &str) -> bool {
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    host.len() > domain.len()
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+        && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
+}
+
+#[inline]
+fn has_prefix_icase(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn has_suffix_icase(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pre-fetch information-gain frontier scorer combining pure-Rust BM25 over
+/// anchor text and URL path tokens, primary-source/format boosts, SEO
+/// content-farm penalties, and per-domain diversity decay.
+#[derive(Clone, Debug)]
+pub struct InformationGainScorer {
+    config: InformationGainConfig,
+    /// Deduplicated 64-bit hashes of query tokens paired with their IDF weight.
+    query_terms: Vec<(u64, f64)>,
+    extra_primary_domains: Vec<String>,
+    extra_penalized_domains: Vec<String>,
+    /// Per-host candidate/enqueue counter keyed by ASCII-lowercase host hash.
+    domain_counts: HashMap<u64, u32, BuildHasherDefault<TicketHasher>>,
+}
+
+impl InformationGainScorer {
+    pub fn new(config: InformationGainConfig) -> Self {
+        let mut query_terms: Vec<(u64, f64)> = Vec::new();
+        for raw_term in &config.query_terms {
+            for_each_token_hash(raw_term, |hash, tok_len| {
+                if !query_terms.iter().any(|(h, _)| *h == hash) {
+                    // Mild specificity weight: longer/rarer tokens carry slightly higher IDF.
+                    let idf = 1.0 + (tok_len.min(12) as f64) * 0.08;
+                    query_terms.push((hash, idf));
+                }
+            });
+        }
+        let extra_primary_domains = config
+            .extra_primary_domains
+            .iter()
+            .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let extra_penalized_domains = config
+            .extra_penalized_domains
+            .iter()
+            .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        Self {
+            config,
+            query_terms,
+            extra_primary_domains,
+            extra_penalized_domains,
+            domain_counts: HashMap::with_hasher(BuildHasherDefault::default()),
+        }
+    }
+
+    pub fn config(&self) -> &InformationGainConfig {
+        &self.config
+    }
+
+    /// Number of candidates already recorded for `url`'s host.
+    pub fn domain_count(&self, url: &str) -> u32 {
+        let (host, _) = extract_host_and_path(url);
+        if host.is_empty() {
+            return 0;
+        }
+        self.domain_counts
+            .get(&hash_host_icase(host))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Increment the domain diversity counter for `url`'s host.
+    #[inline]
+    pub fn record_domain(&mut self, url: &str) {
+        let (host, _) = extract_host_and_path(url);
+        if !host.is_empty() {
+            let entry = self.domain_counts.entry(hash_host_icase(host)).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    /// Reset all domain diversity counters.
+    pub fn reset_domain_counts(&mut self) {
+        self.domain_counts.clear();
+    }
+
+    #[inline]
+    fn is_primary_source_host(&self, host: &str) -> bool {
+        if PRIMARY_SOURCE_DOMAINS
+            .iter()
+            .any(|d| host_matches_icase(host, d))
+        {
+            return true;
+        }
+        if PRIMARY_SOURCE_TLDS
+            .iter()
+            .any(|tld| has_suffix_icase(host, tld))
+        {
+            return true;
+        }
+        if PRIMARY_SOURCE_PREFIXES
+            .iter()
+            .any(|prefix| has_prefix_icase(host, prefix))
+        {
+            return true;
+        }
+        self.extra_primary_domains
+            .iter()
+            .any(|d| host_matches_icase(host, d))
+    }
+
+    #[inline]
+    fn is_seo_farm_host(&self, host: &str) -> bool {
+        SEO_FARM_DOMAINS.iter().any(|d| host_matches_icase(host, d))
+            || self
+                .extra_penalized_domains
+                .iter()
+                .any(|d| host_matches_icase(host, d))
+    }
+
+    #[inline]
+    fn compute_bm25(&self, path: &str, anchor_text: &str) -> f64 {
+        let n_terms = self.query_terms.len();
+        if n_terms == 0 {
+            return 0.0;
+        }
+        let mut stack_tf = [0.0f64; 64];
+        let mut heap_tf: Vec<f64> = if n_terms > 64 {
+            vec![0.0; n_terms]
+        } else {
+            Vec::new()
+        };
+        let tf_slice: &mut [f64] = if n_terms <= 64 {
+            &mut stack_tf[..n_terms]
+        } else {
+            &mut heap_tf[..]
+        };
+
+        let mut doc_len = 0.0f64;
+        let anchor_w = self.config.anchor_weight;
+        let path_w = self.config.url_path_weight;
+
+        if !anchor_text.is_empty() && anchor_w > 0.0 {
+            for_each_token_hash(anchor_text, |h, _| {
+                doc_len += anchor_w;
+                for (idx, &(qh, _)) in self.query_terms.iter().enumerate() {
+                    if qh == h {
+                        tf_slice[idx] += anchor_w;
+                    }
+                }
+            });
+        }
+        if !path.is_empty() && path_w > 0.0 {
+            for_each_token_hash(path, |h, _| {
+                doc_len += path_w;
+                for (idx, &(qh, _)) in self.query_terms.iter().enumerate() {
+                    if qh == h {
+                        tf_slice[idx] += path_w;
+                    }
+                }
+            });
+        }
+
+        if doc_len == 0.0 {
+            return 0.0;
+        }
+        let avg_dl = self.config.avg_doc_len.max(1.0);
+        let k1 = self.config.bm25_k1.max(0.0);
+        let b = self.config.bm25_b.clamp(0.0, 1.0);
+        let norm = 1.0 - b + b * (doc_len / avg_dl);
+
+        let mut score = 0.0f64;
+        for (idx, &(_, idf)) in self.query_terms.iter().enumerate() {
+            let tf = tf_slice[idx];
+            if tf > 0.0 {
+                score += idf * (tf * (k1 + 1.0)) / (tf + k1 * norm);
+            }
+        }
+        score
+    }
+
+    /// Score a candidate `(url, anchor_text)` without mutating domain counts.
+    pub fn score_candidate(&self, url: &str, anchor_text: &str) -> InformationGainScore {
+        let (host, path) = extract_host_and_path(url);
+        let bm25_relevance = self.compute_bm25(path, anchor_text);
+
+        let is_primary = !host.is_empty() && self.is_primary_source_host(host);
+        let is_pdf = has_suffix_icase(path, ".pdf") || contains_ascii_icase(path, "/pdf/");
+        let mut primary_source_boost = 0.0;
+        if is_primary {
+            primary_source_boost += self.config.primary_source_boost;
+        }
+        if is_pdf {
+            primary_source_boost += self.config.pdf_format_boost;
+        }
+
+        let mut penalty = 0.0;
+        if !host.is_empty() && self.is_seo_farm_host(host) {
+            penalty += self.config.seo_farm_penalty;
+        }
+        if !is_primary
+            && !path.is_empty()
+            && LOW_SIGNAL_PATH_SEGMENTS
+                .iter()
+                .any(|seg| contains_ascii_icase(path, seg))
+        {
+            penalty += self.config.seo_farm_penalty * 0.35;
+        }
+
+        let count = if host.is_empty() {
+            0
+        } else {
+            self.domain_counts
+                .get(&hash_host_icase(host))
+                .copied()
+                .unwrap_or(0)
+        };
+        let decay_rate = self.config.domain_decay_rate.max(0.0);
+        let domain_decay = 1.0 / (1.0 + decay_rate * f64::from(count));
+        let novelty_penalty = if count > 0 && decay_rate > 0.0 {
+            decay_rate * (1.0 + f64::from(count)).ln()
+        } else {
+            0.0
+        };
+
+        let raw = bm25_relevance + primary_source_boost - penalty;
+        let total = if raw > 0.0 {
+            raw * domain_decay - novelty_penalty
+        } else {
+            raw - novelty_penalty
+        };
+        let scaled = (total * self.config.priority_scale).round();
+        let priority = scaled.clamp(f64::from(i32::MIN / 2), f64::from(i32::MAX / 2)) as i32;
+
+        InformationGainScore {
+            total,
+            bm25_relevance,
+            primary_source_boost,
+            penalty,
+            domain_decay,
+            priority,
+        }
+    }
+
+    /// Score a candidate `(url, anchor_text)` and record its host for domain
+    /// diversity decay on subsequent candidates.
+    pub fn score_and_record(&mut self, url: &str, anchor_text: &str) -> InformationGainScore {
+        let score = self.score_candidate(url, anchor_text);
+        self.record_domain(url);
+        score
+    }
+}
+
 /// A request waiting to be dispatched, with the crawl depth Rust tracks in
 /// addition to the upstream request identity.
 #[derive(Clone, Debug)]
@@ -186,6 +831,8 @@ struct SlotEntry {
 #[derive(Clone, Debug, Default)]
 pub struct Scheduler {
     config: SchedulerConfig,
+    /// Optional pre-fetch information-gain scorer for research frontier ordering.
+    information_gain: Option<InformationGainScorer>,
     /// Compact 32-byte Blake3 fingerprints (zero heap allocation per URL).
     seen: HashSet<[u8; 32], BuildHasherDefault<Blake3PrefixHasher>>,
     /// Fallback set for any non-64-hex legacy fingerprints loaded via `restore`.
@@ -208,6 +855,26 @@ impl Scheduler {
             next_ticket: 1,
             ..Self::default()
         }
+    }
+
+    /// Construct a scheduler with pre-fetch information-gain frontier scoring enabled.
+    pub fn with_information_gain(config: SchedulerConfig, ig: InformationGainConfig) -> Self {
+        Self {
+            config,
+            information_gain: Some(InformationGainScorer::new(ig)),
+            next_ticket: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Enable, replace, or disable information-gain frontier scoring.
+    pub fn set_information_gain(&mut self, ig: Option<InformationGainConfig>) {
+        self.information_gain = ig.map(InformationGainScorer::new);
+    }
+
+    /// Inspect the active information-gain scorer, if configured.
+    pub fn information_gain(&self) -> Option<&InformationGainScorer> {
+        self.information_gain.as_ref()
     }
 
     pub fn config(&self) -> SchedulerConfig {
@@ -248,12 +915,37 @@ impl Scheduler {
 
     /// Add a request to the queue. Returns `false` when the fingerprint was
     /// already queued and the request did not opt out of filtering.
+    /// When information-gain scoring is enabled, uses `meta["anchor_text"]`
+    /// (if present) plus the URL path and domain signals to adjust priority.
     pub fn enqueue(&mut self, entry: QueuedEntry) -> bool {
+        if self.information_gain.is_none() {
+            return self.enqueue_inner(entry, None);
+        }
+        let anchor = entry
+            .request
+            .meta
+            .get("anchor_text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        self.enqueue_inner(entry, Some(anchor.as_deref().unwrap_or("")))
+    }
+
+    /// Add a request to the queue with an explicit anchor text for pre-fetch
+    /// information-gain scoring (zero `meta` allocation).
+    pub fn enqueue_with_anchor(&mut self, entry: QueuedEntry, anchor_text: &str) -> bool {
+        self.enqueue_inner(entry, Some(anchor_text))
+    }
+
+    fn enqueue_inner(&mut self, mut entry: QueuedEntry, anchor_text: Option<&str>) -> bool {
         let digest = entry.request.fingerprint_bytes(self.config.fingerprint);
         if !entry.request.dont_filter && self.seen.contains(&digest) {
             return false;
         }
         self.seen.insert(digest);
+        if let Some(scorer) = self.information_gain.as_mut() {
+            let score = scorer.score_and_record(&entry.request.url, anchor_text.unwrap_or(""));
+            entry.request.priority = entry.request.priority.saturating_add(score.priority);
+        }
         let step = match self.config.crawl_strategy {
             CrawlStrategy::Bfs => 1,
             CrawlStrategy::Dfs => -1,
