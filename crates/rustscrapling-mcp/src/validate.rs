@@ -207,6 +207,52 @@ fn invalid(name: &str, expected: &str) -> BackendError {
     )
 }
 
+/// O(1) compile-time lookup of a field's index in `FIELDS`.
+fn field_index(name: &str) -> Option<usize> {
+    match name {
+        "max_pages" => Some(0),
+        "headless" => Some(1),
+        "disable_resources" => Some(2),
+        "network_idle" => Some(3),
+        "load_dom" => Some(4),
+        "pierce_shadow" => Some(5),
+        "wait_selector" => Some(6),
+        "wait_selector_state" => Some(7),
+        "cookies" => Some(8),
+        "google_search" => Some(9),
+        "wait" => Some(10),
+        "timezone_id" => Some(11),
+        "page_action" => Some(12),
+        "page_setup" => Some(13),
+        "proxy" => Some(14),
+        "proxy_rotator" => Some(15),
+        "extra_headers" => Some(16),
+        "timeout" => Some(17),
+        "init_script" => Some(18),
+        "user_data_dir" => Some(19),
+        "selector_config" => Some(20),
+        "additional_args" => Some(21),
+        "locale" => Some(22),
+        "real_chrome" => Some(23),
+        "cdp_url" => Some(24),
+        "useragent" => Some(25),
+        "extra_flags" => Some(26),
+        "blocked_domains" => Some(27),
+        "block_ads" => Some(28),
+        "retries" => Some(29),
+        "retry_delay" => Some(30),
+        "record_requests" => Some(31),
+        "max_recorded_requests" => Some(32),
+        "executable_path" => Some(33),
+        "dns_over_https" => Some(34),
+        "allow_webgl" => Some(35),
+        "hide_canvas" => Some(36),
+        "block_webrtc" => Some(37),
+        "solve_cloudflare" => Some(38),
+        _ => None,
+    }
+}
+
 /// Upstream `validate(params, model)`: refuse `capture_xhr`, then check every
 /// declared field the caller supplied. Keys outside the model are ignored,
 /// exactly like msgspec's `convert` without `forbid_unknown_fields`.
@@ -215,13 +261,14 @@ pub(crate) fn validate(
     model: ConfigModel,
 ) -> Result<(), BackendError> {
     reject_removed_fetch_option(params)?;
-    for definition in FIELDS {
+    for (key, value) in params {
+        let Some(idx) = field_index(key.as_str()) else {
+            continue;
+        };
+        let definition = &FIELDS[idx];
         if definition.stealth_only && model == ConfigModel::Playwright {
             continue;
         }
-        let Some(value) = params.get(definition.name) else {
-            continue;
-        };
         check(definition, value)?;
     }
     Ok(())
@@ -480,6 +527,10 @@ mod tests {
     fn the_field_table_is_the_pinned_upstream_model() {
         let table: Vec<&str> = FIELDS.iter().map(|field| field.name).collect();
         assert_eq!(table, UPSTREAM_FIELDS);
+        for (idx, field) in FIELDS.iter().enumerate() {
+            assert_eq!(field_index(field.name), Some(idx), "{}", field.name);
+        }
+        assert_eq!(field_index("not_a_field"), None);
         assert_eq!(
             FIELDS.iter().filter(|field| !field.stealth_only).count(),
             35,

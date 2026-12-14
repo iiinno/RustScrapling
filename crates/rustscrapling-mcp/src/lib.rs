@@ -3,6 +3,8 @@
 //! HTTP and CDP execution reuse the integrated Rust libraries. Capabilities
 //! not exposed by those libraries report tool-visible typed errors.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use rmcp::{
@@ -13,7 +15,7 @@ use rmcp::{
     service::{RequestContext, RoleServer},
     ErrorData as McpError, ServerHandler,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 mod backend;
 mod browser_state;
@@ -79,24 +81,691 @@ pub fn all_tools() -> &'static [Tool] {
     })
 }
 
+/// Cached `ListToolsResult` for zero-rebuild `tools/list` responses.
+pub fn list_tools_result() -> &'static ListToolsResult {
+    static RESULT: OnceLock<ListToolsResult> = OnceLock::new();
+    RESULT.get_or_init(|| ListToolsResult::with_all_items(all_tools().to_vec()))
+}
+
+/// Pre-serialized UTF-8 JSON bytes of the `tools/list` response payload.
+pub fn list_tools_json_bytes() -> &'static [u8] {
+    list_tools_json_str().as_bytes()
+}
+
+fn list_tools_json_str() -> &'static str {
+    static JSON: OnceLock<String> = OnceLock::new();
+    JSON.get_or_init(|| serde_json::to_string(list_tools_result()).expect("serialize tools/list"))
+        .as_str()
+}
+
+/// Pre-serialized JSON string of the `tools/list` response payload (zero-copy `OnceLock` cache).
+pub fn list_tools_json() -> Cow<'static, str> {
+    Cow::Borrowed(list_tools_json_str())
+}
+
+/// O(1) lookup of a static tool definition by name.
+pub fn tool_by_name(name: &str) -> Option<&'static Tool> {
+    compiled_catalog()
+        .by_name
+        .get(name)
+        .map(|&idx| &all_tools()[idx])
+}
+
+#[doc(hidden)]
+pub mod bench_support {
+    use rmcp::model::CallToolResult;
+    use serde_json::{Map, Value};
+
+    use crate::{extensions, validate, BackendError};
+
+    pub fn validate_browser_stealth(args: &Map<String, Value>) -> Result<(), BackendError> {
+        validate::validate(args, validate::ConfigModel::Stealth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_auto_fetch_output(
+        url: &str,
+        final_url: &str,
+        status: u16,
+        tier: &str,
+        title: Option<&str>,
+        markdown: &str,
+        mode: &str,
+        section_query: Option<&str>,
+        max_chars: Option<usize>,
+        wrap_untrusted: bool,
+    ) -> Result<CallToolResult, BackendError> {
+        extensions::format_auto_fetch_output(
+            url,
+            final_url,
+            status,
+            tier,
+            title,
+            markdown,
+            mode,
+            section_query,
+            max_chars,
+            wrap_untrusted,
+        )
+    }
+
+    pub fn sanitize_control_chars(chunk: String) -> String {
+        crate::sanitize_control_chars(chunk)
+    }
+
+    pub fn frame_structured_response(value: Value) -> CallToolResult {
+        crate::structured_json_result(value)
+    }
+}
+
+#[inline]
+fn is_disallowed_c0(b: u8) -> bool {
+    b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r'
+}
+
+/// Remove disallowed C0 control characters (`0x00..=0x08`, `0x0b`, `0x0c`,
+/// `0x0e..=0x1f`) in a single byte scan. Clean chunks return zero-copy with
+/// zero allocations; dirty chunks copy clean slices in bulk without UTF-8 re-validation.
+pub fn sanitize_control_chars(chunk: String) -> String {
+    let bytes = chunk.as_bytes();
+    let Some(first_bad) = bytes.iter().position(|&b| is_disallowed_c0(b)) else {
+        return chunk;
+    };
+    let mut out = String::with_capacity(bytes.len());
+    out.push_str(&chunk[..first_bad]);
+    let mut start = first_bad + 1;
+    let mut i = start;
+    while i < bytes.len() {
+        if is_disallowed_c0(bytes[i]) {
+            if i > start {
+                out.push_str(&chunk[start..i]);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&chunk[start..]);
+    }
+    out
+}
+
+/// Estimate the serialized JSON byte size of a `Value` to pre-size output buffers
+/// and avoid repeated `Vec` reallocations on large Markdown/JSON payloads.
+fn estimate_json_size(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + (s.len() >> 3) + 16,
+        Value::Array(items) => {
+            let mut total = 2 + items.len();
+            for item in items {
+                total += estimate_json_size(item);
+            }
+            total
+        }
+        Value::Object(map) => {
+            let mut total = 2 + map.len() * 4;
+            for (k, v) in map {
+                total += k.len() + 2 + estimate_json_size(v);
+            }
+            total
+        }
+    }
+}
+
+/// Build a structured `CallToolResult` using a single pre-sized serialization buffer.
+pub(crate) fn structured_json_result(value: Value) -> CallToolResult {
+    let mut buf = Vec::with_capacity(estimate_json_size(&value));
+    serde_json::to_writer(&mut buf, &value).expect("serialize structured tool result");
+    let text = String::from_utf8(buf).expect("serde_json emits valid utf-8");
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(value);
+    result
+}
+
+#[derive(Clone, Copy)]
+enum SchemaType {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Object,
+    Array,
+    Null,
+    Invalid,
+}
+
+impl SchemaType {
+    fn parse(kind: &str) -> Self {
+        match kind {
+            "string" => Self::String,
+            "integer" => Self::Integer,
+            "number" => Self::Number,
+            "boolean" => Self::Boolean,
+            "object" => Self::Object,
+            "array" => Self::Array,
+            "null" => Self::Null,
+            _ => Self::Invalid,
+        }
+    }
+
+    #[inline]
+    fn matches(self, value: &Value) -> bool {
+        match self {
+            Self::String => value.is_string(),
+            Self::Integer => value.as_i64().is_some() || value.as_u64().is_some(),
+            Self::Number => value.is_number(),
+            Self::Boolean => value.is_boolean(),
+            Self::Object => value.is_object(),
+            Self::Array => value.is_array(),
+            Self::Null => value.is_null(),
+            Self::Invalid => false,
+        }
+    }
+}
+
+enum AdditionalProps {
+    Allow,
+    Forbid,
+    Schema(Box<CompiledSchema>),
+}
+
+struct CompiledSchema {
+    always_false: bool,
+    ref_target: Option<Box<CompiledSchema>>,
+    const_value: Option<Value>,
+    any_of: Option<Box<[CompiledSchema]>>,
+    one_of: Option<Box<[CompiledSchema]>>,
+    one_of_discriminator: Option<(String, HashMap<String, usize>)>,
+    kind: Option<SchemaType>,
+    enum_values: Option<Box<[Value]>>,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    exclusive_minimum: Option<f64>,
+    exclusive_maximum: Option<f64>,
+    min_length: Option<u64>,
+    max_length: Option<u64>,
+    min_items: Option<u64>,
+    max_items: Option<u64>,
+    unique_items: bool,
+    items: Option<Box<CompiledSchema>>,
+    required: Option<Box<[String]>>,
+    properties: Option<HashMap<String, CompiledSchema>>,
+    additional: AdditionalProps,
+}
+
+impl CompiledSchema {
+    fn compile_map(schema: &Map<String, Value>, root: &Map<String, Value>) -> Self {
+        let mut ref_target = None;
+        let mut always_false = false;
+        let has_sibling_rules = schema.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "const"
+                    | "anyOf"
+                    | "oneOf"
+                    | "type"
+                    | "enum"
+                    | "minimum"
+                    | "maximum"
+                    | "exclusiveMinimum"
+                    | "exclusiveMaximum"
+                    | "minLength"
+                    | "maxLength"
+                    | "minItems"
+                    | "maxItems"
+                    | "uniqueItems"
+                    | "items"
+                    | "required"
+                    | "properties"
+                    | "additionalProperties"
+            )
+        });
+
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            match resolve_pointer_in_map(reference, root) {
+                Some(target) => {
+                    let compiled = Self::compile_value(target, root);
+                    if !has_sibling_rules {
+                        return compiled;
+                    }
+                    ref_target = Some(Box::new(compiled));
+                }
+                None => {
+                    always_false = true;
+                }
+            }
+        }
+
+        let one_of: Option<Box<[CompiledSchema]>> = schema
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .map(|branches| {
+                branches
+                    .iter()
+                    .map(|b| Self::compile_value(b, root))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+
+        let one_of_discriminator = one_of.as_deref().and_then(build_type_discriminator);
+
+        let additional = match schema.get("additionalProperties") {
+            Some(Value::Bool(false)) => AdditionalProps::Forbid,
+            Some(extra) if extra.is_object() => {
+                AdditionalProps::Schema(Box::new(Self::compile_value(extra, root)))
+            }
+            _ => AdditionalProps::Allow,
+        };
+
+        Self {
+            always_false,
+            ref_target,
+            const_value: schema.get("const").cloned(),
+            any_of: schema
+                .get("anyOf")
+                .and_then(Value::as_array)
+                .map(|branches| {
+                    branches
+                        .iter()
+                        .map(|b| Self::compile_value(b, root))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                }),
+            one_of,
+            one_of_discriminator,
+            kind: schema
+                .get("type")
+                .and_then(Value::as_str)
+                .map(SchemaType::parse),
+            enum_values: schema
+                .get("enum")
+                .and_then(Value::as_array)
+                .map(|vals| vals.clone().into_boxed_slice()),
+            minimum: schema.get("minimum").and_then(Value::as_f64),
+            maximum: schema.get("maximum").and_then(Value::as_f64),
+            exclusive_minimum: schema.get("exclusiveMinimum").and_then(Value::as_f64),
+            exclusive_maximum: schema.get("exclusiveMaximum").and_then(Value::as_f64),
+            min_length: schema.get("minLength").and_then(Value::as_u64),
+            max_length: schema.get("maxLength").and_then(Value::as_u64),
+            min_items: schema.get("minItems").and_then(Value::as_u64),
+            max_items: schema.get("maxItems").and_then(Value::as_u64),
+            unique_items: schema.get("uniqueItems") == Some(&Value::Bool(true)),
+            items: schema
+                .get("items")
+                .map(|item| Box::new(Self::compile_value(item, root))),
+            required: schema.get("required").and_then(Value::as_array).map(|req| {
+                req.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            }),
+            properties: schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|props| {
+                    props
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Self::compile_value(v, root)))
+                        .collect()
+                }),
+            additional,
+        }
+    }
+
+    fn compile_value(schema: &Value, root: &Map<String, Value>) -> Self {
+        match schema.as_object() {
+            Some(map) => Self::compile_map(map, root),
+            None => Self {
+                always_false: false,
+                ref_target: None,
+                const_value: None,
+                any_of: None,
+                one_of: None,
+                one_of_discriminator: None,
+                kind: None,
+                enum_values: None,
+                minimum: None,
+                maximum: None,
+                exclusive_minimum: None,
+                exclusive_maximum: None,
+                min_length: None,
+                max_length: None,
+                min_items: None,
+                max_items: None,
+                unique_items: false,
+                items: None,
+                required: None,
+                properties: None,
+                additional: AdditionalProps::Allow,
+            },
+        }
+    }
+
+    fn matches(&self, value: &Value) -> bool {
+        if self.always_false {
+            return false;
+        }
+        if let Some(target) = &self.ref_target {
+            if !target.matches(value) {
+                return false;
+            }
+        }
+        if let Some(expected) = &self.const_value {
+            if value != expected {
+                return false;
+            }
+        }
+        if let Some(branches) = &self.any_of {
+            if !branches.iter().any(|branch| branch.matches(value)) {
+                return false;
+            }
+        }
+        if let Some(branches) = &self.one_of {
+            if let Some((disc_key, disc_map)) = &self.one_of_discriminator {
+                let Some(tag) = value
+                    .as_object()
+                    .and_then(|obj| obj.get(disc_key))
+                    .and_then(Value::as_str)
+                else {
+                    return false;
+                };
+                let Some(&idx) = disc_map.get(tag) else {
+                    return false;
+                };
+                if !branches[idx].matches(value) {
+                    return false;
+                }
+            } else if branches
+                .iter()
+                .filter(|branch| branch.matches(value))
+                .count()
+                != 1
+            {
+                return false;
+            }
+        }
+        if let Some(kind) = self.kind {
+            if !kind.matches(value) {
+                return false;
+            }
+        }
+        if let Some(values) = &self.enum_values {
+            if !values.contains(value) {
+                return false;
+            }
+        }
+        if self.minimum.is_some()
+            || self.maximum.is_some()
+            || self.exclusive_minimum.is_some()
+            || self.exclusive_maximum.is_some()
+        {
+            if let Some(number) = value.as_f64() {
+                if self.minimum.is_some_and(|min| number < min)
+                    || self.maximum.is_some_and(|max| number > max)
+                    || self.exclusive_minimum.is_some_and(|min| number <= min)
+                    || self.exclusive_maximum.is_some_and(|max| number >= max)
+                {
+                    return false;
+                }
+            }
+        }
+        if self.min_length.is_some() || self.max_length.is_some() {
+            if let Some(text) = value.as_str() {
+                let length = if text.is_ascii() {
+                    text.len() as u64
+                } else {
+                    text.chars().count() as u64
+                };
+                if self.min_length.is_some_and(|min| length < min)
+                    || self.max_length.is_some_and(|max| length > max)
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(items) = value.as_array() {
+            let count = items.len() as u64;
+            if self.min_items.is_some_and(|min| count < min)
+                || self.max_items.is_some_and(|max| count > max)
+            {
+                return false;
+            }
+            if self.unique_items
+                && items
+                    .iter()
+                    .enumerate()
+                    .any(|(i, item)| items[..i].contains(item))
+            {
+                return false;
+            }
+            if let Some(item_schema) = &self.items {
+                if !items.iter().all(|item| item_schema.matches(item)) {
+                    return false;
+                }
+            }
+        }
+        if let Some(obj) = value.as_object() {
+            if let Some(required) = &self.required {
+                if required.iter().any(|name| !obj.contains_key(name)) {
+                    return false;
+                }
+            }
+            let props = self.properties.as_ref();
+            for (name, field_value) in obj {
+                match props.and_then(|p| p.get(name)) {
+                    Some(field_schema) => {
+                        if !field_schema.matches(field_value) {
+                            return false;
+                        }
+                    }
+                    None => match &self.additional {
+                        AdditionalProps::Forbid => return false,
+                        AdditionalProps::Schema(extra) if !extra.matches(field_value) => {
+                            return false
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Detect a discriminated `oneOf` where every branch is an object schema requiring
+/// `"type"` to equal a distinct string `const`. Enables O(1) branch dispatch instead
+/// of scanning all branches on every item.
+fn build_type_discriminator(
+    branches: &[CompiledSchema],
+) -> Option<(String, HashMap<String, usize>)> {
+    if branches.len() < 2 {
+        return None;
+    }
+    let mut map = HashMap::with_capacity(branches.len());
+    for (idx, branch) in branches.iter().enumerate() {
+        if branch.always_false || branch.ref_target.is_some() {
+            return None;
+        }
+        let has_req_type = branch
+            .required
+            .as_deref()
+            .is_some_and(|req| req.iter().any(|r| r == "type"));
+        if !has_req_type {
+            return None;
+        }
+        let tag = branch
+            .properties
+            .as_ref()?
+            .get("type")?
+            .const_value
+            .as_ref()?
+            .as_str()?;
+        if map.insert(tag.to_owned(), idx).is_some() {
+            return None;
+        }
+    }
+    Some(("type".to_owned(), map))
+}
+
+struct CompiledTool {
+    input_schema: Arc<Map<String, Value>>,
+    output_schema: Option<Arc<Map<String, Value>>>,
+    required: Box<[String]>,
+    properties: HashMap<String, CompiledSchema>,
+    allow_no_sandbox: bool,
+    output: Option<CompiledSchema>,
+}
+
+impl CompiledTool {
+    fn from_tool(tool: &Tool) -> Self {
+        let root = tool.input_schema.as_ref();
+        let fields = root
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("schema properties");
+        let required = root
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().expect("required name").to_owned())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            })
+            .unwrap_or_default();
+        let properties = fields
+            .iter()
+            .map(|(k, v)| (k.clone(), CompiledSchema::compile_value(v, root)))
+            .collect();
+        let output = tool
+            .output_schema
+            .as_ref()
+            .map(|schema| CompiledSchema::compile_map(schema.as_ref(), schema.as_ref()));
+        Self {
+            input_schema: Arc::clone(&tool.input_schema),
+            output_schema: tool.output_schema.clone(),
+            required,
+            properties,
+            allow_no_sandbox: matches!(tool.name.as_ref(), "browser_open" | "browser_fetch_once"),
+            output,
+        }
+    }
+
+    fn validate_args(&self, arguments: &Map<String, Value>) -> Result<(), String> {
+        for name in &self.required {
+            if !arguments.contains_key(name) {
+                return Err(format!("missing required argument '{name}'"));
+            }
+        }
+        for (name, value) in arguments {
+            if self.allow_no_sandbox && name == "no_sandbox" {
+                if !value.is_boolean() && !value.is_null() {
+                    return Err("invalid value for argument 'no_sandbox'".into());
+                }
+                continue;
+            }
+            let Some(schema) = self.properties.get(name) else {
+                return Err(format!("unknown argument '{name}'"));
+            };
+            if !schema.matches(value) {
+                return Err(format!("invalid value for argument '{name}'"));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn validate_output(&self, value: &Value) -> bool {
+        match &self.output {
+            Some(schema) => schema.matches(value),
+            None => true,
+        }
+    }
+}
+
+struct CompiledCatalog {
+    by_name: HashMap<&'static str, usize>,
+    tools: Box<[CompiledTool]>,
+}
+
+fn compiled_catalog() -> &'static CompiledCatalog {
+    static COMPILED: OnceLock<CompiledCatalog> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        let catalog = all_tools();
+        let mut by_name = HashMap::with_capacity(catalog.len());
+        let mut compiled = Vec::with_capacity(catalog.len());
+        for (idx, tool) in catalog.iter().enumerate() {
+            by_name.insert(tool.name.as_ref(), idx);
+            compiled.push(CompiledTool::from_tool(tool));
+        }
+        CompiledCatalog {
+            by_name,
+            tools: compiled.into_boxed_slice(),
+        }
+    })
+}
+
+fn compiled_tool_by_name(name: &str) -> Option<&'static CompiledTool> {
+    let catalog = compiled_catalog();
+    catalog.by_name.get(name).map(|&idx| &catalog.tools[idx])
+}
+
+/// Resolve a `#/...` JSON Pointer directly against a root `Map<String, Value>`
+/// without cloning the root object or allocating a temporary pointer string.
+fn resolve_pointer_in_map<'a>(reference: &str, root: &'a Map<String, Value>) -> Option<&'a Value> {
+    let path = reference.strip_prefix("#/")?;
+    let mut parts = path.split('/');
+    let first = unescape_json_pointer(parts.next()?);
+    let mut current = root.get(first.as_ref())?;
+    for segment in parts {
+        let token = unescape_json_pointer(segment);
+        current = match current {
+            Value::Object(map) => map.get(token.as_ref())?,
+            Value::Array(arr) => arr.get(token.as_ref().parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn unescape_json_pointer(segment: &str) -> Cow<'_, str> {
+    if !segment.contains('~') {
+        Cow::Borrowed(segment)
+    } else {
+        Cow::Owned(segment.replace("~1", "/").replace("~0", "~"))
+    }
+}
+
 /// Validate in-process before any backend receives an argument. Supports
 /// the JSON Schema subset emitted by upstream's Pydantic models, including
 /// local `$ref`/`$defs`, `const`, discriminated `oneOf` and exclusive bounds.
 pub fn validate_args(tool: &Tool, arguments: &Map<String, Value>) -> Result<(), String> {
-    let root = Value::Object((*tool.input_schema).clone());
-    let fields = root["properties"].as_object().expect("schema properties");
-    let empty = Vec::new();
-    let required = root["required"].as_array().unwrap_or(&empty);
-    for name in required {
-        let name = name.as_str().expect("required name");
-        if !arguments.contains_key(name) {
-            return Err(format!("missing required argument '{name}'"));
+    if let Some(compiled) = compiled_tool_by_name(tool.name.as_ref()) {
+        if Arc::ptr_eq(&tool.input_schema, &compiled.input_schema) {
+            return compiled.validate_args(arguments);
         }
     }
+    let root = tool.input_schema.as_ref();
+    let fields = root
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("schema properties");
+    if let Some(required) = root.get("required").and_then(Value::as_array) {
+        for name in required {
+            let name = name.as_str().expect("required name");
+            if !arguments.contains_key(name) {
+                return Err(format!("missing required argument '{name}'"));
+            }
+        }
+    }
+    let allow_no_sandbox = matches!(tool.name.as_ref(), "browser_open" | "browser_fetch_once");
     for (name, value) in arguments {
-        if name == "no_sandbox"
-            && matches!(tool.name.as_ref(), "browser_open" | "browser_fetch_once")
-        {
+        if allow_no_sandbox && name == "no_sandbox" {
             if !value.is_boolean() && !value.is_null() {
                 return Err("invalid value for argument 'no_sandbox'".into());
             }
@@ -105,7 +774,7 @@ pub fn validate_args(tool: &Tool, arguments: &Map<String, Value>) -> Result<(), 
         let Some(schema) = fields.get(name) else {
             return Err(format!("unknown argument '{name}'"));
         };
-        if !matches_schema(value, schema, &root) {
+        if !matches_schema(value, schema, root) {
             return Err(format!("invalid value for argument '{name}'"));
         }
     }
@@ -114,30 +783,48 @@ pub fn validate_args(tool: &Tool, arguments: &Map<String, Value>) -> Result<(), 
 
 /// Validate a structured tool result against the tool's output schema.
 pub fn validate_output(tool: &Tool, value: &Value) -> bool {
-    match &tool.output_schema {
-        Some(schema) => {
-            let root = Value::Object((**schema).clone());
-            matches_schema(value, &root, &root)
+    if let Some(compiled) = compiled_tool_by_name(tool.name.as_ref()) {
+        if match (&tool.output_schema, &compiled.output_schema) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        } {
+            return compiled.validate_output(value);
         }
+    }
+    match &tool.output_schema {
+        Some(schema) => matches_schema_map(value, schema.as_ref(), schema.as_ref()),
         None => true,
     }
 }
 
-fn resolve<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+fn resolve<'a>(schema: &'a Value, root: &'a Map<String, Value>) -> &'a Value {
     match schema.get("$ref").and_then(Value::as_str) {
-        Some(reference) => reference
-            .strip_prefix("#/")
-            .map(|path| format!("/{path}"))
-            .and_then(|pointer| root.pointer(&pointer))
-            .map_or(schema, |target| resolve(target, root)),
+        Some(reference) => {
+            resolve_pointer_in_map(reference, root).map_or(schema, |target| resolve(target, root))
+        }
         None => schema,
     }
 }
 
-fn matches_schema(value: &Value, schema: &Value, root: &Value) -> bool {
-    if schema.get("$ref").is_some() {
-        let target = resolve(schema, root);
-        if std::ptr::eq(target, schema) || !matches_schema(value, target, root) {
+fn matches_schema(value: &Value, schema: &Value, root: &Map<String, Value>) -> bool {
+    match schema.as_object() {
+        Some(map) => matches_schema_map(value, map, root),
+        None => true,
+    }
+}
+
+fn matches_schema_map(
+    value: &Value,
+    schema: &Map<String, Value>,
+    root: &Map<String, Value>,
+) -> bool {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let Some(target) = resolve_pointer_in_map(reference, root) else {
+            return false;
+        };
+        let resolved = resolve(target, root);
+        if !matches_schema(value, resolved, root) {
             return false;
         }
     }
@@ -165,17 +852,7 @@ fn matches_schema(value: &Value, schema: &Value, root: &Value) -> bool {
         }
     }
     if let Some(kind) = schema.get("type").and_then(Value::as_str) {
-        let valid = match kind {
-            "string" => value.is_string(),
-            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-            "number" => value.is_number(),
-            "boolean" => value.is_boolean(),
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "null" => value.is_null(),
-            _ => false,
-        };
-        if !valid {
+        if !SchemaType::parse(kind).matches(value) {
             return false;
         }
     }
@@ -194,18 +871,18 @@ fn matches_schema(value: &Value, schema: &Value, root: &Value) -> bool {
             return false;
         }
     }
-    if let Some(text) = value.as_str() {
-        let length = text.chars().count() as u64;
-        if schema
-            .get("minLength")
-            .and_then(Value::as_u64)
-            .is_some_and(|min| length < min)
-            || schema
-                .get("maxLength")
-                .and_then(Value::as_u64)
-                .is_some_and(|max| length > max)
-        {
-            return false;
+    let min_len = schema.get("minLength").and_then(Value::as_u64);
+    let max_len = schema.get("maxLength").and_then(Value::as_u64);
+    if min_len.is_some() || max_len.is_some() {
+        if let Some(text) = value.as_str() {
+            let length = if text.is_ascii() {
+                text.len() as u64
+            } else {
+                text.chars().count() as u64
+            };
+            if min_len.is_some_and(|min| length < min) || max_len.is_some_and(|max| length > max) {
+                return false;
+            }
         }
     }
     if let Some(items) = value.as_array() {
@@ -282,15 +959,25 @@ fn typed_error_with_context(
     status: Option<u16>,
     final_url: Option<&str>,
 ) -> CallToolResult {
-    let mut err_obj = json!({"kind": kind, "message": message, "hint": hint});
+    let cap = 64 + kind.len() + message.len() + hint.len() + final_url.map_or(0, str::len);
+    let mut buf = Vec::with_capacity(cap);
+    buf.extend_from_slice(br#"{"error":{"hint":"#);
+    let _ = serde_json::to_writer(&mut buf, hint);
+    buf.extend_from_slice(br#","kind":"#);
+    let _ = serde_json::to_writer(&mut buf, kind);
+    buf.extend_from_slice(br#","message":"#);
+    let _ = serde_json::to_writer(&mut buf, message);
     if let Some(status) = status {
-        err_obj["status"] = json!(status);
+        buf.extend_from_slice(br#","status":"#);
+        let _ = serde_json::to_writer(&mut buf, &status);
     }
     if let Some(final_url) = final_url {
-        err_obj["final_url"] = json!(final_url);
+        buf.extend_from_slice(br#","final_url":"#);
+        let _ = serde_json::to_writer(&mut buf, final_url);
     }
-    let details = json!({"error": err_obj});
-    CallToolResult::error(vec![ContentBlock::text(details.to_string())])
+    buf.extend_from_slice(b"}}");
+    let text = String::from_utf8(buf).expect("serde_json emits valid utf-8");
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 #[derive(Clone)]
@@ -317,7 +1004,7 @@ impl RustScraplingMcp {
         name: &str,
         arguments: Map<String, Value>,
     ) -> Result<CallToolResult, McpError> {
-        let Some(tool) = all_tools().iter().find(|tool| tool.name == name) else {
+        let Some(compiled) = compiled_tool_by_name(name) else {
             return Err(McpError::invalid_params(
                 format!("unknown MCP tool '{name}'"),
                 None,
@@ -331,7 +1018,7 @@ impl RustScraplingMcp {
                 return Ok(typed_error(&error.kind, &error.message, &error.hint));
             }
         }
-        if let Err(reason) = validate_args(tool, &arguments) {
+        if let Err(reason) = compiled.validate_args(&arguments) {
             return Ok(typed_error(
                 "invalid_arguments",
                 &reason,
@@ -343,7 +1030,7 @@ impl RustScraplingMcp {
                 // Never hand clients structured data that contradicts the
                 // advertised outputSchema; report it as an internal error.
                 match &result.structured_content {
-                    Some(value) if !validate_output(tool, value) => typed_error(
+                    Some(value) if !compiled.validate_output(value) => typed_error(
                         "internal",
                         "structured result does not match the tool outputSchema",
                         "Report this as a RustScrapling bug",
@@ -383,11 +1070,11 @@ impl ServerHandler for RustScraplingMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(all_tools().to_vec()))
+        Ok(list_tools_result().clone())
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        all_tools().iter().find(|tool| tool.name == name).cloned()
+        tool_by_name(name).cloned()
     }
 
     async fn call_tool(
@@ -404,6 +1091,42 @@ impl ServerHandler for RustScraplingMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cached_tools_list_and_lookup_match_catalog() {
+        let expected =
+            serde_json::to_string(&ListToolsResult::with_all_items(all_tools().to_vec())).unwrap();
+        assert_eq!(list_tools_json().as_ref(), expected);
+        assert_eq!(list_tools_json_bytes(), expected.as_bytes());
+        for tool in all_tools() {
+            let found = tool_by_name(tool.name.as_ref()).expect("tool_by_name must find all tools");
+            assert_eq!(found.name, tool.name);
+        }
+        assert!(tool_by_name("nonexistent_tool").is_none());
+        // Verify browser_actions oneOf compiled to an O(1) type discriminator.
+        let actions = compiled_tool_by_name("browser_actions").unwrap();
+        let item_schema = actions.properties["actions"].items.as_deref().unwrap();
+        assert_eq!(
+            item_schema
+                .one_of_discriminator
+                .as_ref()
+                .map(|(_, m)| m.len()),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn sanitize_control_chars_is_zero_copy_on_clean_and_strips_c0() {
+        let clean = String::from("hello\tworld\n日本語\r\n");
+        let ptr = clean.as_ptr();
+        let out = sanitize_control_chars(clean);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out, "hello\tworld\n日本語\r\n");
+
+        let dirty = String::from("a\x00b\x07c\x0bd\x1fe\t\n\r日本語\x01");
+        assert_eq!(sanitize_control_chars(dirty), "abcde\t\n\r日本語");
+    }
 
     #[test]
     fn pinned_catalog_has_all_tools_and_documented_parameters() {
