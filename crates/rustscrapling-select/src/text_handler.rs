@@ -26,9 +26,12 @@
 mod case;
 mod entities;
 
-use regex::{Regex, RegexBuilder};
+use crate::cache::get_or_compile_regex;
+use regex::Regex;
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::{Bound, Deref, Index, RangeBounds};
+use std::rc::Rc;
 use std::vec::IntoIter;
 
 use crate::text_search::py_strip;
@@ -40,6 +43,9 @@ use crate::text_search::py_strip;
 /// otherwise, an out-of-range or surrogate number becomes U+FFFD, and the
 /// C1 range is read as Windows-1252, all as `w3lib` does.
 pub fn replace_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(ampersand) = rest.find('&') {
@@ -610,32 +616,52 @@ impl TextHandler {
     /// spaces collapse, the ends are stripped, and optionally character
     /// references are decoded first.
     pub fn clean(&self, remove_entities: bool) -> TextHandler {
-        let mut spaced = String::with_capacity(self.0.len());
-        for ch in self.0.chars() {
-            spaced.push(match ch {
-                '\t' | '\r' | '\n' => ' ',
-                other => other,
-            });
-        }
-        let decoded = if remove_entities {
-            replace_entities(&spaced)
-        } else {
-            spaced
-        };
-        let mut collapsed = String::with_capacity(decoded.len());
-        let mut previous_was_space = false;
-        for ch in decoded.chars() {
-            if ch == ' ' {
-                if !previous_was_space {
-                    collapsed.push(' ');
+        let mut collapsed = String::with_capacity(self.0.len());
+        if remove_entities && self.0.contains('&') {
+            let mut spaced = String::with_capacity(self.0.len());
+            for ch in self.0.chars() {
+                spaced.push(match ch {
+                    '\t' | '\r' | '\n' => ' ',
+                    other => other,
+                });
+            }
+            let decoded = replace_entities(&spaced);
+            let mut previous_was_space = false;
+            for ch in decoded.chars() {
+                if ch == ' ' {
+                    if !previous_was_space {
+                        collapsed.push(' ');
+                    }
+                    previous_was_space = true;
+                } else {
+                    collapsed.push(ch);
+                    previous_was_space = false;
                 }
-                previous_was_space = true;
-            } else {
-                collapsed.push(ch);
-                previous_was_space = false;
+            }
+        } else {
+            let mut previous_was_space = false;
+            for ch in self.0.chars() {
+                let ch = match ch {
+                    '\t' | '\r' | '\n' => ' ',
+                    other => other,
+                };
+                if ch == ' ' {
+                    if !previous_was_space {
+                        collapsed.push(' ');
+                    }
+                    previous_was_space = true;
+                } else {
+                    collapsed.push(ch);
+                    previous_was_space = false;
+                }
             }
         }
-        TextHandler(py_strip(&collapsed).to_string())
+        let trimmed = py_strip(&collapsed);
+        if trimmed.len() == collapsed.len() {
+            TextHandler(collapsed)
+        } else {
+            TextHandler(trimmed.to_owned())
+        }
     }
 
     /// `get()`: parsel compatibility, the handler itself.
@@ -661,27 +687,30 @@ impl TextHandler {
     /// `re(regex, check_match=False)`: every match, or every capture group of
     /// every match, flattened, with character references optionally decoded.
     pub fn re(&self, regex: &str, opts: ReOpts) -> Result<TextHandlers, TextError> {
-        self.re_compiled(&compile(regex, opts)?, opts)
+        let compiled = compile(regex, opts)?;
+        self.re_compiled(&compiled, opts)
     }
 
     /// [`TextHandler::re`] with an already compiled pattern, the shape of
     /// upstream's `Pattern` argument.
     pub fn re_compiled(&self, regex: &Regex, opts: ReOpts) -> Result<TextHandlers, TextError> {
         let found = self.matches(regex, opts);
-        let handlers: Vec<TextHandler> = found.into_iter().map(TextHandler::new).collect();
+        let handlers: Vec<TextHandler> = found.into_iter().map(TextHandler).collect();
         Ok(TextHandlers(handlers))
     }
 
     /// `re(regex, check_match=True)`: whether the pattern matches at all.
     pub fn re_check(&self, regex: &str, opts: ReOpts) -> Result<bool, TextError> {
-        Ok(!self.matches(&compile(regex, opts)?, opts).is_empty())
+        let compiled = compile(regex, opts)?;
+        let input = self.regex_input(opts.clean_match);
+        Ok(compiled.is_match(input.as_ref()))
     }
 
     /// `re_first(regex, default)`: the first match, or `None` where upstream
     /// returns `default`.
     pub fn re_first(&self, regex: &str, opts: ReOpts) -> Result<Option<TextHandler>, TextError> {
-        let found = self.re_compiled(&compile(regex, opts)?, opts)?;
-        Ok(found.first().cloned())
+        let compiled = compile(regex, opts)?;
+        Ok(self.re_first_compiled(&compiled, opts))
     }
 
     /// `format(*args)`: Python's format-spec mini-language is not implemented.
@@ -698,17 +727,36 @@ impl TextHandler {
         ))
     }
 
-    fn matches(&self, pattern: &Regex, opts: ReOpts) -> Vec<String> {
-        let input = if opts.clean_match {
-            self.clean(false)
+    #[inline]
+    fn regex_input(&self, clean_match: bool) -> Cow<'_, str> {
+        if clean_match {
+            Cow::Owned(self.clean(false).0)
         } else {
-            self.clone()
-        };
-        let found = find_all(pattern, input.as_str());
-        if !opts.replace_entities {
-            return found;
+            Cow::Borrowed(&self.0)
         }
-        found.iter().map(|text| replace_entities(text)).collect()
+    }
+
+    fn re_first_compiled(&self, pattern: &Regex, opts: ReOpts) -> Option<TextHandler> {
+        let input = self.regex_input(opts.clean_match);
+        let groups = pattern.captures_len().saturating_sub(1);
+        let matched = if groups == 0 {
+            pattern.find(input.as_ref()).map(|m| m.as_str())
+        } else {
+            pattern
+                .captures(input.as_ref())
+                .map(|caps| caps.get(1).map_or("", |m| m.as_str()))
+        }?;
+        let text = if opts.replace_entities {
+            replace_entities(matched)
+        } else {
+            matched.to_owned()
+        };
+        Some(TextHandler(text))
+    }
+
+    fn matches(&self, pattern: &Regex, opts: ReOpts) -> Vec<String> {
+        let input = self.regex_input(opts.clean_match);
+        find_all(pattern, input.as_ref(), opts.replace_entities)
     }
 }
 
@@ -854,8 +902,8 @@ impl TextHandlers {
     pub fn re_first(&self, regex: &str, opts: ReOpts) -> Result<Option<TextHandler>, TextError> {
         let compiled = compile(regex, opts)?;
         for handler in &self.0 {
-            if let Some(first) = handler.re_compiled(&compiled, opts)?.get() {
-                return Ok(Some(first.clone()));
+            if let Some(first) = handler.re_first_compiled(&compiled, opts) {
+                return Ok(Some(first));
             }
         }
         Ok(None)
@@ -1136,29 +1184,39 @@ fn is_python_space(ch: char) -> bool {
 /// Compile a pattern the way `TextHandler.re` does: Python's `UNICODE` flag
 /// has no Rust equivalent because Unicode is the default, and
 /// `case_sensitive=False` is `re.IGNORECASE`.
-fn compile(pattern: &str, opts: ReOpts) -> Result<Regex, TextError> {
-    RegexBuilder::new(pattern)
-        .case_insensitive(!opts.case_sensitive)
-        .build()
+fn compile(pattern: &str, opts: ReOpts) -> Result<Rc<Regex>, TextError> {
+    get_or_compile_regex(pattern, opts.case_sensitive)
         .map_err(|error| TextError::Pattern(error.to_string()))
 }
 
 /// `re.findall`, flattened: without groups the whole matches, with groups the
 /// group values of every match, and empty text for a group that did not take
 /// part, exactly as `findall` reports it.
-fn find_all(pattern: &Regex, input: &str) -> Vec<String> {
+fn find_all(pattern: &Regex, input: &str, decode_entities: bool) -> Vec<String> {
     let groups = pattern.captures_len().saturating_sub(1);
     let mut out = Vec::new();
     if groups == 0 {
         for found in pattern.find_iter(input) {
-            out.push(found.as_str().to_string());
+            let s = found.as_str();
+            out.push(if decode_entities {
+                replace_entities(s)
+            } else {
+                s.to_owned()
+            });
         }
         return out;
     }
     for captures in pattern.captures_iter(input) {
         for group in 1..=groups {
             let text = match captures.get(group) {
-                Some(found) => found.as_str().to_string(),
+                Some(found) => {
+                    let s = found.as_str();
+                    if decode_entities {
+                        replace_entities(s)
+                    } else {
+                        s.to_owned()
+                    }
+                }
                 None => String::new(),
             };
             out.push(text);

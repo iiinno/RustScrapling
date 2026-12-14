@@ -3,6 +3,7 @@
 
 use rustscrapling_dom::{Dom, NodeId};
 
+mod cache;
 pub mod css;
 pub mod generate;
 pub mod pretty;
@@ -22,22 +23,6 @@ pub use translator::css_to_xpath;
 pub(crate) enum SelectionNode {
     Node(NodeId),
     Attribute(NodeId, String),
-}
-
-impl SelectionNode {
-    fn selection(&self, dom: &Dom) -> Selection {
-        match self {
-            Self::Node(id) => match dom.node(*id).kind {
-                rustscrapling_dom::NodeKind::Text | rustscrapling_dom::NodeKind::Comment => {
-                    Selection::Text(dom.node(*id).data.to_string())
-                }
-                _ => Selection::Element(*id),
-            },
-            Self::Attribute(owner, name) => {
-                Selection::Text(dom.attr(*owner, name).unwrap_or_default().to_owned())
-            }
-        }
-    }
 }
 pub use text_handler::{AttributesHandler, ReOpts, TextError, TextHandler, TextHandlers};
 
