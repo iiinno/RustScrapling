@@ -127,12 +127,90 @@ struct IncomingFrame {
 }
 
 #[derive(Serialize)]
-struct OutgoingCommand<'a> {
+struct OutgoingCommand<'a, P: Serialize + ?Sized> {
     id: u64,
     method: &'a str,
-    params: &'a Value,
+    params: &'a P,
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
     session_id: Option<&'a str>,
+}
+
+#[inline]
+fn is_plain_json_token(s: &str) -> bool {
+    s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+}
+
+/// Fast-path CDP JSON command framing when `params_json` is already valid JSON
+/// (e.g. pre-serialized `InitScript` params or `{}`). Avoids constructing an
+/// intermediate `serde_json::Value` tree and pre-sizes the output buffer.
+pub(crate) fn format_cdp_command_raw_params(
+    id: u64,
+    method: &str,
+    params_json: &str,
+    session_id: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+    if is_plain_json_token(method) && session_id.is_none_or(is_plain_json_token) {
+        let cap = 48 + method.len() + params_json.len() + session_id.map_or(0, |s| s.len() + 16);
+        let mut out = String::with_capacity(cap);
+        out.push_str(r#"{"id":"#);
+        let _ = write!(&mut out, "{id}");
+        out.push_str(r#","method":""#);
+        out.push_str(method);
+        out.push_str(r#"","params":"#);
+        out.push_str(params_json);
+        if let Some(sid) = session_id {
+            out.push_str(r#","sessionId":""#);
+            out.push_str(sid);
+            out.push('"');
+        }
+        out.push('}');
+        return out;
+    }
+    let cap = 64 + method.len() + params_json.len() + session_id.map_or(0, |s| s.len() + 20);
+    let mut out = String::with_capacity(cap);
+    out.push_str(r#"{"id":"#);
+    let _ = write!(&mut out, "{id}");
+    out.push_str(r#","method":"#);
+    out.push_str(&serde_json::to_string(method).unwrap_or_else(|_| r#""""#.to_owned()));
+    out.push_str(r#","params":"#);
+    out.push_str(params_json);
+    if let Some(sid) = session_id {
+        out.push_str(r#","sessionId":"#);
+        out.push_str(&serde_json::to_string(sid).unwrap_or_else(|_| r#""""#.to_owned()));
+    }
+    out.push('}');
+    out
+}
+
+/// Fast-path CDP JSON command framing for any `Serialize` params struct without
+/// building an intermediate `serde_json::Value` map.
+pub(crate) fn format_cdp_command_params<P: Serialize + ?Sized>(
+    id: u64,
+    method: &str,
+    params: &P,
+    session_id: Option<&str>,
+) -> Result<String, BrowserError> {
+    if is_plain_json_token(method) && session_id.is_none_or(is_plain_json_token) {
+        use std::io::Write as _;
+        let mut buf =
+            Vec::with_capacity(96 + method.len() + session_id.map_or(0, |s| s.len() + 16));
+        let _ = write!(&mut buf, r#"{{"id":{id},"method":"{method}","params":"#);
+        serde_json::to_writer(&mut buf, params)
+            .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        if let Some(sid) = session_id {
+            let _ = write!(&mut buf, r#","sessionId":"{sid}""#);
+        }
+        buf.push(b'}');
+        return String::from_utf8(buf).map_err(|e| BrowserError::Protocol(e.to_string()));
+    }
+    serde_json::to_string(&OutgoingCommand {
+        id,
+        method,
+        params,
+        session_id,
+    })
+    .map_err(|e| BrowserError::Protocol(e.to_string()))
 }
 
 /// Events that are delivered for every response chunk but are not part of any
@@ -299,13 +377,7 @@ impl Connection {
             trace(format_args!("send id={id} method={method}"));
         }
         self.history.lock().await.push(method.to_owned());
-        let payload = serde_json::to_string(&OutgoingCommand {
-            id,
-            method,
-            params: &params,
-            session_id,
-        })
-        .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        let payload = format_cdp_command_params(id, method, &params, session_id)?;
         let data = Message::Text(payload.into());
         let deadline = tokio::time::Instant::now() + write_timeout;
         match tokio::time::timeout_at(deadline, async move {
@@ -341,20 +413,52 @@ impl Connection {
         session_id: Option<&str>,
         response_timeout: Duration,
     ) -> Result<Value, BrowserError> {
+        self.send_params(method, &params, session_id, response_timeout)
+            .await
+    }
+
+    /// Fast-path typed command send: serializes `params` directly into the CDP
+    /// JSON frame without constructing an intermediate `serde_json::Value`.
+    pub async fn send_params<P: Serialize + ?Sized>(
+        &self,
+        method: &str,
+        params: &P,
+        session_id: Option<&str>,
+        response_timeout: Duration,
+    ) -> Result<Value, BrowserError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let payload = format_cdp_command_params(id, method, params, session_id)?;
+        self.send_framed(id, method, payload, response_timeout)
+            .await
+    }
+
+    /// Fast-path command send for pre-serialized JSON params (e.g. `InitScript`).
+    pub async fn send_raw_params(
+        &self,
+        method: &str,
+        params_json: &str,
+        session_id: Option<&str>,
+        response_timeout: Duration,
+    ) -> Result<Value, BrowserError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let payload = format_cdp_command_raw_params(id, method, params_json, session_id);
+        self.send_framed(id, method, payload, response_timeout)
+            .await
+    }
+
+    async fn send_framed(
+        &self,
+        id: u64,
+        method: &str,
+        payload: String,
+        response_timeout: Duration,
+    ) -> Result<Value, BrowserError> {
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().await.insert(id, sender);
         if trace_enabled() {
             trace(format_args!("send id={id} method={method}"));
         }
         self.history.lock().await.push(method.to_owned());
-        let payload = serde_json::to_string(&OutgoingCommand {
-            id,
-            method,
-            params: &params,
-            session_id,
-        })
-        .map_err(|e| BrowserError::Protocol(e.to_string()))?;
         let data = Message::Text(payload.into());
         let deadline = tokio::time::Instant::now() + response_timeout;
         match tokio::time::timeout_at(deadline, async move {

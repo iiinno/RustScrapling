@@ -50,20 +50,19 @@ pub(crate) struct PageActivity {
     pub(crate) nodes: Option<u64>,
 }
 
+const ACTIVITY_SNAPSHOT_EXPRESSION: &str = "(() => {   const m = document.querySelector('main, [role=main]');   const t = (m || document.body || {}).innerText || '';   const text = t.replace(/\\s+/g, '').length;   const nodes = document.getElementsByTagName('*').length;   return [text, nodes]; })()";
+
 /// Snapshot main-region non-whitespace text length and DOM element count.
+/// Uses an anonymous isolated world on backends that support it (Chrome) to
+/// avoid touching main-world globals or triggering page JS traps.
 pub(crate) async fn page_activity_snapshot(page: &BrowserPage) -> PageActivity {
-    let Ok(value) = page
-        .evaluate(
-            "(() => { \
-              const m = document.querySelector('main, [role=main]'); \
-              const t = (m || document.body || {}).innerText || ''; \
-              const text = t.replace(/\\s+/g, '').length; \
-              const nodes = document.getElementsByTagName('*').length; \
-              return [text, nodes]; \
-            })()",
-        )
-        .await
-    else {
+    let eval_result = if page.capabilities().supports_isolated_world {
+        page.evaluate_isolated_or_fallback(ACTIVITY_SNAPSHOT_EXPRESSION)
+            .await
+    } else {
+        page.evaluate(ACTIVITY_SNAPSHOT_EXPRESSION).await
+    };
+    let Ok(value) = eval_result else {
         return PageActivity::default();
     };
     // Obscura answers numbers as floats (`1505.0`), Chrome as integers.
@@ -89,23 +88,15 @@ pub(crate) async fn page_activity_snapshot(page: &BrowserPage) -> PageActivity {
 
 /// Reason the post-load wait is extending past the base `CONTENT_WAIT_MS` (8 s)
 /// window, or `None` when still inside the base window or when stopping.
+#[cfg(test)]
 pub(crate) fn extension_reason(
     elapsed: Duration,
     in_flight: bool,
     quiet: Duration,
 ) -> Option<&'static str> {
-    if elapsed < Duration::from_millis(crate::CONTENT_WAIT_MS)
-        || elapsed >= Duration::from_millis(MAX_ACTIVE_CONTENT_WAIT_MS)
-    {
-        return None;
-    }
-    let recent_dom = quiet < ACTIVE_EXTENSION_GRACE;
-    match (in_flight, recent_dom) {
-        (true, true) => Some("requests+dom"),
-        (true, false) => Some("requests"),
-        (false, true) => Some("dom"),
-        (false, false) => None,
-    }
+    crate::BrowserBackend::Obscura
+        .capabilities()
+        .content_wait_extension_reason(elapsed, in_flight, quiet)
 }
 
 #[cfg(test)]

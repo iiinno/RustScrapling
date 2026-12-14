@@ -264,6 +264,9 @@ pub(crate) struct MonitorState {
     modifiers: u32,
     /// Utility world keyed by the document loader it was created for.
     world: Option<(Option<String>, i64)>,
+    /// Lightweight anonymous isolated world for stealth readiness/DOM probes
+    /// (zero injected Playwright bootstrap, keyed by document loader).
+    pub(crate) probe_world: Option<(Option<String>, i64)>,
     /// Playwright-compatible frame sequence numbers: the main frame starts
     /// at 0, every attached child frame takes the next number, and a main
     /// frame navigation away from a non-blank URL allocates a new one. ARIA
