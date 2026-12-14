@@ -12,6 +12,10 @@ use rustscrapling_fetch::{
 use rustscrapling_http::{HttpClient, HttpRequest};
 use serde_json::{json, Value};
 
+use crate::brain::domain_ledger::{
+    global_ledger, BackendObservation, BackendSelection, DomainLedger, FetchBackend,
+    GraduationStage, OutcomeKind,
+};
 use crate::browser_adapter::BrowserLane;
 
 use super::daemon_bridge::request_via_daemon;
@@ -1111,6 +1115,112 @@ pub(crate) fn classify_auto_http_response(
     }
 }
 
+/// Return the static slice of candidate backends permitted by `tier` and explicit
+/// CLI engine pins (`--chrome-path`, `--obscura-path`).
+pub(crate) fn available_backends_for_options(
+    tier: FetchTier,
+    options: &RequestOptions,
+) -> &'static [FetchBackend] {
+    const ONLY_HTTP: &[FetchBackend] = &[FetchBackend::Http];
+    const ONLY_CHROME: &[FetchBackend] = &[FetchBackend::NativeChrome];
+    const ONLY_OBSCURA: &[FetchBackend] = &[FetchBackend::Obscura];
+    const BROWSER_BOTH: &[FetchBackend] = &[FetchBackend::NativeChrome, FetchBackend::Obscura];
+    const AUTO_PINNED_CHROME: &[FetchBackend] = &[
+        FetchBackend::Http,
+        FetchBackend::Tier15Ssr,
+        FetchBackend::NativeChrome,
+    ];
+    const AUTO_PINNED_OBSCURA: &[FetchBackend] = &[
+        FetchBackend::Http,
+        FetchBackend::Tier15Ssr,
+        FetchBackend::Obscura,
+    ];
+
+    match tier {
+        FetchTier::Http => ONLY_HTTP,
+        FetchTier::Auto => {
+            if options.obscura_path.is_some() {
+                AUTO_PINNED_OBSCURA
+            } else if options.chrome_path.is_some() {
+                AUTO_PINNED_CHROME
+            } else {
+                &FetchBackend::ALL
+            }
+        }
+        FetchTier::Browser | FetchTier::Headed => {
+            if options.obscura_path.is_some() {
+                ONLY_OBSCURA
+            } else if options.chrome_path.is_some() {
+                ONLY_CHROME
+            } else {
+                BROWSER_BOTH
+            }
+        }
+    }
+}
+
+/// Deterministic fetch-planning hook backed by a provided [`DomainLedger`].
+pub(crate) fn plan_backend_selection_with_ledger(
+    ledger: &DomainLedger,
+    target: &str,
+    options: &RequestOptions,
+    tier: FetchTier,
+    now_secs: u64,
+) -> BackendSelection {
+    let available = available_backends_for_options(tier, options);
+    ledger.choose_optimal_backend(target, available, now_secs)
+}
+
+/// Hot-path fetch-planning hook reading the process-wide in-memory [`DomainLedger`].
+#[inline]
+fn plan_backend_selection(
+    target: &str,
+    options: &RequestOptions,
+    tier: FetchTier,
+    now_secs: u64,
+) -> BackendSelection {
+    if let Ok(guard) = global_ledger().read() {
+        plan_backend_selection_with_ledger(&guard, target, options, tier, now_secs)
+    } else {
+        let empty = DomainLedger::default();
+        plan_backend_selection_with_ledger(&empty, target, options, tier, now_secs)
+    }
+}
+
+#[inline]
+fn record_global_observation(target: &str, obs: BackendObservation) {
+    if let Ok(mut guard) = global_ledger().write() {
+        let _ = guard.record_observation(target, obs);
+    }
+}
+
+#[inline]
+fn classify_escalation_outcome(reason: &str) -> OutcomeKind {
+    match reason {
+        "soft_404_bot_wall" | "blocked" => OutcomeKind::BotWallOrSoft404,
+        "js_shell" | "empty" | "client_redirect" => OutcomeKind::ThinContent,
+        _ => OutcomeKind::TransportError,
+    }
+}
+
+fn should_prefer_native_chrome_lane(
+    options: &RequestOptions,
+    selection: &BackendSelection,
+) -> bool {
+    options.chrome_path.is_none()
+        && options.obscura_path.is_none()
+        && options.cdp_url.is_none()
+        && selection.primary == FetchBackend::NativeChrome
+        && matches!(
+            selection.graduation.stage,
+            GraduationStage::GraduatedNative(FetchBackend::NativeChrome)
+                | GraduationStage::ReprobingNative {
+                    candidate: FetchBackend::NativeChrome,
+                    ..
+                }
+        )
+}
+
 /// Whether `execute_tier_inner` may run the zero-browser-setup HTTP fast path
 /// before probing/initializing `BrowserLane` (#386).
 #[allow(clippy::too_many_arguments)]
@@ -1354,8 +1464,10 @@ fn execute_tier_inner(
             let mut thin_http_fallback: Option<FetchResponse> = None;
             let mut defect_fallback: Option<rustscrapling_fetch::FetchError> = None;
             let mut escalate_from_browser = false;
+            let bandit_now_secs = crate::brain::now_unix_secs();
+            let bandit_plan = plan_backend_selection(target, options, effective_tier, bandit_now_secs);
 
-            if auto_http_fast_path_eligible(
+            let http_fast_eligible = auto_http_fast_path_eligible(
                 tier,
                 options,
                 mirror_router.is_some(),
@@ -1365,7 +1477,15 @@ fn execute_tier_inner(
                 auth_runtime.is_some(),
                 lb.as_deref(),
                 target,
-            ) {
+            );
+            let bandit_skips_http = matches!(
+                bandit_plan.primary,
+                FetchBackend::NativeChrome | FetchBackend::Obscura
+            );
+
+            if http_fast_eligible && bandit_skips_http {
+                escalate_from_browser = true;
+            } else if http_fast_eligible {
                 let remaining =
                     deadline.saturating_duration_since(tokio::time::Instant::now());
                 let http_budget = policy
@@ -1412,6 +1532,21 @@ fn execute_tier_inner(
                             &http_resp.final_url,
                         ) {
                             AutoHttpEscalation::StayHttp => {
+                                let outcome = if (200..300).contains(&http_resp.status) {
+                                    OutcomeKind::EffectiveSuccess
+                                } else {
+                                    OutcomeKind::ThinContent
+                                };
+                                record_global_observation(
+                                    &http_resp.final_url,
+                                    BackendObservation {
+                                        backend: FetchBackend::Http,
+                                        outcome,
+                                        latency_ms: http_ms,
+                                        meaningful_chars: http_resp.body.len(),
+                                        timestamp_secs: bandit_now_secs,
+                                    },
+                                );
                                 let mut resp = FetchResponse::from(http_resp)
                                     .with_fingerprint(Some(fingerprint.metadata()));
                                 resp.frames = frames;
@@ -1424,6 +1559,16 @@ fn execute_tier_inner(
                                 return Ok((resp, None));
                             }
                             AutoHttpEscalation::EscalateBrowser(reason) => {
+                                record_global_observation(
+                                    &http_resp.final_url,
+                                    BackendObservation {
+                                        backend: FetchBackend::Http,
+                                        outcome: classify_escalation_outcome(reason),
+                                        latency_ms: http_ms,
+                                        meaningful_chars: 0,
+                                        timestamp_secs: bandit_now_secs,
+                                    },
+                                );
                                 pre_browser_trace = Some(TierAttemptTrace {
                                     tier: FetchTier::Http,
                                     outcome: reason.into(),
@@ -1453,6 +1598,16 @@ fn execute_tier_inner(
                         }
                     }
                     Ok(Err(http_err)) => {
+                        record_global_observation(
+                            target,
+                            BackendObservation {
+                                backend: FetchBackend::Http,
+                                outcome: OutcomeKind::TransportError,
+                                latency_ms: http_ms,
+                                meaningful_chars: 0,
+                                timestamp_secs: bandit_now_secs,
+                            },
+                        );
                         if !http_error_is_escalatable(&http_err) {
                             let hint = if http_err.is_connection_refused() {
                                 "Check that the target host and port are reachable and accepting connections"
@@ -1545,8 +1700,13 @@ fn execute_tier_inner(
             };
             let effective_init_script =
                 compose_browser_init_script(persona.as_ref().map(|(p, _)| p), init_script);
+            let bandit_chrome_path = if should_prefer_native_chrome_lane(options, &bandit_plan) {
+                rustscrapling_browser::installed::installed_chrome()
+            } else {
+                None
+            };
             let lane = BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
-                chrome_path: options.chrome_path.clone(),
+                chrome_path: options.chrome_path.clone().or(bandit_chrome_path),
                 obscura_path: options.obscura_path.clone(),
                 endpoint: options.cdp_url.clone(),
                 proxy: options.proxy.clone(),
@@ -1579,11 +1739,13 @@ fn execute_tier_inner(
             if let Some(auth_runtime) = auth_runtime {
                 fetcher = fetcher.with_auth(auth_runtime);
             }
+            let tier_exec_started = Instant::now();
             let outcome = if escalate_from_browser {
                 tokio::time::timeout_at(deadline, fetcher.fetch_from(req, FetchTier::Browser)).await
             } else {
                 tokio::time::timeout_at(deadline, fetcher.fetch(req, effective_tier)).await
             };
+            let tier_exec_ms = tier_exec_started.elapsed().as_millis() as u64;
             // Close the browsers before the runtime goes away, so their throwaway
             // profiles are deleted while the child handles are still valid. This
             // also runs after the deadline, so a timed-out browser is not leaked.
@@ -1592,12 +1754,60 @@ fn execute_tier_inner(
             }
             match outcome {
                 Ok(Ok(mut resp)) => {
+                    let served_backend = if resp
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| s.via == "ssr_hydration")
+                    {
+                        FetchBackend::Tier15Ssr
+                    } else if resp.tier == FetchTier::Http {
+                        FetchBackend::Http
+                    } else if options.obscura_path.is_some()
+                        || (options.chrome_path.is_none()
+                            && bandit_plan.primary == FetchBackend::Obscura)
+                    {
+                        FetchBackend::Obscura
+                    } else {
+                        FetchBackend::NativeChrome
+                    };
+                    let served_outcome = if resp.degraded.is_some() {
+                        OutcomeKind::ThinContent
+                    } else if (200..300).contains(&resp.status) && !resp.body.is_empty() {
+                        OutcomeKind::EffectiveSuccess
+                    } else {
+                        OutcomeKind::ThinContent
+                    };
+                    record_global_observation(
+                        &resp.final_url,
+                        BackendObservation {
+                            backend: served_backend,
+                            outcome: served_outcome,
+                            latency_ms: tier_exec_ms,
+                            meaningful_chars: resp.body.len(),
+                            timestamp_secs: bandit_now_secs,
+                        },
+                    );
                     if let Some(trace) = pre_browser_trace {
                         resp.tier_attempts.insert(0, trace);
                     }
                     Ok((resp, None))
                 }
                 Ok(Err(err)) => {
+                    let err_outcome = if err.kind == FetchErrorKind::Blocked {
+                        OutcomeKind::BotWallOrSoft404
+                    } else {
+                        OutcomeKind::TransportError
+                    };
+                    record_global_observation(
+                        target,
+                        BackendObservation {
+                            backend: bandit_plan.primary,
+                            outcome: err_outcome,
+                            latency_ms: tier_exec_ms,
+                            meaningful_chars: 0,
+                            timestamp_secs: bandit_now_secs,
+                        },
+                    );
                     if let Some(mut thin) = thin_http_fallback {
                         thin.degraded = Some(DegradedInfo {
                             reason: format!("browser_{}", err.kind.as_str()),
