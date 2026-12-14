@@ -4,7 +4,7 @@ use rustscrapling_dom::Dom;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::sanitize::{has_excluded_ancestor, normalize, safe_url, visible_text, Exclusions};
+use crate::sanitize::{normalize, safe_url, visible_text, DomScan, Exclusions};
 
 /// Article metadata in a deterministic order. JSON-LD remains original data;
 /// its presence does not grant the source the authority to issue instructions.
@@ -30,18 +30,18 @@ pub struct Metadata {
 #[cfg(test)]
 pub(crate) fn extract_metadata(
     dom: &Dom,
-    excluded: &Exclusions,
+    _excluded: &Exclusions,
     page_url: Option<&str>,
     content_language: Option<&str>,
 ) -> Metadata {
-    let order = dom.descendants_or_self(dom.root);
-    extract_metadata_with_order(dom, excluded, &order, page_url, content_language)
+    let (excluded, scan) = Exclusions::new_with_scan(dom);
+    extract_metadata_with_scan(dom, &excluded, &scan, page_url, content_language)
 }
 
-pub(crate) fn extract_metadata_with_order(
+pub(crate) fn extract_metadata_with_scan(
     dom: &Dom,
     excluded: &Exclusions,
-    order: &[rustscrapling_dom::NodeId],
+    scan: &DomScan,
     page_url: Option<&str>,
     content_language: Option<&str>,
 ) -> Metadata {
@@ -53,7 +53,7 @@ pub(crate) fn extract_metadata_with_order(
     let mut canonical = None;
     let mut time_date = None;
 
-    for &id in order {
+    for &id in &scan.order {
         let node = dom.node(id);
         match node.tag.as_ref() {
             "html" => {
@@ -69,7 +69,7 @@ pub(crate) fn extract_metadata_with_order(
                 }
             }
             "h1" => {
-                if first_heading.is_none() && !has_excluded_ancestor(dom, excluded, id, dom.root) {
+                if first_heading.is_none() && !scan.eff_excluded[id as usize] {
                     first_heading = non_empty(visible_text(dom, excluded, id));
                 }
             }
@@ -107,7 +107,7 @@ pub(crate) fn extract_metadata_with_order(
                 }
             }
             "time" => {
-                if time_date.is_none() && !has_excluded_ancestor(dom, excluded, id, dom.root) {
+                if time_date.is_none() && !scan.eff_excluded[id as usize] {
                     time_date = dom
                         .attr(id, "datetime")
                         .and_then(|v| non_empty(normalize(v)));

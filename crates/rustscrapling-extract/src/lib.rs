@@ -108,21 +108,34 @@ pub fn extract(html: &str, options: ExtractOptions<'_>) -> Result<ExtractedPage,
 
 /// Extract from a previously parsed DOM, without changing the arena.
 pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPage, String> {
-    let (mut excluded, order) = sanitize::Exclusions::new_with_order(dom);
-    let metadata = metadata::extract_metadata_with_order(
+    let (mut excluded, scan) = sanitize::Exclusions::new_with_scan(dom);
+    let metadata = metadata::extract_metadata_with_scan(
         dom,
         &excluded,
-        &order,
+        &scan,
         options.page_url,
         options.content_language,
     );
-    let selection = select_content_node(dom, &excluded, &order);
-    let (mut root, mut stats) = (selection.root.unwrap_or(dom.root), selection.stats);
-    let removed_chrome = excluded.filter_unmarked_chrome(dom, root);
+    let selection = select_content_node(dom, &excluded, &scan);
+    let (mut root, mut stats, node_stats) = (
+        selection.root.unwrap_or(dom.root),
+        selection.stats,
+        selection.node_stats,
+    );
+    let removed_chrome = excluded.filter_unmarked_chrome_with_scan(dom, root, &scan, &node_stats);
     stats.removed_chrome_blocks = removed_chrome.removed_blocks;
     stats.removed_chrome_reasons = removed_chrome.reasons;
-    let mut text = sanitize::plain_text(dom, &excluded, root);
-    if structured::non_whitespace_chars(&text) == 0 {
+    let mut text = if removed_chrome.remaining_visible_chars == 0 {
+        String::new()
+    } else {
+        sanitize::plain_text_with_capacity(
+            dom,
+            &excluded,
+            root,
+            removed_chrome.remaining_visible_chars.saturating_mul(2),
+        )
+    };
+    if removed_chrome.remaining_visible_chars == 0 || structured::non_whitespace_chars(&text) == 0 {
         if let Some(toc_root) = excluded.recover_standalone_toc(dom) {
             root = toc_root;
             text = sanitize::plain_text(dom, &excluded, root);
@@ -130,34 +143,41 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
             stats = build_stats(recovered_chars, recovered_chars, true);
         }
     }
-    let html = sanitize::sanitized_html(dom, &excluded, root, options.page_url);
-    let mut markdown = sanitize::dom_to_markdown(dom, &excluded, root, options.page_url);
+    let parsed_base = sanitize::parse_base_url(options.page_url);
+    let base_ref = parsed_base.as_ref();
+    let html = sanitize::sanitized_html_with_base(dom, &excluded, root, base_ref);
+    let mut markdown = sanitize::dom_to_markdown_with_base(dom, &excluded, root, base_ref);
     let (headings, raw_paragraphs) = collect_headings_and_paragraphs(dom, &excluded, root, &text);
-    let mut paragraphs = rank::rank_paragraphs(&raw_paragraphs, options.query.unwrap_or_default());
+    let mut paragraphs =
+        rank::rank_paragraphs_owned(raw_paragraphs, options.query.unwrap_or_default());
     // GitHub blob pages embed the source lines inside `react-app.embeddedData`
     // (`rawLines`) rather than in static HTML, leaving only a thin header/meta
     // shell without the file contents (#213).
-    if let Some((code, lang)) =
-        structured::extract_github_blob_code_with_order(dom, &order, options.page_url)
-    {
-        let first_line = code.lines().map(str::trim).find(|l| l.len() >= 8);
-        let already_rendered = first_line.is_some_and(|line| text.contains(line));
-        let dom_chars = structured::non_whitespace_chars(&text);
-        let code_chars = structured::non_whitespace_chars(&code);
-        if !already_rendered && code_chars > dom_chars {
-            markdown = structured::fenced_code_markdown(&code, &lang);
-            let blocks: Vec<String> = code
-                .split("\n\n")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            paragraphs = rank::rank_paragraphs(&blocks, options.query.unwrap_or_default());
-            text = code;
-            stats.extracted_chars = code_chars;
-            stats.page_chars = stats.page_chars.max(code_chars);
-            stats.retained_ratio = 1.0;
-            stats.discarded_ratio = 0.0;
+    if !scan.script_ids.is_empty() {
+        if let Some((code, lang)) = structured::extract_github_blob_code_with_scripts(
+            dom,
+            &scan.script_ids,
+            options.page_url,
+        ) {
+            let first_line = code.lines().map(str::trim).find(|l| l.len() >= 8);
+            let already_rendered = first_line.is_some_and(|line| text.contains(line));
+            let dom_chars = structured::non_whitespace_chars(&text);
+            let code_chars = structured::non_whitespace_chars(&code);
+            if !already_rendered && code_chars > dom_chars {
+                markdown = structured::fenced_code_markdown(&code, &lang);
+                let blocks: Vec<String> = code
+                    .split("\n\n")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                paragraphs = rank::rank_paragraphs_owned(blocks, options.query.unwrap_or_default());
+                text = code;
+                stats.extracted_chars = code_chars;
+                stats.page_chars = stats.page_chars.max(code_chars);
+                stats.retained_ratio = 1.0;
+                stats.discarded_ratio = 0.0;
+            }
         }
     }
     Ok(ExtractedPage {
@@ -175,29 +195,31 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
 /// Convert the main article content to Markdown, omitting page chrome.
 pub fn markdown(html: &str) -> Result<String, String> {
     let dom = parse_html(html, &Html5Options::default())?;
-    let (mut excluded, order) = sanitize::Exclusions::new_with_order(&dom);
-    let selection = select_content_node(&dom, &excluded, &order);
+    let (mut excluded, scan) = sanitize::Exclusions::new_with_scan(&dom);
+    let selection = select_content_node(&dom, &excluded, &scan);
     let mut root = selection.root.unwrap_or(dom.root);
-    let _ = excluded.filter_unmarked_chrome(&dom, root);
+    let removed_chrome =
+        excluded.filter_unmarked_chrome_with_scan(&dom, root, &scan, &selection.node_stats);
     let mut text_if_needed: Option<String> = None;
-    if selection.stats.extracted_chars == 0
-        || structured::non_whitespace_chars(&sanitize::plain_text(&dom, &excluded, root)) == 0
-    {
+    if removed_chrome.remaining_visible_chars == 0 {
         if let Some(toc_root) = excluded.recover_standalone_toc(&dom) {
             root = toc_root;
         }
     }
-    let mut md = sanitize::dom_to_markdown(&dom, &excluded, root, None);
-    if let Some((code, lang)) = structured::extract_github_blob_code_with_order(&dom, &order, None)
-    {
-        let text =
-            text_if_needed.get_or_insert_with(|| sanitize::plain_text(&dom, &excluded, root));
-        let first_line = code.lines().map(str::trim).find(|l| l.len() >= 8);
-        let already_rendered = first_line.is_some_and(|line| text.contains(line));
-        let dom_chars = structured::non_whitespace_chars(text);
-        let code_chars = structured::non_whitespace_chars(&code);
-        if !already_rendered && code_chars > dom_chars {
-            md = structured::fenced_code_markdown(&code, &lang);
+    let mut md = sanitize::dom_to_markdown_with_base(&dom, &excluded, root, None);
+    if !scan.script_ids.is_empty() {
+        if let Some((code, lang)) =
+            structured::extract_github_blob_code_with_scripts(&dom, &scan.script_ids, None)
+        {
+            let text =
+                text_if_needed.get_or_insert_with(|| sanitize::plain_text(&dom, &excluded, root));
+            let first_line = code.lines().map(str::trim).find(|l| l.len() >= 8);
+            let already_rendered = first_line.is_some_and(|line| text.contains(line));
+            let dom_chars = structured::non_whitespace_chars(text);
+            let code_chars = structured::non_whitespace_chars(&code);
+            if !already_rendered && code_chars > dom_chars {
+                md = structured::fenced_code_markdown(&code, &lang);
+            }
         }
     }
     Ok(md)
@@ -302,6 +324,7 @@ pub struct ExtractionStats {
 struct ContentSelection {
     root: Option<NodeId>,
     stats: ExtractionStats,
+    node_stats: Vec<sanitize::NodeTextStats>,
 }
 
 fn round4(value: f64) -> f64 {
@@ -342,55 +365,63 @@ const LOW_RETENTION_THRESHOLD: f64 = 0.15;
 fn select_content_node(
     dom: &Dom,
     excluded: &sanitize::Exclusions,
-    order: &[NodeId],
+    scan: &sanitize::DomScan,
 ) -> ContentSelection {
-    // Compute text, hyperlink and paragraph statistics once. Rewalking every
-    // candidate would grow quadratically on large category/listing pages.
-    #[derive(Clone, Copy, Default)]
-    struct Stats {
-        chars: usize,
-        link_chars: usize,
-        paragraphs: usize,
-    }
+    // Compute text, hyperlink, paragraph and subtree-end statistics once.
+    // Rewalking every candidate would grow quadratically on large pages.
     let n_nodes = dom.nodes.len();
-    let mut eff_excluded = vec![false; n_nodes];
-    for &id in order {
-        let parent_excl = dom.parent(id).is_some_and(|p| eff_excluded[p as usize]);
-        eff_excluded[id as usize] = excluded.contains(id) || parent_excl;
-    }
-    let mut stats = vec![Stats::default(); n_nodes];
-    for &id in order.iter().rev() {
-        if excluded.contains(id) {
-            continue;
-        }
+    let mut stats = vec![sanitize::NodeTextStats::default(); n_nodes];
+    for &id in scan.order.iter().rev() {
+        let u = id as usize;
+        let mut subtree_end = scan.order_index[u];
+        let is_excluded = excluded.contains(id);
         let node = dom.node(id);
-        let mut current = Stats::default();
-        if node.kind == NodeKind::Text {
+        let mut current = sanitize::NodeTextStats::default();
+        if !is_excluded && node.kind == NodeKind::Text {
             current.chars = crate::structured::non_whitespace_chars(&node.data);
         }
         for &child in dom.children(id) {
-            current.chars += stats[child as usize].chars;
-            current.link_chars += stats[child as usize].link_chars;
-            current.paragraphs += stats[child as usize].paragraphs;
+            let cs = stats[child as usize];
+            subtree_end = subtree_end.max(cs.subtree_end);
+            if !is_excluded {
+                current.chars += cs.chars;
+                current.link_chars += cs.link_chars;
+                current.paragraphs += cs.paragraphs;
+            }
         }
-        if node.tag == "a" {
-            current.link_chars = current.chars;
+        current.subtree_end = subtree_end;
+        if !is_excluded && node.kind == NodeKind::Element {
+            let tag = node.tag.as_ref();
+            if tag == "a" {
+                current.link_chars = current.chars;
+            } else if tag == "p" && current.chars >= 35 {
+                current.paragraphs += 1;
+            }
         }
-        if node.tag == "p" && current.chars >= 35 {
-            current.paragraphs += 1;
-        }
-        stats[id as usize] = current;
+        stats[u] = current;
     }
+
     let mut best: Option<(NodeId, f64)> = None;
-    for &id in order {
+    let mut body_id: Option<NodeId> = None;
+    let mut main_candidates: Vec<NodeId> = Vec::with_capacity(4);
+
+    for &id in &scan.order {
         let node = dom.node(id);
-        if !node.is_element() || eff_excluded[id as usize] {
+        if !node.is_element() {
             continue;
         }
-        if !matches!(
-            node.tag.as_ref(),
-            "article" | "main" | "section" | "div" | "body"
-        ) {
+        let tag = node.tag.as_ref();
+        if body_id.is_none() && tag == "body" {
+            body_id = Some(id);
+        }
+        if scan.eff_excluded[id as usize] {
+            continue;
+        }
+        let is_main_role = !node.attrs.is_empty() && dom.attr(id, "role") == Some("main");
+        if tag == "main" || is_main_role {
+            main_candidates.push(id);
+        }
+        if !matches!(tag, "article" | "main" | "section" | "div" | "body") {
             continue;
         }
         let metrics = stats[id as usize];
@@ -399,32 +430,19 @@ fn select_content_node(
             continue;
         }
         let density = metrics.link_chars as f64 / len.max(1) as f64;
-        let has_content_token = |val: &str| {
-            val.split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|token| {
-                    token.eq_ignore_ascii_case("article")
-                        || token.eq_ignore_ascii_case("content")
-                        || token.eq_ignore_ascii_case("entry")
-                        || token.eq_ignore_ascii_case("story")
-                        || token.eq_ignore_ascii_case("post")
-                        || token.eq_ignore_ascii_case("main")
-                        || token.eq_ignore_ascii_case("body")
-                })
-        };
-        let named_content = dom.attr(id, "id").is_some_and(has_content_token)
-            || dom.attr(id, "class").is_some_and(has_content_token);
-        let structural_bonus = match node.tag.as_ref() {
+        let named_content = !node.attrs.is_empty()
+            && node
+                .attrs
+                .iter()
+                .any(|(k, v)| matches!(k.as_ref(), "id" | "class") && has_content_token(v));
+        let structural_bonus = match tag {
             "article" => 440.0,
             "main" => 350.0,
             "body" => -450.0,
             "section" => 0.0,
             _ => 0.0,
         };
-        let role_bonus = if dom.attr(id, "role") == Some("main") {
-            300.0
-        } else {
-            0.0
-        };
+        let role_bonus = if is_main_role { 300.0 } else { 0.0 };
         let score = len as f64 * (1.0 - density.min(1.0) * 1.6)
             + metrics.paragraphs as f64 * 85.0
             + structural_bonus
@@ -435,22 +453,15 @@ fn select_content_node(
         }
     }
 
-    let body_id = order.iter().copied().find(|&id| dom.node(id).tag == "body");
     let page_chars = body_id
         .map(|id| stats[id as usize].chars)
         .unwrap_or_else(|| stats[dom.root as usize].chars);
 
     if let (Some((best_id, _)), Some(body_id)) = (best, body_id) {
         let body_stats = stats[body_id as usize];
-        let region = order
-            .iter()
-            .copied()
-            .filter(|&id| {
-                let node = dom.node(id);
-                stats[id as usize].chars * 5 >= body_stats.chars * 2
-                    && (node.tag == "main" || dom.attr(id, "role") == Some("main"))
-                    && !eff_excluded[id as usize]
-            })
+        let region = main_candidates
+            .into_iter()
+            .filter(|&id| stats[id as usize].chars * 5 >= body_stats.chars * 2)
             .max_by_key(|&id| stats[id as usize].chars)
             .unwrap_or(body_id);
         let best_chars = stats[best_id as usize].chars;
@@ -467,6 +478,7 @@ fn select_content_node(
             return ContentSelection {
                 root: Some(region),
                 stats: build_stats(page_chars, region_chars, true),
+                node_stats: stats,
             };
         }
 
@@ -479,6 +491,7 @@ fn select_content_node(
                 return ContentSelection {
                     root: Some(region),
                     stats: build_stats(page_chars, region_chars, true),
+                    node_stats: stats,
                 };
             }
         }
@@ -491,7 +504,41 @@ fn select_content_node(
     ContentSelection {
         root: chosen,
         stats: build_stats(page_chars, extracted_chars, false),
+        node_stats: stats,
     }
+}
+
+#[inline]
+fn has_content_token(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let tok = &bytes[start..i];
+        let matched = match (tok.len(), tok[0] | 0x20) {
+            (4, b'p') => tok.eq_ignore_ascii_case(b"post"),
+            (4, b'm') => tok.eq_ignore_ascii_case(b"main"),
+            (4, b'b') => tok.eq_ignore_ascii_case(b"body"),
+            (5, b'e') => tok.eq_ignore_ascii_case(b"entry"),
+            (5, b's') => tok.eq_ignore_ascii_case(b"story"),
+            (7, b'a') => tok.eq_ignore_ascii_case(b"article"),
+            (7, b'c') => tok.eq_ignore_ascii_case(b"content"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_headings_and_paragraphs(
@@ -527,11 +574,15 @@ fn collect_headings_and_paragraphs(
             if !scratch_text.is_empty() {
                 headings.push(scratch_text.clone());
             }
+            continue;
         }
         if is_para && !in_para {
             sanitize::visible_text_into(dom, excluded, id, &mut scratch_text, &mut scratch_stack);
             if !scratch_text.is_empty() {
                 paragraphs.push(scratch_text.clone());
+            }
+            if tag == "p" {
+                continue;
             }
         }
 

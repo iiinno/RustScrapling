@@ -238,16 +238,12 @@ pub(crate) fn non_whitespace_chars(s: &str) -> usize {
 /// (`<script type="application/json" data-target="react-app.embeddedData">`),
 /// returning the joined source text and optional language hint (#213).
 /// Bounded by [`MAX_STRUCTURED_BLOB_BYTES`] so oversized scripts are skipped.
-pub(crate) fn extract_github_blob_code_with_order(
+pub(crate) fn extract_github_blob_code_with_scripts(
     dom: &Dom,
-    order: &[rustscrapling_dom::NodeId],
+    script_ids: &[rustscrapling_dom::NodeId],
     page_url: Option<&str>,
 ) -> Option<(String, String)> {
-    for &id in order {
-        let node = dom.node(id);
-        if node.tag.as_ref() != "script" {
-            continue;
-        }
+    for &id in script_ids {
         let target = dom.attr(id, "data-target").unwrap_or_default().trim();
         if target != "react-app.embeddedData" {
             continue;

@@ -2,7 +2,8 @@
 
 HTML article extraction for RustScrapling (Plan.md sections 3, 6.1, 6.2).
 
-The crate reuses `rustscrapling-dom` and converts selected HTML with `htmd`.
+The crate reuses `rustscrapling-dom` and converts selected DOM subtrees directly
+to Markdown in a single iterative pass.
 It chooses a likely article/main/content subtree using visible body text,
 meaningful paragraph counts and hyperlink density. A single bottom-up pass
 computes those scores. The same exclusion rules apply to Markdown, plain
@@ -51,8 +52,8 @@ The crate cannot evaluate external stylesheets or JavaScript-driven visibility;
 sites that depend on those require browser-side rendering or computed-style
 filtering before extraction.
 
-`htmd` is provided under Apache-2.0; this crate contains no copied upstream
-Scrapling implementation. The crate's own license is BSD-3-Clause.
+This crate contains no copied upstream Scrapling implementation. The crate's own
+license is BSD-3-Clause.
 
 Tests under `tests/` use three deterministic, hand-authored HTML fixtures for
 article selection, metadata, markup safety, table/code fidelity and ranking.

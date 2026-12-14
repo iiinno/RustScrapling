@@ -4,36 +4,58 @@
 use rustscrapling_dom::{Dom, NodeId, NodeKind};
 use url::Url;
 
-const BLOCK_TAGS: &[&str] = &[
-    "address",
-    "article",
-    "blockquote",
-    "br",
-    "dd",
-    "div",
-    "dl",
-    "dt",
-    "figcaption",
-    "figure",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "li",
-    "main",
-    "ol",
-    "p",
-    "pre",
-    "section",
-    "table",
-    "td",
-    "th",
-    "tr",
-    "ul",
-];
+#[inline]
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "blockquote"
+            | "br"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "figcaption"
+            | "figure"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "hr"
+            | "li"
+            | "main"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "td"
+            | "th"
+            | "tr"
+            | "ul"
+    )
+}
+
+/// Precomputed document traversal metadata shared across extraction passes.
+pub(crate) struct DomScan {
+    pub(crate) order: Vec<NodeId>,
+    pub(crate) order_index: Vec<usize>,
+    pub(crate) eff_excluded: Vec<bool>,
+    pub(crate) script_ids: Vec<NodeId>,
+}
+
+/// Per-node text statistics computed once during content selection and reused by
+/// unmarked-chrome filtering.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NodeTextStats {
+    pub(crate) chars: usize,
+    pub(crate) link_chars: usize,
+    pub(crate) paragraphs: usize,
+    pub(crate) subtree_end: usize,
+}
 
 /// Which nodes are left out of extracted content, decided once per document.
 ///
@@ -43,11 +65,12 @@ const BLOCK_TAGS: &[&str] = &[
 /// check: that rescan made large pages quadratic.
 pub(crate) struct Exclusions(Vec<bool>);
 
-/// Summary of unmarked chrome blocks stripped by [`Exclusions::filter_unmarked_chrome`].
+/// Summary of unmarked chrome blocks stripped by [`Exclusions::filter_unmarked_chrome_with_scan`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RemovedChromeSummary {
     pub(crate) removed_blocks: usize,
     pub(crate) reasons: Vec<String>,
+    pub(crate) remaining_visible_chars: usize,
 }
 
 /// Minimum non-whitespace characters required to recover a page whose only
@@ -62,13 +85,35 @@ const STANDALONE_NAV_TOC_MIN_CHARS: usize = 1_500;
 
 impl Exclusions {
     pub(crate) fn new(dom: &Dom) -> Self {
-        Self::new_with_order(dom).0
+        Self::new_with_scan(dom).0
     }
 
-    pub(crate) fn new_with_order(dom: &Dom) -> (Self, Vec<NodeId>) {
+    pub(crate) fn new_with_scan(dom: &Dom) -> (Self, DomScan) {
         let order = dom.descendants_or_self(dom.root);
         let excl = Self::build_with_order(dom, &order, true);
-        (excl, order)
+        let n_nodes = dom.nodes.len();
+        let mut order_index = vec![0usize; n_nodes];
+        let mut eff_excluded = vec![false; n_nodes];
+        let mut script_ids = Vec::with_capacity(8);
+        for (idx, &id) in order.iter().enumerate() {
+            let u = id as usize;
+            order_index[u] = idx;
+            let parent_excl = dom.parent(id).is_some_and(|p| eff_excluded[p as usize]);
+            eff_excluded[u] = excl.0[u] || parent_excl;
+            let node = dom.node(id);
+            if node.kind == NodeKind::Element && node.tag.as_ref() == "script" {
+                script_ids.push(id);
+            }
+        }
+        (
+            excl,
+            DomScan {
+                order,
+                order_index,
+                eff_excluded,
+                script_ids,
+            },
+        )
     }
 
     fn build(dom: &Dom, exclude_toc: bool) -> Self {
@@ -77,17 +122,23 @@ impl Exclusions {
     }
 
     fn build_with_order(dom: &Dom, order: &[NodeId], exclude_toc: bool) -> Self {
-        let mut wraps = vec![false; dom.nodes.len()];
+        let n_nodes = dom.nodes.len();
+        let mut wraps = vec![false; n_nodes];
+        let mut excl = vec![false; n_nodes];
         for &id in order.iter().rev() {
-            let own = matches!(dom.node(id).tag.as_ref(), "article" | "main")
-                || dom.attr(id, "role") == Some("main");
-            wraps[id as usize] = own || dom.children(id).iter().any(|&child| wraps[child as usize]);
+            let u = id as usize;
+            let node = dom.node(id);
+            let mut own = false;
+            if node.kind == NodeKind::Element {
+                let tag = node.tag.as_ref();
+                own = matches!(tag, "article" | "main")
+                    || (!node.attrs.is_empty() && dom.attr(id, "role") == Some("main"));
+            }
+            let w = own || dom.children(id).iter().any(|&child| wraps[child as usize]);
+            wraps[u] = w;
+            excl[u] = excluded(dom, id, w, exclude_toc);
         }
-        Self(
-            (0..dom.nodes.len())
-                .map(|index| excluded(dom, index as NodeId, wraps[index], exclude_toc))
-                .collect(),
-        )
+        Self(excl)
     }
 
     pub(crate) fn contains(&self, id: NodeId) -> bool {
@@ -100,46 +151,38 @@ impl Exclusions {
     ///
     /// Biased toward preserving prose: blocks with substantial prose or without
     /// corroborating chrome signals are always kept.
-    pub(crate) fn filter_unmarked_chrome(
+    pub(crate) fn filter_unmarked_chrome_with_scan(
         &mut self,
         dom: &Dom,
         root: NodeId,
+        scan: &DomScan,
+        node_stats: &[NodeTextStats],
     ) -> RemovedChromeSummary {
         #[derive(Clone, Copy, Default)]
-        struct SubtreeMetrics {
-            visible_chars: usize,
-            link_chars: usize,
-            link_count: usize,
-            has_protected_tag: bool,
-            has_form_control: bool,
-            long_prose_paragraphs: usize,
-            is_prose_p: bool,
-            subtree_end: usize,
+        struct ChromeMeta {
+            link_count: u32,
+            long_prose_paragraphs: u32,
+            flags: u8, // bit 0: has_protected_tag, bit 1: has_form_control, bit 2: is_prose_p
         }
+        const FLAG_PROTECTED: u8 = 1 << 0;
+        const FLAG_FORM: u8 = 1 << 1;
+        const FLAG_PROSE_P: u8 = 1 << 2;
 
-        let order = dom.descendants_or_self(root);
+        let root_start = scan.order_index[root as usize];
+        let root_end = node_stats[root as usize].subtree_end;
+        let sub_order = &scan.order[root_start..=root_end];
+        let root_visible_chars = node_stats[root as usize].chars;
         let n_nodes = dom.nodes.len();
-        let mut order_index = vec![0usize; n_nodes];
-        let mut eff_excluded = vec![false; n_nodes];
-        for (idx, &id) in order.iter().enumerate() {
-            order_index[id as usize] = idx;
-            let parent_excl = if id == root {
-                false
-            } else {
-                dom.parent(id).is_some_and(|p| eff_excluded[p as usize])
-            };
-            eff_excluded[id as usize] = self.contains(id) || parent_excl;
-        }
 
         let mut scratch_text = String::with_capacity(256);
         let mut scratch_stack = Vec::with_capacity(32);
-        let mut metrics = vec![SubtreeMetrics::default(); n_nodes];
-        for &id in order.iter().rev() {
+        let mut node_stack = Vec::with_capacity(32);
+        let mut meta = vec![ChromeMeta::default(); n_nodes];
+
+        for &id in sub_order.iter().rev() {
             let node = dom.node(id);
-            let mut cur = SubtreeMetrics {
-                subtree_end: order_index[id as usize],
-                ..SubtreeMetrics::default()
-            };
+            let mut cur = ChromeMeta::default();
+            let is_excluded = self.0[id as usize];
 
             if node.kind == NodeKind::Element {
                 let tag = node.tag.as_ref();
@@ -149,50 +192,40 @@ impl Exclusions {
                             .attr(id, "type")
                             .is_none_or(|t| !t.eq_ignore_ascii_case("hidden")))
                 {
-                    cur.has_form_control = true;
+                    cur.flags |= FLAG_FORM;
                 }
-            }
-
-            let is_excluded = self.contains(id);
-            if !is_excluded && node.kind == NodeKind::Text {
-                cur.visible_chars = crate::structured::non_whitespace_chars(&node.data);
-            }
-
-            if !is_excluded && node.kind == NodeKind::Element {
-                let tag = node.tag.as_ref();
-                if matches!(
-                    tag,
-                    "article" | "main" | "h1" | "pre" | "table" | "blockquote"
-                ) || dom.attr(id, "role") == Some("main")
+                if !is_excluded
+                    && (matches!(
+                        tag,
+                        "article" | "main" | "h1" | "pre" | "table" | "blockquote"
+                    ) || (!node.attrs.is_empty() && dom.attr(id, "role") == Some("main")))
                 {
-                    cur.has_protected_tag = true;
+                    cur.flags |= FLAG_PROTECTED;
                 }
             }
 
             for &child in dom.children(id) {
-                let child_m = metrics[child as usize];
-                cur.subtree_end = cur.subtree_end.max(child_m.subtree_end);
-                cur.has_form_control |= child_m.has_form_control;
+                let cm = meta[child as usize];
+                cur.flags |= cm.flags & FLAG_FORM;
                 if !is_excluded {
-                    cur.visible_chars += child_m.visible_chars;
-                    cur.link_chars += child_m.link_chars;
-                    cur.link_count += child_m.link_count;
-                    cur.has_protected_tag |= child_m.has_protected_tag;
-                    cur.long_prose_paragraphs += child_m.long_prose_paragraphs;
+                    cur.link_count += cm.link_count;
+                    cur.flags |= cm.flags & FLAG_PROTECTED;
+                    cur.long_prose_paragraphs += cm.long_prose_paragraphs;
                 }
             }
 
             if !is_excluded && node.kind == NodeKind::Element {
-                if node.tag == "a" {
-                    cur.link_chars = cur.visible_chars;
+                let tag = node.tag.as_ref();
+                if tag == "a" {
                     cur.link_count += 1;
-                } else if node.tag == "p" {
-                    let non_link = cur.visible_chars.saturating_sub(cur.link_chars);
-                    let density = cur.link_chars as f64 / cur.visible_chars.max(1) as f64;
-                    if non_link >= 80 && density < 0.35 && !cur.has_form_control {
+                } else if tag == "p" {
+                    let st = node_stats[id as usize];
+                    let non_link = st.chars.saturating_sub(st.link_chars);
+                    let density = st.link_chars as f64 / st.chars.max(1) as f64;
+                    if non_link >= 80 && density < 0.35 && (cur.flags & FLAG_FORM == 0) {
                         visible_text_into(dom, self, id, &mut scratch_text, &mut scratch_stack);
                         if boilerplate_flags(&scratch_text) == 0 {
-                            cur.is_prose_p = true;
+                            cur.flags |= FLAG_PROSE_P;
                             if non_link >= 120 {
                                 cur.long_prose_paragraphs += 1;
                             }
@@ -201,7 +234,7 @@ impl Exclusions {
                 }
             }
 
-            metrics[id as usize] = cur;
+            meta[id as usize] = cur;
         }
 
         // Locate main-prose boundaries inside `root` so peripheral blocks
@@ -209,12 +242,13 @@ impl Exclusions {
         // positional signal without misclassifying wrappers that contain prose.
         let mut first_prose_idx: Option<usize> = None;
         let mut last_prose_idx: Option<usize> = None;
-        for (idx, &id) in order.iter().enumerate() {
-            if !eff_excluded[id as usize] && metrics[id as usize].is_prose_p {
+        for (offset, &id) in sub_order.iter().enumerate() {
+            if !scan.eff_excluded[id as usize] && (meta[id as usize].flags & FLAG_PROSE_P != 0) {
+                let global_idx = root_start + offset;
                 if first_prose_idx.is_none() {
-                    first_prose_idx = Some(idx);
+                    first_prose_idx = Some(global_idx);
                 }
-                last_prose_idx = Some(idx);
+                last_prose_idx = Some(global_idx);
             }
         }
 
@@ -225,11 +259,12 @@ impl Exclusions {
         let mut candidates: Vec<(NodeId, String)> = Vec::new();
         let mut candidate_chars = 0usize;
         let mut covered_until: Option<usize> = None;
-        for (idx, &id) in order.iter().enumerate() {
-            if id == root || eff_excluded[id as usize] {
+        for (offset, &id) in sub_order.iter().enumerate() {
+            let global_idx = root_start + offset;
+            if id == root || scan.eff_excluded[id as usize] {
                 continue;
             }
-            if covered_until.is_some_and(|end| idx <= end) {
+            if covered_until.is_some_and(|end| global_idx <= end) {
                 continue;
             }
             let node = dom.node(id);
@@ -241,39 +276,60 @@ impl Exclusions {
                 continue;
             }
 
-            let m = metrics[id as usize];
-            if m.has_protected_tag {
+            let cm = meta[id as usize];
+            if cm.flags & FLAG_PROTECTED != 0 {
                 continue;
             }
-            if m.visible_chars == 0 && !m.has_form_control {
+            let st = node_stats[id as usize];
+            let has_form_control = cm.flags & FLAG_FORM != 0;
+            if st.chars == 0 && !has_form_control {
                 continue;
             }
 
-            let non_link_chars = m.visible_chars.saturating_sub(m.link_chars);
+            let non_link_chars = st.chars.saturating_sub(st.link_chars);
             // Hard conservative prose guards: never drop real article prose or
             // containers holding a substantial prose paragraph.
             if tag == "p" {
-                if non_link_chars > 140 && !m.has_form_control {
+                if non_link_chars > 140 && !has_form_control {
                     continue;
                 }
-            } else if non_link_chars > 350 || m.long_prose_paragraphs >= 1 {
+            } else if non_link_chars > 350 || cm.long_prose_paragraphs >= 1 {
                 continue;
             }
 
-            block_text_with_controls_into(dom, self, id, &mut scratch_text, &mut scratch_stack);
+            if has_form_control {
+                block_text_with_controls_into(
+                    dom,
+                    self,
+                    id,
+                    &mut scratch_text,
+                    &mut scratch_stack,
+                    &mut node_stack,
+                );
+            } else {
+                visible_text_into(dom, self, id, &mut scratch_text, &mut scratch_stack);
+            }
             let bp_flags = boilerplate_flags(&scratch_text);
-            let has_cta_link =
-                block_has_cta_link(dom, self, id, &mut scratch_text, &mut scratch_stack);
 
             // Require an explicit chrome cue (boilerplate keyword or embedded
             // form/button control) so plain link lists / feeds are never dropped.
-            if bp_flags == 0 && !(m.has_form_control && non_link_chars <= 160) {
+            if bp_flags == 0 && !(has_form_control && non_link_chars <= 160) {
                 continue;
             }
 
-            let density = m.link_chars as f64 / m.visible_chars.max(1) as f64;
-            let is_before_prose = first_prose_idx.is_some_and(|first| m.subtree_end < first);
-            let is_after_prose = last_prose_idx.is_some_and(|last| idx > last);
+            let has_cta_link = cm.link_count > 0
+                && block_has_cta_link(
+                    dom,
+                    self,
+                    id,
+                    &mut scratch_text,
+                    &mut scratch_stack,
+                    &mut node_stack,
+                );
+
+            let density = st.link_chars as f64 / st.chars.max(1) as f64;
+            let is_before_prose = first_prose_idx.is_some_and(|first| st.subtree_end < first);
+            let is_after_prose = last_prose_idx.is_some_and(|last| global_idx > last);
 
             let mut score: i32 = 0;
             let mut reasons: Vec<&'static str> = Vec::new();
@@ -282,7 +338,7 @@ impl Exclusions {
                 score += 2;
                 push_boilerplate_reasons(bp_flags, &mut reasons);
             }
-            if m.has_form_control {
+            if has_form_control {
                 score += 3;
                 reasons.push("form_control");
             }
@@ -290,13 +346,13 @@ impl Exclusions {
                 score += 2;
                 reasons.push("cta_link");
             }
-            if (density >= 0.55 && m.link_count >= 2) || (density >= 0.70 && m.link_count >= 1) {
+            if (density >= 0.55 && cm.link_count >= 2) || (density >= 0.70 && cm.link_count >= 1) {
                 score += 2;
                 reasons.push("high_link_density");
-            } else if density >= 0.35 && m.link_count >= 2 {
+            } else if density >= 0.35 && cm.link_count >= 2 {
                 score += 1;
                 reasons.push("elevated_link_density");
-            } else if tag == "p" && density < 0.20 && !m.has_form_control {
+            } else if tag == "p" && density < 0.20 && !has_form_control {
                 score -= 1;
             }
 
@@ -316,17 +372,25 @@ impl Exclusions {
             }
 
             if score >= 4 {
-                candidate_chars += m.visible_chars;
-                covered_until = Some(m.subtree_end);
+                candidate_chars += st.chars;
+                covered_until = Some(st.subtree_end);
                 candidates.push((id, format!("{tag}: {} (score={score})", reasons.join(", "))));
             }
         }
 
-        let root_m = metrics[root as usize];
-        if root_m.long_prose_paragraphs == 0 && candidate_chars * 2 >= root_m.visible_chars {
-            return RemovedChromeSummary::default();
+        let root_meta = meta[root as usize];
+        if root_meta.long_prose_paragraphs == 0 && candidate_chars * 2 >= root_visible_chars {
+            return RemovedChromeSummary {
+                removed_blocks: 0,
+                reasons: Vec::new(),
+                remaining_visible_chars: root_visible_chars,
+            };
         }
-        let mut summary = RemovedChromeSummary::default();
+        let mut summary = RemovedChromeSummary {
+            removed_blocks: 0,
+            reasons: Vec::with_capacity(candidates.len()),
+            remaining_visible_chars: root_visible_chars.saturating_sub(candidate_chars),
+        };
         for (id, reason) in candidates {
             self.0[id as usize] = true;
             summary.removed_blocks += 1;
@@ -405,60 +469,119 @@ const BP_NEWSLETTER: u8 = 1 << 1;
 const BP_RELATED: u8 = 1 << 2;
 const BP_SHARE: u8 = 1 << 3;
 
-fn contains_ascii_phrase_icase(haystack: &str, phrase_lower: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = phrase_lower.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if hb.len() < nb.len() {
-        return false;
-    }
-    let mut start = 0;
-    while start + nb.len() <= hb.len() {
-        if hb[start..start + nb.len()].eq_ignore_ascii_case(nb) {
-            let before_ok = haystack[..start]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !c.is_ascii_alphanumeric());
-            let after_idx = start + nb.len();
-            let after_ok = haystack[after_idx..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_ascii_alphanumeric());
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-        // Advance to next UTF-8 char boundary
-        let ch_len = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        start += ch_len;
-    }
-    false
+#[inline]
+fn match_ascii_word_at(bytes: &[u8], i: usize, needle_lower: &[u8]) -> bool {
+    let end = i + needle_lower.len();
+    end <= bytes.len()
+        && bytes[i..end].eq_ignore_ascii_case(needle_lower)
+        && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
 }
 
 fn boilerplate_flags(text: &str) -> u8 {
+    const ALL_FLAGS: u8 = BP_DONATION | BP_NEWSLETTER | BP_RELATED | BP_SHARE;
+    let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut flags = 0u8;
-    if contains_ascii_phrase_icase(text, "donate")
-        || contains_ascii_phrase_icase(text, "donation")
-        || text.contains("ご寄付")
-        || text.contains("寄付")
-    {
-        flags |= BP_DONATION;
-    }
-    if contains_ascii_phrase_icase(text, "subscribe")
-        || contains_ascii_phrase_icase(text, "newsletter")
-        || contains_ascii_phrase_icase(text, "sign up")
-        || text.contains("ニュースレター")
-        || text.contains("登録")
-    {
-        flags |= BP_NEWSLETTER;
-    }
-    if contains_ascii_phrase_icase(text, "related articles") || text.contains("関連記事") {
-        flags |= BP_RELATED;
-    }
-    if contains_ascii_phrase_icase(text, "share this") || text.contains("共有") {
-        flags |= BP_SHARE;
+    let mut prev_alnum = false;
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if !prev_alnum {
+                match b | 0x20 {
+                    b'd' if flags & BP_DONATION == 0 => {
+                        if match_ascii_word_at(bytes, i, b"donate")
+                            || match_ascii_word_at(bytes, i, b"donation")
+                        {
+                            flags |= BP_DONATION;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                    }
+                    b's' => {
+                        if flags & BP_NEWSLETTER == 0
+                            && (match_ascii_word_at(bytes, i, b"subscribe")
+                                || match_ascii_word_at(bytes, i, b"sign up"))
+                        {
+                            flags |= BP_NEWSLETTER;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                        if flags & BP_SHARE == 0 && match_ascii_word_at(bytes, i, b"share this") {
+                            flags |= BP_SHARE;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                    }
+                    b'n' if flags & BP_NEWSLETTER == 0 => {
+                        if match_ascii_word_at(bytes, i, b"newsletter") {
+                            flags |= BP_NEWSLETTER;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                    }
+                    b'r' if flags & BP_RELATED == 0
+                        && match_ascii_word_at(bytes, i, b"related articles") =>
+                    {
+                        flags |= BP_RELATED;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            prev_alnum = b.is_ascii_alphanumeric();
+            i += 1;
+        } else {
+            prev_alnum = false;
+            let rest = &bytes[i..];
+            match b {
+                0xE5 => {
+                    if flags & BP_DONATION == 0 && rest.starts_with("寄付".as_bytes()) {
+                        flags |= BP_DONATION;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    } else if flags & BP_SHARE == 0 && rest.starts_with("共有".as_bytes()) {
+                        flags |= BP_SHARE;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    }
+                }
+                0xE3 => {
+                    if flags & BP_NEWSLETTER == 0 && rest.starts_with("ニュースレター".as_bytes())
+                    {
+                        flags |= BP_NEWSLETTER;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    }
+                }
+                0xE7 => {
+                    if flags & BP_NEWSLETTER == 0 && rest.starts_with("登録".as_bytes()) {
+                        flags |= BP_NEWSLETTER;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    }
+                }
+                0xE9 if flags & BP_RELATED == 0 && rest.starts_with("関連記事".as_bytes()) => {
+                    flags |= BP_RELATED;
+                    if flags == ALL_FLAGS {
+                        return flags;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
     }
     flags
 }
@@ -486,28 +609,104 @@ fn block_text_with_controls_into(
     id: NodeId,
     out: &mut String,
     stack: &mut Vec<TextFrame>,
+    node_stack: &mut Vec<NodeId>,
 ) {
     visible_text_into(dom, excluded, id, out, stack);
-    for desc in dom.descendants_or_self(id) {
+    node_stack.clear();
+    node_stack.push(id);
+    while let Some(desc) = node_stack.pop() {
         let node = dom.node(desc);
-        if node.kind != NodeKind::Element {
-            continue;
+        if node.kind == NodeKind::Element {
+            let tag = node.tag.as_ref();
+            if tag == "button" {
+                let btn_mark = node_stack.len();
+                for &child in dom.children(desc).iter().rev() {
+                    node_stack.push(child);
+                }
+                while node_stack.len() > btn_mark {
+                    let c = node_stack.pop().unwrap();
+                    let cnode = dom.node(c);
+                    if cnode.kind == NodeKind::Text {
+                        push_normalized_ws(&cnode.data, out);
+                    } else if cnode.kind == NodeKind::Element {
+                        for &gc in dom.children(c).iter().rev() {
+                            node_stack.push(gc);
+                        }
+                    }
+                }
+                continue;
+            } else if tag == "input" {
+                for (name, val) in &node.attrs {
+                    if matches!(name.as_ref(), "placeholder" | "value" | "aria-label") {
+                        push_normalized_ws(val, out);
+                    }
+                }
+                continue;
+            }
         }
-        if node.tag == "button" {
-            for child in dom.descendants_or_self(desc) {
-                let cnode = dom.node(child);
-                if cnode.kind == NodeKind::Text {
-                    push_normalized_ws(&cnode.data, out);
-                }
-            }
-        } else if node.tag == "input" {
-            for attr in ["placeholder", "value", "aria-label"] {
-                if let Some(val) = dom.attr(desc, attr) {
-                    push_normalized_ws(val, out);
-                }
-            }
+        for &child in dom.children(desc).iter().rev() {
+            node_stack.push(child);
         }
     }
+}
+
+fn has_cta_keyword(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut prev_alnum = false;
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if !prev_alnum {
+                let matched = match b | 0x20 {
+                    b'd' => {
+                        match_ascii_word_at(bytes, i, b"donate")
+                            || match_ascii_word_at(bytes, i, b"donation")
+                    }
+                    b's' => {
+                        match_ascii_word_at(bytes, i, b"subscribe")
+                            || match_ascii_word_at(bytes, i, b"sign up")
+                            || match_ascii_word_at(bytes, i, b"signup")
+                            || match_ascii_word_at(bytes, i, b"share")
+                            || match_ascii_word_at(bytes, i, b"sharer")
+                    }
+                    b'n' => match_ascii_word_at(bytes, i, b"newsletter"),
+                    b'r' => match_ascii_word_at(bytes, i, b"register"),
+                    b't' => match_ascii_word_at(bytes, i, b"tweet"),
+                    _ => false,
+                };
+                if matched {
+                    return true;
+                }
+            }
+            prev_alnum = b.is_ascii_alphanumeric();
+        } else {
+            prev_alnum = false;
+            let rest = &bytes[i..];
+            match b {
+                0xE5 => {
+                    if rest.starts_with("寄付".as_bytes()) || rest.starts_with("共有".as_bytes())
+                    {
+                        return true;
+                    }
+                }
+                0xE3 => {
+                    if rest.starts_with("ニュースレター".as_bytes())
+                        || rest.starts_with("シェア".as_bytes())
+                    {
+                        return true;
+                    }
+                }
+                0xE7 if rest.starts_with("登録".as_bytes()) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn block_has_cta_link(
@@ -516,38 +715,30 @@ fn block_has_cta_link(
     id: NodeId,
     scratch: &mut String,
     stack: &mut Vec<TextFrame>,
+    node_stack: &mut Vec<NodeId>,
 ) -> bool {
-    const ASCII_CTA: &[&str] = &[
-        "donate",
-        "donation",
-        "subscribe",
-        "newsletter",
-        "sign up",
-        "signup",
-        "register",
-        "share",
-        "sharer",
-        "tweet",
-    ];
-    const JP_CTA: &[&str] = &["ご寄付", "寄付", "ニュースレター", "登録", "共有", "シェア"];
-
-    for desc in dom.descendants_or_self(id) {
+    node_stack.clear();
+    node_stack.push(id);
+    while let Some(desc) = node_stack.pop() {
         if excluded.contains(desc) {
             continue;
         }
-        if dom.node(desc).tag != "a" {
-            continue;
-        }
-        visible_text_into(dom, excluded, desc, scratch, stack);
-        let href = dom.attr(desc, "href").unwrap_or_default();
-
-        if ASCII_CTA.iter().any(|kw| {
-            contains_ascii_phrase_icase(scratch, kw) || contains_ascii_phrase_icase(href, kw)
-        }) || JP_CTA
-            .iter()
-            .any(|kw| scratch.contains(kw) || href.contains(kw))
-        {
-            return true;
+        let node = dom.node(desc);
+        if node.kind == NodeKind::Element {
+            if node.tag.as_ref() == "a" {
+                visible_text_into(dom, excluded, desc, scratch, stack);
+                if has_cta_keyword(scratch) {
+                    return true;
+                }
+                if let Some(href) = dom.attr(desc, "href") {
+                    if has_cta_keyword(href) {
+                        return true;
+                    }
+                }
+            }
+            for &child in dom.children(desc).iter().rev() {
+                node_stack.push(child);
+            }
         }
     }
     false
@@ -555,27 +746,45 @@ fn block_has_cta_link(
 
 fn is_hidden_element(dom: &Dom, id: NodeId) -> bool {
     let node = dom.node(id);
-    if dom.attr(id, "hidden").is_some() || dom.attr(id, "inert").is_some() {
-        return true;
+    let is_details = node.tag.as_ref() == "details";
+    if node.attrs.is_empty() {
+        return is_details;
     }
-    // Closed <details> bodies are not visible to the reader. Dropping them
-    // also avoids carrying instructions hidden behind collapsed UI
-    // (docs/DECISIONS.md D-018).
-    if node.tag == "details" && dom.attr(id, "open").is_none() {
-        return true;
-    }
-    if dom
-        .attr(id, "aria-hidden")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        return true;
-    }
-    if let Some(style) = dom.attr(id, "style") {
-        if inline_style_excludes(style) {
-            return true;
+    let mut has_open = false;
+    for (name, value) in &node.attrs {
+        match name.as_ref() {
+            "hidden" | "inert" => return true,
+            "open" => has_open = true,
+            "aria-hidden" => {
+                if value.eq_ignore_ascii_case("true") {
+                    return true;
+                }
+            }
+            "style" if inline_style_excludes(value) => {
+                return true;
+            }
+            _ => {}
         }
     }
-    false
+    is_details && !has_open
+}
+
+#[inline]
+fn is_excluded_role(role: &str) -> bool {
+    let b = role.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    match (b.len(), b[0] | 0x20) {
+        (6, b'b') => b.eq_ignore_ascii_case(b"banner"),
+        (6, b's') => b.eq_ignore_ascii_case(b"search"),
+        (6, b'd') => b.eq_ignore_ascii_case(b"dialog"),
+        (10, b'n') => b.eq_ignore_ascii_case(b"navigation"),
+        (11, b'c') => b.eq_ignore_ascii_case(b"contentinfo"),
+        (11, b'a') => b.eq_ignore_ascii_case(b"alertdialog"),
+        (13, b'c') => b.eq_ignore_ascii_case(b"complementary"),
+        _ => false,
+    }
 }
 
 /// `wraps_main` says whether the node is or contains an `<article>`, a
@@ -586,8 +795,9 @@ fn excluded(dom: &Dom, id: NodeId, wraps_main: bool, exclude_toc: bool) -> bool 
     if node.kind != NodeKind::Element {
         return false;
     }
+    let tag = node.tag.as_ref();
     if matches!(
-        node.tag.as_ref(),
+        tag,
         "head"
             | "script"
             | "style"
@@ -620,80 +830,131 @@ fn excluded(dom: &Dom, id: NodeId, wraps_main: bool, exclude_toc: bool) -> bool 
     // An <aside> is chrome unless it wraps an <article> or <main>: kernel.org
     // publishes its release table in <aside><article>, so dropping every
     // <aside> would lose the page (docs/DECISIONS.md D-018).
-    if node.tag == "aside" && !wraps_main {
+    if tag == "aside" && !wraps_main {
         return true;
     }
-    if is_hidden_element(dom, id) {
-        return true;
+    let is_details = tag == "details";
+    if node.attrs.is_empty() {
+        return is_details;
     }
-    if dom.attr(id, "role").is_some_and(|role| {
-        role.eq_ignore_ascii_case("navigation")
-            || role.eq_ignore_ascii_case("banner")
-            || role.eq_ignore_ascii_case("contentinfo")
-            || role.eq_ignore_ascii_case("complementary")
-            || role.eq_ignore_ascii_case("search")
-            || role.eq_ignore_ascii_case("dialog")
-            || role.eq_ignore_ascii_case("alertdialog")
-    }) {
-        return true;
+    let mut has_open = false;
+    for (name, value) in &node.attrs {
+        match name.as_ref() {
+            "hidden" | "inert" => return true,
+            "open" => has_open = true,
+            "aria-hidden" => {
+                if value.eq_ignore_ascii_case("true") {
+                    return true;
+                }
+            }
+            "style" => {
+                if inline_style_excludes(value) {
+                    return true;
+                }
+            }
+            "role" => {
+                if is_excluded_role(value) {
+                    return true;
+                }
+            }
+            // Class and id words are a guess; an element that wraps the page's
+            // <article> or <main> is the layout around the content, not chrome.
+            // Tailwind names its grid templates after their columns
+            // (`lg:grid-cols-sidebar-content` on react.dev), and pages wrap the
+            // article in `with-sidebar` containers.
+            "id" if !wraps_main => {
+                if has_chrome_word(value, exclude_toc) {
+                    return true;
+                }
+            }
+            "class" if !wraps_main && has_chrome_class(value, exclude_toc) => {
+                return true;
+            }
+            _ => {}
+        }
     }
-    // Class and id words are a guess; an element that wraps the page's
-    // <article> or <main> is the layout around the content, not chrome.
-    // Tailwind names its grid templates after their columns
-    // (`lg:grid-cols-sidebar-content` on react.dev), and pages wrap the
-    // article in `with-sidebar` containers.
-    chrome_names(dom, id, exclude_toc) && !wraps_main
+    is_details && !has_open
 }
 
-/// Class or id parts that mark site chrome. Every hyphen/underscore separated
-/// part is matched, so `current-events-sidebar` and `sidebar-section__data`
-/// count; see docs/DECISIONS.md D-018.
-const CHROME_WORDS: &[&str] = &[
-    "sidebar",
-    "navigation",
-    "ads",
-    "advertisement",
-    "advertising",
-    "adslot",
-    "cookie",
-    "newsletter",
-    "paywall",
-    "popover",
-    "modal",
-    "promoted",
-    "sponsored",
-    "breadcrumb",
-    "breadcrumbs",
-    "pagination",
-    "toolbar",
-    "sharebar",
-    "social",
-    "sharing",
-    "comments",
-    "comment",
-    "recommendations",
-    "subscribe",
-    "subscription",
-    "visually",
-    "sr",
-    "masthead",
-    "skip",
-    "toc",
-];
-
-/// Whole class names only. Matching these inside a longer name drops visible
-/// content: usgs.gov wraps data fields in `field--label--hidden`, where only
-/// the field label is hidden.
-const CHROME_CLASSES: &[&str] = &["hidden", "related"];
+#[inline]
+fn is_chrome_word(token: &[u8], exclude_toc: bool) -> bool {
+    if token.len() < 2 || token.len() > 15 {
+        return false;
+    }
+    match (token.len(), token[0] | 0x20) {
+        (2, b's') => token.eq_ignore_ascii_case(b"sr"),
+        (3, b'a') => token.eq_ignore_ascii_case(b"ads"),
+        (3, b't') => exclude_toc && token.eq_ignore_ascii_case(b"toc"),
+        (4, b's') => token.eq_ignore_ascii_case(b"skip"),
+        (5, b'm') => token.eq_ignore_ascii_case(b"modal"),
+        (6, b'a') => token.eq_ignore_ascii_case(b"adslot"),
+        (6, b'c') => token.eq_ignore_ascii_case(b"cookie"),
+        (6, b's') => token.eq_ignore_ascii_case(b"social"),
+        (7, b's') => {
+            token.eq_ignore_ascii_case(b"sidebar") || token.eq_ignore_ascii_case(b"sharing")
+        }
+        (7, b'p') => {
+            token.eq_ignore_ascii_case(b"popover") || token.eq_ignore_ascii_case(b"paywall")
+        }
+        (7, b't') => token.eq_ignore_ascii_case(b"toolbar"),
+        (7, b'c') => token.eq_ignore_ascii_case(b"comment"),
+        (8, b'p') => token.eq_ignore_ascii_case(b"promoted"),
+        (8, b's') => token.eq_ignore_ascii_case(b"sharebar"),
+        (8, b'c') => token.eq_ignore_ascii_case(b"comments"),
+        (8, b'v') => token.eq_ignore_ascii_case(b"visually"),
+        (8, b'm') => token.eq_ignore_ascii_case(b"masthead"),
+        (9, b's') => {
+            token.eq_ignore_ascii_case(b"sponsored") || token.eq_ignore_ascii_case(b"subscribe")
+        }
+        (10, b'n') => {
+            token.eq_ignore_ascii_case(b"navigation") || token.eq_ignore_ascii_case(b"newsletter")
+        }
+        (10, b'b') => token.eq_ignore_ascii_case(b"breadcrumb"),
+        (10, b'p') => token.eq_ignore_ascii_case(b"pagination"),
+        (11, b'a') => token.eq_ignore_ascii_case(b"advertising"),
+        (11, b'b') => token.eq_ignore_ascii_case(b"breadcrumbs"),
+        (12, b's') => token.eq_ignore_ascii_case(b"subscription"),
+        (13, b'a') => token.eq_ignore_ascii_case(b"advertisement"),
+        (15, b'r') => token.eq_ignore_ascii_case(b"recommendations"),
+        _ => false,
+    }
+}
 
 fn has_chrome_word(value: &str, exclude_toc: bool) -> bool {
-    value
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| {
-            CHROME_WORDS
-                .iter()
-                .any(|word| (exclude_toc || *word != "toc") && token.eq_ignore_ascii_case(word))
-        })
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if is_chrome_word(&bytes[start..i], exclude_toc) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whole class names only (`hidden`, `related`) plus hyphen/underscore-split
+/// chrome words. Matching `hidden` inside a longer name drops visible content:
+/// usgs.gov wraps data fields in `field--label--hidden`.
+fn has_chrome_class(value: &str, exclude_toc: bool) -> bool {
+    for name in value.split_whitespace() {
+        let b = name.as_bytes();
+        if (b.len() == 6 && b.eq_ignore_ascii_case(b"hidden"))
+            || (b.len() == 7 && b.eq_ignore_ascii_case(b"related"))
+            || has_chrome_word(name, exclude_toc)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn chrome_names(dom: &Dom, id: NodeId, exclude_toc: bool) -> bool {
@@ -703,14 +964,8 @@ fn chrome_names(dom: &Dom, id: NodeId, exclude_toc: bool) -> bool {
     {
         return true;
     }
-    dom.attr(id, "class").is_some_and(|value| {
-        value.split_whitespace().any(|name| {
-            CHROME_CLASSES
-                .iter()
-                .any(|word| name.eq_ignore_ascii_case(word))
-                || has_chrome_word(name, exclude_toc)
-        })
-    })
+    dom.attr(id, "class")
+        .is_some_and(|value| has_chrome_class(value, exclude_toc))
 }
 
 pub(crate) fn has_excluded_ancestor(
@@ -772,34 +1027,67 @@ pub(crate) fn visible_text_into(
                 }
                 let node = dom.node(cur);
                 if node.kind == NodeKind::Text {
-                    let mut chars = node.data.chars();
-                    let starts_ws = chars.next().is_some_and(char::is_whitespace);
-                    let ends_ws = node
-                        .data
-                        .chars()
-                        .next_back()
-                        .is_some_and(char::is_whitespace);
-                    if starts_ws && !out.is_empty() {
-                        need_space = true;
-                    }
-                    let mut pushed_any = false;
-                    for word in node.data.split_whitespace() {
-                        if need_space || pushed_any {
-                            out.push(' ');
+                    let s = node.data.as_str();
+                    if s.is_ascii() {
+                        let bytes = s.as_bytes();
+                        if bytes.is_empty() {
+                            continue;
                         }
-                        out.push_str(word);
-                        need_space = false;
-                        pushed_any = true;
-                    }
-                    if ends_ws && !out.is_empty() {
-                        need_space = true;
+                        let starts_ws = bytes[0].is_ascii_whitespace();
+                        let ends_ws = bytes[bytes.len() - 1].is_ascii_whitespace();
+                        if starts_ws && !out.is_empty() {
+                            need_space = true;
+                        }
+                        let mut i = 0;
+                        let mut pushed_any = false;
+                        while i < bytes.len() {
+                            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                                i += 1;
+                            }
+                            if i >= bytes.len() {
+                                break;
+                            }
+                            let start = i;
+                            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                                i += 1;
+                            }
+                            if need_space || pushed_any {
+                                out.push(' ');
+                            }
+                            out.push_str(&s[start..i]);
+                            need_space = false;
+                            pushed_any = true;
+                        }
+                        if ends_ws && !out.is_empty() {
+                            need_space = true;
+                        }
+                    } else {
+                        let mut chars = s.chars();
+                        let starts_ws = chars.next().is_some_and(char::is_whitespace);
+                        let ends_ws = s.chars().next_back().is_some_and(char::is_whitespace);
+                        if starts_ws && !out.is_empty() {
+                            need_space = true;
+                        }
+                        let mut pushed_any = false;
+                        for word in s.split_whitespace() {
+                            if need_space || pushed_any {
+                                out.push(' ');
+                            }
+                            out.push_str(word);
+                            need_space = false;
+                            pushed_any = true;
+                        }
+                        if ends_ws && !out.is_empty() {
+                            need_space = true;
+                        }
                     }
                     continue;
                 }
-                if node.tag == "br" && !out.is_empty() {
+                let tag = node.tag.as_ref();
+                if tag == "br" && !out.is_empty() {
                     need_space = true;
                 }
-                if BLOCK_TAGS.contains(&node.tag.as_ref()) {
+                if is_block_tag(tag) {
                     stack.push(TextFrame::Space);
                 }
                 for &child in dom.children(cur).iter().rev() {
@@ -829,7 +1117,85 @@ pub(crate) fn normalize(text: &str) -> String {
 }
 
 pub(crate) fn plain_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
-    let mut out = String::with_capacity(2048);
+    plain_text_with_capacity(dom, excluded, id, 2048)
+}
+
+#[inline]
+fn push_plain_segment(
+    seg: &str,
+    out: &mut String,
+    need_newline: &mut bool,
+    need_space: &mut bool,
+    track_edge_ws: bool,
+) {
+    if seg.is_ascii() {
+        let bytes = seg.as_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        let starts_ws = track_edge_ws && bytes[0].is_ascii_whitespace();
+        let ends_ws = track_edge_ws && bytes[bytes.len() - 1].is_ascii_whitespace();
+        if starts_ws && !out.is_empty() && !*need_newline {
+            *need_space = true;
+        }
+        let mut i = 0;
+        let mut pushed_any = false;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if *need_newline {
+                out.push('\n');
+                *need_newline = false;
+            } else if *need_space || pushed_any {
+                out.push(' ');
+                *need_space = false;
+            }
+            out.push_str(&seg[start..i]);
+            pushed_any = true;
+        }
+        if (ends_ws && !out.is_empty() && !*need_newline) || (!track_edge_ws && pushed_any) {
+            *need_space = true;
+        }
+        return;
+    }
+
+    let starts_ws = track_edge_ws && seg.chars().next().is_some_and(char::is_whitespace);
+    let ends_ws = track_edge_ws && seg.chars().next_back().is_some_and(char::is_whitespace);
+    if starts_ws && !out.is_empty() && !*need_newline {
+        *need_space = true;
+    }
+    let mut pushed_any = false;
+    for word in seg.split_whitespace() {
+        if *need_newline {
+            out.push('\n');
+            *need_newline = false;
+        } else if *need_space || pushed_any {
+            out.push(' ');
+            *need_space = false;
+        }
+        out.push_str(word);
+        pushed_any = true;
+    }
+    if (ends_ws && !out.is_empty() && !*need_newline) || (!track_edge_ws && pushed_any) {
+        *need_space = true;
+    }
+}
+
+pub(crate) fn plain_text_with_capacity(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    expected_bytes: usize,
+) -> String {
+    let mut out = String::with_capacity(expected_bytes.max(2048));
     enum Frame {
         Enter(NodeId),
         Newline,
@@ -852,67 +1218,55 @@ pub(crate) fn plain_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String
                 }
                 let node = dom.node(cur);
                 if node.kind == NodeKind::Text {
-                    let s = &node.data;
-                    let mut start = 0usize;
-                    let mut idx = 0usize;
+                    let s = node.data.as_str();
                     let bytes = s.as_bytes();
-                    while idx < bytes.len() {
-                        let ch = s[idx..].chars().next().unwrap();
-                        let ch_len = ch.len_utf8();
-                        if ch == '\n' || ch == '\r' {
-                            if start < idx {
-                                for word in s[start..idx].split_whitespace() {
-                                    if need_newline {
-                                        out.push('\n');
-                                        need_newline = false;
-                                    } else if need_space {
-                                        out.push(' ');
-                                    }
-                                    out.push_str(word);
-                                    need_space = true;
+                    // Fast path: most text nodes have no embedded CR/LF.
+                    if let Some(first_nl) = bytes.iter().position(|&b| b == b'\n' || b == b'\r') {
+                        let mut start = 0usize;
+                        let mut idx = first_nl;
+                        while idx < bytes.len() {
+                            let b = bytes[idx];
+                            if b == b'\n' || b == b'\r' {
+                                if start < idx {
+                                    push_plain_segment(
+                                        &s[start..idx],
+                                        &mut out,
+                                        &mut need_newline,
+                                        &mut need_space,
+                                        false,
+                                    );
                                 }
+                                if b == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                                    idx += 1;
+                                }
+                                if !out.is_empty() {
+                                    need_newline = true;
+                                    need_space = false;
+                                }
+                                start = idx + 1;
                             }
-                            if ch == '\r' && bytes.get(idx + 1) == Some(&b'\n') {
-                                idx += 1;
-                            }
-                            if !out.is_empty() {
-                                need_newline = true;
-                                need_space = false;
-                            }
-                            start = idx + 1;
+                            idx += 1;
                         }
-                        idx += ch_len;
-                    }
-                    if start < bytes.len() {
-                        let tail = &s[start..];
-                        let starts_ws = tail.chars().next().is_some_and(char::is_whitespace);
-                        let ends_ws = tail.chars().next_back().is_some_and(char::is_whitespace);
-                        if starts_ws && !out.is_empty() && !need_newline {
-                            need_space = true;
+                        if start < bytes.len() {
+                            push_plain_segment(
+                                &s[start..],
+                                &mut out,
+                                &mut need_newline,
+                                &mut need_space,
+                                true,
+                            );
                         }
-                        let mut pushed_any = false;
-                        for word in tail.split_whitespace() {
-                            if need_newline {
-                                out.push('\n');
-                                need_newline = false;
-                            } else if need_space || pushed_any {
-                                out.push(' ');
-                                need_space = false;
-                            }
-                            out.push_str(word);
-                            pushed_any = true;
-                        }
-                        if ends_ws && !out.is_empty() && !need_newline {
-                            need_space = true;
-                        }
+                    } else {
+                        push_plain_segment(s, &mut out, &mut need_newline, &mut need_space, true);
                     }
                     continue;
                 }
-                if node.tag == "br" && !out.is_empty() {
+                let tag = node.tag.as_ref();
+                if tag == "br" && !out.is_empty() {
                     need_newline = true;
                     need_space = false;
                 }
-                if BLOCK_TAGS.contains(&node.tag.as_ref()) {
+                if is_block_tag(tag) {
                     stack.push(Frame::Newline);
                 }
                 for &child in dom.children(cur).iter().rev() {
@@ -942,7 +1296,56 @@ fn push_escaped_html(text: &str, out: &mut String) {
     out.push_str(&text[last..]);
 }
 
-/// Zero-allocation check matching `sanitize::excluded`'s inline `style` rules.
+#[inline]
+fn eq_icase_no_ws(s: &str, target_lower: &[u8]) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() == target_lower.len() {
+        return bytes.eq_ignore_ascii_case(target_lower);
+    }
+    if bytes.len() < target_lower.len() {
+        return false;
+    }
+    let mut ti = 0;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if ti >= target_lower.len()
+            || !c.is_ascii()
+            || !(c as u8).eq_ignore_ascii_case(&target_lower[ti])
+        {
+            return false;
+        }
+        ti += 1;
+    }
+    ti == target_lower.len()
+}
+
+#[inline]
+fn starts_icase_no_ws(s: &str, prefix_lower: &[u8]) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= prefix_lower.len()
+        && bytes[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower)
+    {
+        return true;
+    }
+    let mut ti = 0;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if !c.is_ascii() || !(c as u8).eq_ignore_ascii_case(&prefix_lower[ti]) {
+            return false;
+        }
+        ti += 1;
+        if ti == prefix_lower.len() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-allocation byte-level check matching `sanitize::excluded`'s inline `style` rules.
 fn inline_style_excludes(style: &str) -> bool {
     let mut has_abs_or_fixed = false;
     let mut has_offscreen_or_clip = false;
@@ -951,8 +1354,18 @@ fn inline_style_excludes(style: &str) -> bool {
             continue;
         };
         let prop = raw_prop.trim();
+        let Some(&first) = prop.as_bytes().first() else {
+            continue;
+        };
+        let first_lc = first | 0x20;
+        if !matches!(
+            first_lc,
+            b'd' | b'v' | b'c' | b'o' | b'f' | b'p' | b'l' | b't'
+        ) {
+            continue;
+        }
         let mut val_trimmed = raw_val.trim();
-        // Strip trailing `!important` (allowing spaces before/after `!` after whitespace removal).
+        // Strip trailing `!important` (allowing spaces before/after `!`).
         if let Some(split_at) = val_trimmed.len().checked_sub(9) {
             if split_at >= 1
                 && val_trimmed
@@ -965,67 +1378,132 @@ fn inline_style_excludes(style: &str) -> bool {
                 }
             }
         }
-        let prop_eq = |target: &str| {
-            let mut it = prop.chars().filter(|c| !c.is_whitespace());
-            target
-                .chars()
-                .all(|t| it.next().is_some_and(|c| c.eq_ignore_ascii_case(&t)))
-                && it.next().is_none()
-        };
-        let val_eq = |target: &str| {
-            let mut it = val_trimmed.chars().filter(|c| !c.is_whitespace());
-            target
-                .chars()
-                .all(|t| it.next().is_some_and(|c| c.eq_ignore_ascii_case(&t)))
-                && it.next().is_none()
-        };
-        let val_starts = |prefix: &str| {
-            let mut it = val_trimmed.chars().filter(|c| !c.is_whitespace());
-            prefix
-                .chars()
-                .all(|t| it.next().is_some_and(|c| c.eq_ignore_ascii_case(&t)))
-        };
-
-        if (prop_eq("display") && val_eq("none"))
-            || (prop_eq("visibility") && val_eq("hidden"))
-            || (prop_eq("content-visibility") && val_eq("hidden"))
-            || (prop_eq("opacity") && val_eq("0"))
-            || (prop_eq("font-size") && val_eq("0"))
-        {
-            return true;
-        }
-        if prop_eq("position") && (val_eq("absolute") || val_eq("fixed")) {
-            has_abs_or_fixed = true;
-            if has_offscreen_or_clip {
+        match first_lc {
+            b'd' if eq_icase_no_ws(prop, b"display") && eq_icase_no_ws(val_trimmed, b"none") => {
                 return true;
             }
-        } else if ((prop_eq("left") || prop_eq("top")) && val_starts("-9999"))
-            || (prop_eq("clip") && val_starts("rect(0"))
-        {
-            has_offscreen_or_clip = true;
-            if has_abs_or_fixed {
+            b'v' if eq_icase_no_ws(prop, b"visibility")
+                && eq_icase_no_ws(val_trimmed, b"hidden") =>
+            {
                 return true;
             }
+            b'c' => {
+                if eq_icase_no_ws(prop, b"content-visibility")
+                    && eq_icase_no_ws(val_trimmed, b"hidden")
+                {
+                    return true;
+                }
+                if eq_icase_no_ws(prop, b"clip") && starts_icase_no_ws(val_trimmed, b"rect(0") {
+                    has_offscreen_or_clip = true;
+                    if has_abs_or_fixed {
+                        return true;
+                    }
+                }
+            }
+            b'o' if eq_icase_no_ws(prop, b"opacity") && eq_icase_no_ws(val_trimmed, b"0") => {
+                return true;
+            }
+            b'f' if eq_icase_no_ws(prop, b"font-size") && eq_icase_no_ws(val_trimmed, b"0") => {
+                return true;
+            }
+            b'p' if eq_icase_no_ws(prop, b"position")
+                && (eq_icase_no_ws(val_trimmed, b"absolute")
+                    || eq_icase_no_ws(val_trimmed, b"fixed")) =>
+            {
+                has_abs_or_fixed = true;
+                if has_offscreen_or_clip {
+                    return true;
+                }
+            }
+            b'l' if eq_icase_no_ws(prop, b"left") && starts_icase_no_ws(val_trimmed, b"-9999") => {
+                has_offscreen_or_clip = true;
+                if has_abs_or_fixed {
+                    return true;
+                }
+            }
+            b't' if eq_icase_no_ws(prop, b"top") && starts_icase_no_ws(val_trimmed, b"-9999") => {
+                has_offscreen_or_clip = true;
+                if has_abs_or_fixed {
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
     false
+}
+
+/// Pre-parsed base URL plus its origin prefix (`scheme://host[:port]`) for fast
+/// zero-parse joining of clean root-relative paths (`/path/to/page`).
+pub(crate) struct ParsedBaseUrl {
+    url: Url,
+    origin_len: usize,
+}
+
+impl ParsedBaseUrl {
+    #[inline]
+    fn origin_prefix(&self) -> &str {
+        &self.url.as_str()[..self.origin_len]
+    }
+}
+
+pub(crate) fn parse_base_url(page_url: Option<&str>) -> Option<ParsedBaseUrl> {
+    let url = page_url.and_then(|u| Url::parse(u).ok()).filter(|b| {
+        matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
+    })?;
+    let s = url.as_str();
+    let after_scheme = s.find("://").map(|p| p + 3)?;
+    let origin_len = s[after_scheme..]
+        .find('/')
+        .map(|p| after_scheme + p)
+        .unwrap_or(s.len());
+    Some(ParsedBaseUrl { url, origin_len })
 }
 
 /// Accept only http(s) URLs, fragments and ordinary relative references.
 /// Reject active schemes and malformed control-byte URLs even when the
 /// original page supplied them as attributes or entity-escaped values.
 pub(crate) fn safe_url(raw: &str, page_url: Option<&str>) -> Option<String> {
-    let parsed_base = page_url.and_then(|url| Url::parse(url).ok()).filter(|b| {
-        matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
-    });
+    let parsed_base = parse_base_url(page_url);
     safe_url_with_base(raw, parsed_base.as_ref())
 }
 
-fn safe_url_with_base(raw: &str, base: Option<&Url>) -> Option<String> {
+#[inline]
+fn is_clean_root_relative_ascii(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'/' || bytes[1] == b'/' {
+        return false;
+    }
+    let mut prev = b'/';
+    for &b in &bytes[1..] {
+        // Reject non-ASCII, control chars, spaces, and characters that WHATWG URL
+        // percent-encodes or normalizes differently.
+        if !(0x21..=0x7E).contains(&b)
+            || matches!(b, b'\\' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'^')
+        {
+            return false;
+        }
+        // Reject dot-segments (`/.` or `/..`) so `Url::join` normalizes them.
+        if prev == b'/' && b == b'.' {
+            return false;
+        }
+        prev = b;
+    }
+    true
+}
+
+fn safe_url_with_base(raw: &str, base: Option<&ParsedBaseUrl>) -> Option<String> {
     let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
     // Browsers normalize backslashes into separators for special schemes.
     // Do not let a seemingly relative URL turn into an authority-bearing URL.
-    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c == '\\') {
+    if raw.is_ascii() {
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+            return None;
+        }
+    } else if raw.chars().any(|c| c.is_control() || c == '\\') {
         return None;
     }
     // Fast-path obvious relative URLs (`#...` or `/path` without `//`) to avoid a
@@ -1050,12 +1528,22 @@ fn safe_url_with_base(raw: &str, base: Option<&Url>) -> Option<String> {
         }
     }
     // A colon preceding a slash/query/fragment denotes an unsupported scheme.
-    let first_part = raw.split(['/', '?', '#']).next().unwrap_or_default();
-    if first_part.contains(':') {
-        return None;
+    if !is_obvious_relative {
+        let first_part = raw.split(['/', '?', '#']).next().unwrap_or_default();
+        if first_part.contains(':') {
+            return None;
+        }
     }
     if let Some(base) = base {
+        if is_clean_root_relative_ascii(raw) {
+            let origin = base.origin_prefix();
+            let mut out = String::with_capacity(origin.len() + raw.len());
+            out.push_str(origin);
+            out.push_str(raw);
+            return Some(out);
+        }
         return base
+            .url
             .join(raw)
             .ok()
             .filter(|u| {
@@ -1068,49 +1556,59 @@ fn safe_url_with_base(raw: &str, base: Option<&Url>) -> Option<String> {
     Some(raw.to_owned())
 }
 
+#[inline]
+fn ends_with_ascii_icase(haystack: &str, suffix_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let sb = suffix_lower.as_bytes();
+    hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
 /// True when a URL points to a status badge or GitHub camo proxy image that
 /// would otherwise burn hundreds of characters of `max_chars` before the prose.
 fn is_badge_url(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let path_only = lower.split(['?', '#']).next().unwrap_or_default();
-    if path_only.ends_with("/badge.svg")
-        || path_only.ends_with("/badge.png")
-        || path_only.ends_with("/badge")
-        || (path_only.contains("/actions/workflows/") && path_only.contains("badge"))
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or_default();
+    if ends_with_ascii_icase(path_only, "/badge.svg")
+        || ends_with_ascii_icase(path_only, "/badge.png")
+        || ends_with_ascii_icase(path_only, "/badge")
+        || (contains_ascii_icase(path_only, "/actions/workflows/")
+            && contains_ascii_icase(path_only, "badge"))
     {
         return true;
     }
-    if let Ok(parsed) = Url::parse(&lower) {
-        if let Some(host) = parsed.host_str() {
-            if matches!(
-                host,
-                "img.shields.io"
-                    | "shields.io"
-                    | "badgen.net"
-                    | "flat.badgen.net"
-                    | "badge.fury.io"
-                    | "badges.gitter.im"
-                    | "forthebadge.com"
-            ) {
-                return true;
-            }
-            if matches!(
-                host,
-                "codecov.io" | "coveralls.io" | "travis-ci.org" | "travis-ci.com" | "circleci.com"
-            ) && path_only.contains("badge")
-            {
-                return true;
-            }
+    if let Some(scheme_end) = path_only.find("://") {
+        let after = &path_only[scheme_end + 3..];
+        let authority = after.split('/').next().unwrap_or_default();
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        if host.eq_ignore_ascii_case("img.shields.io")
+            || host.eq_ignore_ascii_case("shields.io")
+            || host.eq_ignore_ascii_case("badgen.net")
+            || host.eq_ignore_ascii_case("flat.badgen.net")
+            || host.eq_ignore_ascii_case("badge.fury.io")
+            || host.eq_ignore_ascii_case("badges.gitter.im")
+            || host.eq_ignore_ascii_case("forthebadge.com")
+        {
+            return true;
+        }
+        if (host.eq_ignore_ascii_case("codecov.io")
+            || host.eq_ignore_ascii_case("coveralls.io")
+            || host.eq_ignore_ascii_case("travis-ci.org")
+            || host.eq_ignore_ascii_case("travis-ci.com")
+            || host.eq_ignore_ascii_case("circleci.com"))
+            && contains_ascii_icase(path_only, "badge")
+        {
+            return true;
         }
     }
     false
 }
 
 /// True when an `<img>` element is a decorative status badge or tracking pixel.
-fn is_badge_or_tracking_img(dom: &Dom, id: NodeId, base_url: Option<&Url>) -> bool {
+fn is_badge_or_tracking_img(dom: &Dom, id: NodeId, base_url: Option<&ParsedBaseUrl>) -> bool {
     if ["width", "height"].iter().any(|k| {
         dom.attr(id, k)
             .is_some_and(|v| v.trim() == "0" || v.trim() == "1")
@@ -1141,7 +1639,7 @@ fn is_badge_only_link(
     dom: &Dom,
     excluded: &Exclusions,
     id: NodeId,
-    base_url: Option<&Url>,
+    base_url: Option<&ParsedBaseUrl>,
 ) -> bool {
     let children = dom.children(id);
     if children.len() == 1 {
@@ -1261,28 +1759,17 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
 /// pointing to a fragment on the current page (e.g. mdBook/GitHub/RFC heading
 /// permalinks). Unwrapping it keeps clean `# Heading` text without 80+ chars
 /// of redundant URL noise per heading.
-fn is_heading_self_anchor_link(dom: &Dom, id: NodeId, base_url: Option<&Url>) -> bool {
+fn is_heading_self_anchor_link(dom: &Dom, id: NodeId, base_url: Option<&ParsedBaseUrl>) -> bool {
     let Some(href) = dom.attr(id, "href") else {
         return false;
     };
     let href_trimmed = href.trim();
-    let is_same_page_frag = if href_trimmed.starts_with('#') {
-        true
-    } else if let Some(base) = base_url {
-        Url::parse(href_trimmed)
-            .or_else(|_| base.join(href_trimmed))
-            .is_ok_and(|resolved| {
-                resolved.fragment().is_some()
-                    && resolved.scheme() == base.scheme()
-                    && resolved.host_str() == base.host_str()
-                    && resolved.path() == base.path()
-            })
-    } else {
-        false
-    };
-    if !is_same_page_frag {
+    // Without a `#` fragment, a link can never be a same-page fragment anchor.
+    if !href_trimmed.contains('#') {
         return false;
     }
+    // Check parent chain first (<=3 pointer hops) before any URL parsing.
+    let mut in_heading = false;
     let mut cur = dom.node(id).parent;
     for _ in 0..3 {
         let Some(parent_id) = cur else { break };
@@ -1290,17 +1777,34 @@ fn is_heading_self_anchor_link(dom: &Dom, id: NodeId, base_url: Option<&Url>) ->
         if parent.kind == NodeKind::Element
             && matches!(parent.tag.as_ref(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
         {
-            return true;
+            in_heading = true;
+            break;
         }
         cur = parent.parent;
+    }
+    if !in_heading {
+        return false;
+    }
+    if href_trimmed.starts_with('#') {
+        return true;
+    }
+    if let Some(base) = base_url {
+        return Url::parse(href_trimmed)
+            .or_else(|_| base.url.join(href_trimmed))
+            .is_ok_and(|resolved| {
+                resolved.fragment().is_some()
+                    && resolved.scheme() == base.url.scheme()
+                    && resolved.host_str() == base.url.host_str()
+                    && resolved.path() == base.url.path()
+            });
     }
     false
 }
 
 /// Extract a clean language token (e.g. `language-rust` -> `rust`) from `<pre>`
 /// or nested `<code>` class attributes so fenced code blocks keep their hint.
-fn code_language(dom: &Dom, id: NodeId) -> Option<String> {
-    let check = |node_id: NodeId| -> Option<String> {
+fn code_language(dom: &Dom, id: NodeId) -> Option<&str> {
+    let check = |node_id: NodeId| -> Option<&str> {
         let class = dom.attr(node_id, "class")?;
         for token in class.split_whitespace() {
             if let Some(lang) = token
@@ -1308,11 +1812,11 @@ fn code_language(dom: &Dom, id: NodeId) -> Option<String> {
                 .or_else(|| token.strip_prefix("lang-"))
             {
                 if !lang.is_empty()
-                    && lang
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#'))
+                    && lang.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'#')
+                    })
                 {
-                    return Some(lang.to_owned());
+                    return Some(lang);
                 }
             }
         }
@@ -1331,52 +1835,56 @@ fn code_language(dom: &Dom, id: NodeId) -> Option<String> {
     None
 }
 
-/// Flatten `<pre>` contents to plain code text so syntax-highlighter wrappers
+enum PreFrame {
+    Enter(NodeId),
+    CloseLineBlock(usize),
+}
+
+/// Flatten `<pre>` contents into `buf` so syntax-highlighter wrappers
 /// (`<div class="cm-line">`, `<span class="line">`, `<br>`) do not turn into
 /// blank lines and trailing double-space hard breaks during HTML->Markdown.
-fn flatten_pre_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
-    enum Frame {
-        Enter(NodeId),
-        CloseLineBlock(usize),
+fn flatten_pre_text_into<'a>(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    buf: &'a mut String,
+    stack: &mut Vec<PreFrame>,
+) -> &'a str {
+    buf.clear();
+    stack.clear();
+    for &child in dom.children(id).iter().rev() {
+        stack.push(PreFrame::Enter(child));
     }
-    let mut raw = String::new();
-    let mut stack: Vec<Frame> = dom
-        .children(id)
-        .iter()
-        .rev()
-        .copied()
-        .map(Frame::Enter)
-        .collect();
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::CloseLineBlock(before) => {
-                if raw.len() > before && !raw.ends_with('\n') {
-                    raw.push('\n');
+            PreFrame::CloseLineBlock(before) => {
+                if buf.len() > before && !buf.ends_with('\n') {
+                    buf.push('\n');
                 }
             }
-            Frame::Enter(cur) => {
+            PreFrame::Enter(cur) => {
                 if excluded.contains(cur) {
                     continue;
                 }
                 let node = dom.node(cur);
                 match node.kind {
-                    NodeKind::Text => raw.push_str(&node.data),
+                    NodeKind::Text => buf.push_str(&node.data),
                     NodeKind::Element => {
                         let tag = node.tag.as_ref();
                         if tag == "br" {
-                            raw.push('\n');
+                            buf.push('\n');
                             continue;
                         }
                         let is_line_block = matches!(tag, "div" | "p" | "li" | "tr");
-                        let before = raw.len();
-                        if is_line_block && !raw.is_empty() && !raw.ends_with('\n') {
-                            raw.push('\n');
+                        let before = buf.len();
+                        if is_line_block && !buf.is_empty() && !buf.ends_with('\n') {
+                            buf.push('\n');
                         }
                         if is_line_block {
-                            stack.push(Frame::CloseLineBlock(before));
+                            stack.push(PreFrame::CloseLineBlock(before));
                         }
                         for &child in dom.children(cur).iter().rev() {
-                            stack.push(Frame::Enter(child));
+                            stack.push(PreFrame::Enter(child));
                         }
                     }
                     _ => {}
@@ -1384,9 +1892,9 @@ fn flatten_pre_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
             }
         }
     }
-    if raw.contains('\r') {
-        let mut normalized = String::with_capacity(raw.len());
-        let bytes = raw.as_bytes();
+    if buf.as_bytes().contains(&b'\r') {
+        let mut normalized = String::with_capacity(buf.len());
+        let bytes = buf.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'\r' {
@@ -1400,47 +1908,35 @@ fn flatten_pre_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
                 while i < bytes.len() && bytes[i] != b'\r' {
                     i += 1;
                 }
-                normalized.push_str(&raw[start..i]);
+                normalized.push_str(&buf[start..i]);
             }
         }
-        let trimmed = normalized.trim_matches('\n');
-        if trimmed.len() == normalized.len() {
-            normalized
-        } else {
-            trimmed.to_owned()
-        }
-    } else {
-        let trimmed = raw.trim_matches('\n');
-        if trimmed.len() == raw.len() {
-            raw
-        } else {
-            trimmed.to_owned()
-        }
+        *buf = normalized;
     }
+    buf.trim_matches('\n')
 }
 
-/// Maximum open element nesting depth emitted by [`sanitized_html`] so
-/// recursive downstream converters (`htmd::convert`) cannot overflow the stack
-/// on adversarial HTML trees (#217). Inner text past this depth is preserved
-/// flattened without wrapper tags.
+/// Maximum open element nesting depth emitted by [`sanitized_html_with_base`] so
+/// downstream HTML consumers cannot overflow the stack on adversarial HTML
+/// trees (#217). Inner text past this depth is preserved flattened without
+/// wrapper tags.
 const MAX_HTML_NESTING_DEPTH: usize = 128;
 
-pub(crate) fn sanitized_html(
+pub(crate) fn sanitized_html_with_base(
     dom: &Dom,
     excluded: &Exclusions,
     id: NodeId,
-    page_url: Option<&str>,
+    base_url: Option<&ParsedBaseUrl>,
 ) -> String {
-    let parsed_base = page_url.and_then(|url| Url::parse(url).ok()).filter(|b| {
-        matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
-    });
-    let base_url = parsed_base.as_ref();
     let mut output = String::with_capacity(4096.max(dom.nodes.len() * 16));
+    let mut pre_buf = String::new();
+    let mut pre_stack = Vec::new();
     enum Frame<'a> {
         Enter(NodeId, usize),
         Close(&'a str),
     }
-    let mut stack = vec![Frame::Enter(id, 0)];
+    let mut stack = Vec::with_capacity(64);
+    stack.push(Frame::Enter(id, 0));
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::Close(tag) => {
@@ -1465,20 +1961,21 @@ pub(crate) fn sanitized_html(
                 // cannot smuggle SVG/XML, foreign content, or custom active elements.
                 let tag = node.tag.as_ref();
                 if tag == "pre" {
-                    let code = flatten_pre_text(dom, excluded, cur);
+                    let code =
+                        flatten_pre_text_into(dom, excluded, cur, &mut pre_buf, &mut pre_stack);
                     if !code.is_empty() {
                         if depth < MAX_HTML_NESTING_DEPTH {
                             output.push_str("<pre><code");
                             if let Some(lang) = code_language(dom, cur) {
                                 output.push_str(" class=\"language-");
-                                push_escaped_html(&lang, &mut output);
+                                push_escaped_html(lang, &mut output);
                                 output.push('"');
                             }
                             output.push('>');
-                            push_escaped_html(&code, &mut output);
+                            push_escaped_html(code, &mut output);
                             output.push_str("</code></pre>");
                         } else {
-                            push_escaped_html(&code, &mut output);
+                            push_escaped_html(code, &mut output);
                         }
                     }
                     continue;
@@ -1594,19 +2091,14 @@ pub(crate) fn sanitized_html(
 
 /// Single-pass iterative DOM-to-Markdown converter.
 ///
-/// Mirrors `sanitized_html` + `htmd::convert` rules directly on `rustscrapling_dom::Dom`
+/// Mirrors `sanitized_html` sanitization rules directly on `rustscrapling_dom::Dom`
 /// without serializing intermediate HTML or re-parsing with `html5ever`.
-pub(crate) fn dom_to_markdown(
+pub(crate) fn dom_to_markdown_with_base(
     dom: &Dom,
     excluded: &Exclusions,
     id: NodeId,
-    page_url: Option<&str>,
+    base_url: Option<&ParsedBaseUrl>,
 ) -> String {
-    let parsed_base = page_url.and_then(|url| Url::parse(url).ok()).filter(|b| {
-        matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
-    });
-    let base_url = parsed_base.as_ref();
-
     #[derive(Clone, Copy)]
     enum ListKind {
         Ul,
@@ -1633,6 +2125,7 @@ pub(crate) fn dom_to_markdown(
     }
 
     impl MdWriter {
+        #[inline]
         fn flush_breaks(&mut self) {
             if self.out.is_empty() {
                 self.pending_newlines = 0;
@@ -1652,13 +2145,14 @@ pub(crate) fn dom_to_markdown(
                 self.pending_newlines = 0;
                 self.pending_space = false;
             } else if self.pending_space {
-                if !self.out.ends_with([' ', '\n']) {
+                if !matches!(self.out.as_bytes().last(), Some(b' ' | b'\n')) {
                     self.out.push(' ');
                 }
                 self.pending_space = false;
             }
         }
 
+        #[inline]
         fn push_block_break(&mut self, n: usize) {
             if self.inline_depth == 0 && !self.out.is_empty() {
                 self.pending_newlines = self.pending_newlines.max(n);
@@ -1673,6 +2167,42 @@ pub(crate) fn dom_to_markdown(
                 }
                 self.flush_breaks();
                 self.out.push_str(raw);
+                return;
+            }
+            if raw.is_ascii() {
+                let bytes = raw.as_bytes();
+                if bytes.is_empty() {
+                    return;
+                }
+                let starts_ws = bytes[0].is_ascii_whitespace();
+                let ends_ws = bytes[bytes.len() - 1].is_ascii_whitespace();
+                if starts_ws && self.pending_newlines == 0 && !self.out.is_empty() {
+                    self.pending_space = true;
+                }
+                let mut i = 0;
+                let mut wrote_any = false;
+                while i < bytes.len() {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    let start = i;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if !wrote_any {
+                        self.flush_breaks();
+                    } else {
+                        self.out.push(' ');
+                    }
+                    self.out.push_str(&raw[start..i]);
+                    wrote_any = true;
+                }
+                if ends_ws && self.pending_newlines == 0 && !self.out.is_empty() {
+                    self.pending_space = true;
+                }
                 return;
             }
             let starts_ws = raw.chars().next().is_some_and(char::is_whitespace);
@@ -1724,6 +2254,8 @@ pub(crate) fn dom_to_markdown(
         table: None,
     };
 
+    let mut pre_buf = String::new();
+    let mut pre_stack = Vec::new();
     let mut stack = Vec::with_capacity(64);
     stack.push(Frame::Enter(id, 0));
 
@@ -1735,11 +2267,6 @@ pub(crate) fn dom_to_markdown(
             Frame::CloseHeading => {
                 w.inline_depth = w.inline_depth.saturating_sub(1);
                 w.pending_space = false;
-                // If heading had no content after `# `, trim the `# ` prefix.
-                if w.out.ends_with("# ") {
-                    let trimmed = w.out.trim_end_matches('#').trim_end_matches(' ');
-                    let _ = trimmed;
-                }
                 w.push_block_break(2);
             }
             Frame::CloseWrap(marker, before_open, after_open) => {
@@ -1856,7 +2383,8 @@ pub(crate) fn dom_to_markdown(
                 }
                 let tag = node.tag.as_ref();
                 if tag == "pre" {
-                    let code = flatten_pre_text(dom, excluded, cur);
+                    let code =
+                        flatten_pre_text_into(dom, excluded, cur, &mut pre_buf, &mut pre_stack);
                     if !code.is_empty() {
                         w.push_block_break(2);
                         w.flush_breaks();
@@ -1875,10 +2403,10 @@ pub(crate) fn dom_to_markdown(
                             w.out.push('`');
                         }
                         if let Some(lang) = code_language(dom, cur) {
-                            w.out.push_str(&lang);
+                            w.out.push_str(lang);
                         }
                         w.out.push('\n');
-                        w.out.push_str(&code);
+                        w.out.push_str(code);
                         if !code.ends_with('\n') {
                             w.out.push('\n');
                         }
@@ -2021,8 +2549,8 @@ pub(crate) fn dom_to_markdown(
                         }
                         match w.list_stack.last_mut() {
                             Some(ListKind::Ol(n)) => {
-                                use std::fmt::Write;
-                                let _ = write!(w.out, "{}. ", *n);
+                                push_usize(*n, &mut w.out);
+                                w.out.push_str(". ");
                                 *n += 1;
                             }
                             _ => w.out.push_str("* "),
@@ -2117,6 +2645,22 @@ pub(crate) fn dom_to_markdown(
         w.out.pop();
     }
     w.out
+}
+
+#[inline]
+fn push_usize(mut n: usize, out: &mut String) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits `'0'..='9'`.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
 }
 
 #[cfg(test)]
