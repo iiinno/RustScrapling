@@ -9,7 +9,9 @@
 //! - Atomic TTL disk cache (`TtlFileCache`) and atomic file writes
 //! - Environment / URL / UTC timestamp / XML parsing helpers
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustscrapling_http::HttpResponse;
@@ -698,6 +700,708 @@ pub fn extract_xml_tag_attr(xml: &str, tag: &str, attr: &str) -> Option<String> 
 }
 
 // ---------------------------------------------------------------------------
+// Fast In-Memory Mirror Circuit-Breaker & Health Scoring
+// ---------------------------------------------------------------------------
+
+/// Current Unix timestamp in milliseconds.
+pub fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+pub struct CircuitBreakerConfig {
+    /// Number of consecutive non-severe failures required to trip the circuit.
+    pub failure_threshold: u32,
+    /// Base cooldown duration in milliseconds when circuit opens.
+    pub base_cooldown_ms: u64,
+    /// Maximum exponential-backoff cooldown duration in milliseconds.
+    pub max_cooldown_ms: u64,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 2,
+            base_cooldown_ms: 30_000,
+            max_cooldown_ms: 300_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MirrorHealthSnapshot {
+    pub consecutive_failures: u32,
+    pub total_successes: u64,
+    pub total_failures: u64,
+    pub ewma_latency_ms: Option<u64>,
+    pub open_until_ms: u64,
+    pub last_error: Option<String>,
+}
+
+/// Lock-light in-memory circuit-breaker & latency-weighted health tracker for
+/// upstream SNS/API mirrors. Dead or rate-limited mirrors are skipped in <1 ms
+/// instead of burning 5–10 s sequential timeouts.
+pub struct MirrorCircuitBreaker {
+    cfg: CircuitBreakerConfig,
+    entries: RwLock<HashMap<String, MirrorHealthSnapshot>>,
+}
+
+impl MirrorCircuitBreaker {
+    pub fn new(cfg: CircuitBreakerConfig) -> Self {
+        Self {
+            cfg,
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Returns `true` if `key` is currently tripped open (dead/rate-limited).
+    pub fn is_open(&self, key: &str) -> bool {
+        let now = now_unix_millis();
+        let Ok(guard) = self.entries.read() else {
+            return false;
+        };
+        guard
+            .get(key)
+            .is_some_and(|st| st.open_until_ms > 0 && now < st.open_until_ms)
+    }
+
+    /// Compute a `[0.0, 1.0]` health score for ordering healthy mirrors first.
+    /// Open circuits score `0.0`; unseen mirrors score `1.0`.
+    pub fn health_score(&self, key: &str) -> f64 {
+        let now = now_unix_millis();
+        let Ok(guard) = self.entries.read() else {
+            return 1.0;
+        };
+        let Some(st) = guard.get(key) else {
+            return 1.0;
+        };
+        if st.open_until_ms > 0 && now < st.open_until_ms {
+            return 0.0;
+        }
+        let total = st.total_successes + st.total_failures;
+        let success_rate = if total == 0 {
+            1.0
+        } else {
+            (st.total_successes as f64) / (total as f64)
+        };
+        let failure_penalty = 1.0 / (1.0 + f64::from(st.consecutive_failures));
+        let latency_factor = match st.ewma_latency_ms {
+            Some(ms) if ms > 0 => 1.0 / (1.0 + (ms as f64) / 2500.0),
+            _ => 1.0,
+        };
+        (0.55 * success_rate + 0.30 * failure_penalty + 0.15 * latency_factor).clamp(0.01, 1.0)
+    }
+
+    /// Return EWMA latency in milliseconds if observed.
+    #[cfg(test)]
+    pub fn ewma_latency_ms(&self, key: &str) -> Option<u64> {
+        let guard = self.entries.read().ok()?;
+        guard.get(key)?.ewma_latency_ms
+    }
+
+    /// Record a successful mirror response and close any open circuit.
+    pub fn record_success(&self, key: &str, latency_ms: u64) {
+        if let Ok(mut guard) = self.entries.write() {
+            let st = guard.entry(key.to_owned()).or_default();
+            st.consecutive_failures = 0;
+            st.total_successes = st.total_successes.saturating_add(1);
+            st.open_until_ms = 0;
+            st.last_error = None;
+            st.ewma_latency_ms = Some(match st.ewma_latency_ms {
+                Some(prev) => ((prev as f64) * 0.7 + (latency_ms as f64) * 0.3).round() as u64,
+                None => latency_ms,
+            });
+        }
+    }
+
+    /// Record a mirror failure. When `severe` is `true` (timeout/transport,
+    /// 429 rate-limit, bot-wall, 5xx) or `consecutive_failures >= threshold`,
+    /// the circuit opens with exponential backoff.
+    pub fn record_failure(&self, key: &str, reason: impl Into<String>, severe: bool) {
+        let now = now_unix_millis();
+        if let Ok(mut guard) = self.entries.write() {
+            let st = guard.entry(key.to_owned()).or_default();
+            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+            st.total_failures = st.total_failures.saturating_add(1);
+            st.last_error = Some(reason.into());
+            if severe || st.consecutive_failures >= self.cfg.failure_threshold {
+                let shift = st.consecutive_failures.saturating_sub(1).min(6);
+                let backoff = self
+                    .cfg
+                    .base_cooldown_ms
+                    .saturating_mul(1u64 << shift)
+                    .min(self.cfg.max_cooldown_ms);
+                st.open_until_ms = now.saturating_add(backoff);
+            }
+        }
+    }
+
+    /// Return a cloned snapshot for diagnostics/tests.
+    #[cfg(test)]
+    fn health_snapshot(&self, key: &str) -> Option<MirrorHealthSnapshot> {
+        self.entries.read().ok()?.get(key).cloned()
+    }
+}
+
+/// Process-wide mirror circuit breaker keyed by `(origin|channel)` so distinct
+/// endpoints and loopback test servers never collide.
+pub fn global_mirror_breaker() -> &'static MirrorCircuitBreaker {
+    static GLOBAL: OnceLock<MirrorCircuitBreaker> = OnceLock::new();
+    GLOBAL.get_or_init(|| MirrorCircuitBreaker::new(CircuitBreakerConfig::default()))
+}
+
+// ---------------------------------------------------------------------------
+// Structured HTML Metadata Extraction (JSON-LD, __NEXT_DATA__, OGP, Meta)
+// ---------------------------------------------------------------------------
+
+/// Structured post/article extracted from JS-gated or login-nag SNS HTML pages
+/// via `__NEXT_DATA__`, JSON-LD, inline Meta/Threads JSON, or OGP/meta tags.
+#[derive(Clone, Debug, Default)]
+pub struct ExtractedPagePost {
+    pub title: Option<String>,
+    pub text: String,
+    pub author: Option<String>,
+    pub author_handle: Option<String>,
+    pub created_at: Option<String>,
+    pub tags: Vec<String>,
+    pub links: Vec<String>,
+    pub media_urls: Vec<String>,
+    pub metrics: BTreeMap<String, Value>,
+    pub extraction_source: String,
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return None;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Extract `<script id="__NEXT_DATA__" ...>...</script>` JSON from HTML.
+pub fn extract_next_data_json(html: &str) -> Option<Value> {
+    let mut cursor = 0usize;
+    while let Some(rel) = find_ascii_ci(&html[cursor..], "<script") {
+        let start = cursor + rel;
+        let gt_rel = html[start..].find('>')?;
+        let open_tag = &html[start..start + gt_rel + 1];
+        let body_start = start + gt_rel + 1;
+        let close_rel = find_ascii_ci(&html[body_start..], "</script>")?;
+        let body = &html[body_start..body_start + close_rel];
+        if open_tag.contains("__NEXT_DATA__") {
+            let trimmed = body.trim();
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                return Some(val);
+            }
+        }
+        cursor = body_start + close_rel + "</script>".len();
+    }
+    None
+}
+
+/// Extract all `<script type="application/ld+json">...</script>` JSON objects
+/// from HTML (flattening top-level arrays and `@graph` arrays).
+pub fn extract_json_ld_blocks(html: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = find_ascii_ci(&html[cursor..], "<script") {
+        let start = cursor + rel;
+        let Some(gt_rel) = html[start..].find('>') else {
+            break;
+        };
+        let open_tag = &html[start..start + gt_rel + 1];
+        let body_start = start + gt_rel + 1;
+        let Some(close_rel) = find_ascii_ci(&html[body_start..], "</script>") else {
+            break;
+        };
+        let body = html[body_start..body_start + close_rel].trim();
+        if open_tag
+            .to_ascii_lowercase()
+            .contains("application/ld+json")
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(body) {
+                flatten_json_ld_value(val, &mut out);
+            }
+        }
+        cursor = body_start + close_rel + "</script>".len();
+    }
+    out
+}
+
+fn flatten_json_ld_value(val: Value, out: &mut Vec<Value>) {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                flatten_json_ld_value(item, out);
+            }
+        }
+        Value::Object(ref map) => {
+            if let Some(graph) = map.get("@graph").and_then(Value::as_array) {
+                for item in graph {
+                    flatten_json_ld_value(item.clone(), out);
+                }
+            }
+            out.push(val);
+        }
+        _ => {}
+    }
+}
+
+/// Extract Open Graph (`og:*`), Twitter Card (`twitter:*`), Article (`article:*`),
+/// and standard HTML `<meta>` tags into a lowercase-keyed map.
+pub fn extract_ogp_meta(html: &str) -> BTreeMap<String, String> {
+    let mut meta = BTreeMap::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = find_ascii_ci(&html[cursor..], "<meta") {
+        let start = cursor + rel;
+        let after = start + 5;
+        let next_ch = html[after..].chars().next();
+        if !matches!(next_ch, Some(' ' | '\t' | '\n' | '\r')) {
+            cursor = after;
+            continue;
+        }
+        let Some(gt_rel) = html[after..].find('>') else {
+            break;
+        };
+        let tag = &html[after..after + gt_rel];
+        let key = extract_xml_attr(tag, "property")
+            .or_else(|| extract_xml_attr(tag, "name"))
+            .map(|k| k.trim().to_ascii_lowercase());
+        let content = extract_xml_attr(tag, "content").map(|v| v.trim().to_owned());
+        if let (Some(k), Some(v)) = (key, content) {
+            if !k.is_empty() && !v.is_empty() {
+                meta.entry(k).or_insert(v);
+            }
+        }
+        cursor = after + gt_rel + 1;
+    }
+    meta
+}
+
+fn strip_html_tags_basic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = decode_xml_entities(&out);
+    decoded
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn json_ld_is_post_type(val: &Value) -> bool {
+    let matches_name = |s: &str| {
+        matches!(
+            s,
+            "Article"
+                | "BlogPosting"
+                | "NewsArticle"
+                | "TechArticle"
+                | "SocialMediaPosting"
+                | "DiscussionForumPosting"
+                | "Posting"
+        )
+    };
+    match val.get("@type") {
+        Some(Value::String(s)) => matches_name(s),
+        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).any(matches_name),
+        _ => false,
+    }
+}
+
+fn extract_from_next_data(next: &Value) -> Option<ExtractedPagePost> {
+    let page_props = next.get("props").and_then(|p| p.get("pageProps"))?;
+    // Zenn: props.pageProps.article, Note: props.pageProps.note, Generic: post/item
+    let obj = page_props
+        .get("article")
+        .or_else(|| page_props.get("note"))
+        .or_else(|| page_props.get("post"))
+        .or_else(|| page_props.get("item"))
+        .filter(|v| v.is_object())?;
+
+    let title = obj
+        .get("title")
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let raw_body = obj
+        .get("bodyHtml")
+        .or_else(|| obj.get("body_html"))
+        .or_else(|| obj.get("body"))
+        .or_else(|| obj.get("rendered_body"))
+        .or_else(|| obj.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text = if raw_body.contains('<') && raw_body.contains('>') {
+        strip_html_tags_basic(raw_body)
+    } else {
+        raw_body.trim().to_owned()
+    };
+    if text.is_empty() && title.is_none() {
+        return None;
+    }
+
+    let user = obj.get("user").or_else(|| obj.get("author"));
+    let author = user
+        .and_then(|u| {
+            u.get("name")
+                .or_else(|| u.get("nickname"))
+                .or_else(|| u.get("displayName"))
+                .and_then(Value::as_str)
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let author_handle = user
+        .and_then(|u| {
+            u.get("username")
+                .or_else(|| u.get("urlname"))
+                .or_else(|| u.get("handle"))
+                .and_then(Value::as_str)
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("@{}", s.trim_start_matches('@')));
+
+    let created_at = obj
+        .get("publishedAt")
+        .or_else(|| obj.get("published_at"))
+        .or_else(|| obj.get("publishAt"))
+        .or_else(|| obj.get("createdAt"))
+        .or_else(|| obj.get("created_at"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let mut tags = Vec::new();
+    for key in ["topics", "hashtags", "tags"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            for item in arr {
+                let t = item.as_str().or_else(|| {
+                    item.get("name")
+                        .or_else(|| item.get("displayName"))
+                        .or_else(|| item.get("hashtag").and_then(|h| h.get("name")))
+                        .and_then(Value::as_str)
+                });
+                if let Some(tag) = t {
+                    let clean = tag.trim().trim_start_matches('#');
+                    if !clean.is_empty() && !tags.iter().any(|x| x == clean) {
+                        tags.push(clean.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut metrics = BTreeMap::new();
+    for (src, dst) in [
+        ("likedCount", "likes"),
+        ("likeCount", "likes"),
+        ("like_count", "likes"),
+        ("likes_count", "likes"),
+        ("bookmarkedCount", "bookmarks"),
+        ("commentCount", "replies"),
+        ("comments_count", "replies"),
+    ] {
+        if let Some(v) = obj.get(src).and_then(Value::as_u64) {
+            metrics.insert(dst.to_owned(), json!(v));
+        }
+    }
+
+    Some(ExtractedPagePost {
+        title,
+        text,
+        author,
+        author_handle,
+        created_at,
+        tags,
+        links: Vec::new(),
+        media_urls: Vec::new(),
+        metrics,
+        extraction_source: "next_data".to_owned(),
+    })
+}
+
+fn extract_from_json_ld(blocks: &[Value]) -> Option<ExtractedPagePost> {
+    let target = blocks
+        .iter()
+        .find(|v| json_ld_is_post_type(v))
+        .or_else(|| {
+            blocks.iter().find(|v| {
+                v.get("articleBody").is_some()
+                    || v.get("headline").is_some()
+                    || v.get("text").is_some()
+            })
+        })?;
+
+    let title = target
+        .get("headline")
+        .or_else(|| target.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let text = target
+        .get("articleBody")
+        .or_else(|| target.get("text"))
+        .or_else(|| target.get("description"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if text.is_empty() && title.is_none() {
+        return None;
+    }
+
+    let author_val = target.get("author");
+    let author_obj = match author_val {
+        Some(Value::Array(arr)) => arr.first(),
+        other => other,
+    };
+    let author = author_obj
+        .and_then(|a| a.as_str().or_else(|| a.get("name").and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let author_handle = author_obj
+        .and_then(|a| {
+            a.get("alternateName")
+                .or_else(|| a.get("identifier"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("@{}", s.trim_start_matches('@')));
+
+    let created_at = target
+        .get("datePublished")
+        .or_else(|| target.get("dateCreated"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let mut tags = Vec::new();
+    match target.get("keywords") {
+        Some(Value::String(s)) => {
+            for kw in s.split(',') {
+                let clean = kw.trim().trim_start_matches('#');
+                if !clean.is_empty() && !tags.iter().any(|t| t == clean) {
+                    tags.push(clean.to_owned());
+                }
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for kw in arr.iter().filter_map(Value::as_str) {
+                let clean = kw.trim().trim_start_matches('#');
+                if !clean.is_empty() && !tags.iter().any(|t| t == clean) {
+                    tags.push(clean.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut media_urls = Vec::new();
+    match target.get("image") {
+        Some(Value::String(s)) if !s.is_empty() => media_urls.push(s.clone()),
+        Some(Value::Object(map)) => {
+            if let Some(u) = map.get("url").and_then(Value::as_str) {
+                media_urls.push(u.to_owned());
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for img in arr {
+                if let Some(u) = img
+                    .as_str()
+                    .or_else(|| img.get("url").and_then(Value::as_str))
+                {
+                    if !u.is_empty() && !media_urls.iter().any(|m| m == u) {
+                        media_urls.push(u.to_owned());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut metrics = BTreeMap::new();
+    if let Some(stats) = target.get("interactionStatistic").and_then(Value::as_array) {
+        for stat in stats {
+            let kind = stat
+                .get("interactionType")
+                .and_then(|t| {
+                    t.as_str()
+                        .or_else(|| t.get("@type").and_then(Value::as_str))
+                })
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let count = stat
+                .get("userInteractionCount")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()));
+            if let Some(c) = count {
+                if kind.contains("like") {
+                    metrics.insert("likes".to_owned(), json!(c));
+                } else if kind.contains("comment") || kind.contains("reply") {
+                    metrics.insert("replies".to_owned(), json!(c));
+                } else if kind.contains("share") || kind.contains("repost") {
+                    metrics.insert("reposts".to_owned(), json!(c));
+                }
+            }
+        }
+    }
+
+    Some(ExtractedPagePost {
+        title,
+        text,
+        author,
+        author_handle,
+        created_at,
+        tags,
+        links: Vec::new(),
+        media_urls,
+        metrics,
+        extraction_source: "json_ld".to_owned(),
+    })
+}
+
+/// Extract structured post/article content from an HTML page (including
+/// JS-gated or login-nag SNS pages like Threads, Note, Zenn, Qiita, Mastodon)
+/// via `__NEXT_DATA__`, JSON-LD, or OGP/Twitter meta tags.
+pub fn extract_structured_page_post(
+    html: &str,
+    page_url: &str,
+    _platform: &str,
+) -> Option<ExtractedPagePost> {
+    let ogp = extract_ogp_meta(html);
+
+    if let Some(next) = extract_next_data_json(html) {
+        if let Some(mut post) = extract_from_next_data(&next) {
+            if post.media_urls.is_empty() {
+                if let Some(img) = ogp.get("og:image").or_else(|| ogp.get("twitter:image")) {
+                    post.media_urls.push(img.clone());
+                }
+            }
+            if post.created_at.is_none() {
+                post.created_at = ogp.get("article:published_time").cloned();
+            }
+            return Some(post);
+        }
+    }
+
+    let ld_blocks = extract_json_ld_blocks(html);
+    if let Some(mut post) = extract_from_json_ld(&ld_blocks) {
+        if post.media_urls.is_empty() {
+            if let Some(img) = ogp.get("og:image").or_else(|| ogp.get("twitter:image")) {
+                post.media_urls.push(img.clone());
+            }
+        }
+        if post.author_handle.is_none() {
+            if let Some(creator) = ogp.get("twitter:creator") {
+                post.author_handle = Some(format!("@{}", creator.trim_start_matches('@')));
+            }
+        }
+        return Some(post);
+    }
+
+    // Fallback to OGP / Twitter Card / standard meta tags (effective on Threads,
+    // Instagram, and login-gated SNS shells that still emit rich OGP previews).
+    let title = ogp
+        .get("og:title")
+        .or_else(|| ogp.get("twitter:title"))
+        .cloned();
+    let text = ogp
+        .get("og:description")
+        .or_else(|| ogp.get("twitter:description"))
+        .or_else(|| ogp.get("description"))
+        .cloned()
+        .unwrap_or_default();
+    if title.is_none() && text.is_empty() {
+        return None;
+    }
+
+    let mut author = ogp
+        .get("article:author")
+        .or_else(|| ogp.get("author"))
+        .cloned();
+    let mut author_handle = ogp
+        .get("twitter:creator")
+        .map(|h| format!("@{}", h.trim_start_matches('@')));
+
+    // Threads/Fediverse OGP titles often follow "Display Name (@handle) on Threads"
+    if author_handle.is_none() {
+        if let Some(ref t) = title {
+            if let Some(start) = t.find("(@") {
+                if let Some(end) = t[start + 1..].find(')') {
+                    let h = &t[start + 1..start + 1 + end];
+                    if h.len() > 1 {
+                        author_handle = Some(h.to_owned());
+                        if author.is_none() {
+                            let prefix = t[..start].trim();
+                            if !prefix.is_empty() {
+                                author = Some(prefix.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut media_urls = Vec::new();
+    if let Some(img) = ogp.get("og:image").or_else(|| ogp.get("twitter:image")) {
+        media_urls.push(img.clone());
+    }
+
+    let mut links = Vec::new();
+    if let Some(og_url) = ogp.get("og:url") {
+        if og_url != page_url {
+            links.push(og_url.clone());
+        }
+    }
+
+    let mut tags = Vec::new();
+    if let Some(tag) = ogp.get("article:tag") {
+        tags.push(tag.trim_start_matches('#').to_owned());
+    }
+
+    Some(ExtractedPagePost {
+        title,
+        text,
+        author,
+        author_handle,
+        created_at: ogp.get("article:published_time").cloned(),
+        tags,
+        links,
+        media_urls,
+        metrics: BTreeMap::new(),
+        extraction_source: "ogp_meta".to_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -855,5 +1559,80 @@ mod tests {
         .unwrap();
         assert_eq!(ladder["error"]["elapsed_ms"], 42);
         assert_eq!(ladder["error"]["attempts"][0]["channel"], "nitter");
+    }
+
+    #[test]
+    fn mirror_circuit_breaker_trips_scores_and_recovers() {
+        let cb = MirrorCircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 2,
+            base_cooldown_ms: 5_000,
+            max_cooldown_ms: 60_000,
+        });
+        assert!(!cb.is_open("m1"));
+        assert!((cb.health_score("m1") - 1.0).abs() < f64::EPSILON);
+
+        // Severe failure trips circuit open immediately
+        cb.record_failure("m1", "HTTP 429", true);
+        assert!(cb.is_open("m1"));
+        assert_eq!(cb.health_score("m1"), 0.0);
+
+        // Fast healthy mirror retains high score
+        cb.record_success("m2", 40);
+        assert!(!cb.is_open("m2"));
+        assert!(cb.health_score("m2") > 0.9);
+        assert_eq!(cb.ewma_latency_ms("m2"), Some(40));
+        assert_eq!(cb.health_snapshot("m2").unwrap().total_successes, 1);
+
+        // Recovery closes circuit
+        cb.record_success("m1", 120);
+        assert!(!cb.is_open("m1"));
+        assert!(cb.health_score("m1") > 0.5);
+    }
+
+    #[test]
+    fn structured_page_post_extracts_next_data_json_ld_and_ogp() {
+        let next_html = r#"<html><head><meta property="og:image" content="https://cdn.example/cover.png"/></head>
+        <body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"article":{"title":"Rust Async Guide","bodyHtml":"<p>Fast &amp; clean</p>","publishedAt":"2026-12-10T00:00:00Z","likedCount":99,"user":{"name":"Alice","username":"alice_dev"},"topics":[{"name":"rust"}]}}}}</script></body></html>"#;
+        let p1 = extract_structured_page_post(
+            next_html,
+            "https://zenn.dev/alice_dev/articles/x",
+            "zenn",
+        )
+        .expect("next_data extracted");
+        assert_eq!(p1.extraction_source, "next_data");
+        assert_eq!(p1.title.as_deref(), Some("Rust Async Guide"));
+        assert_eq!(p1.text, "Fast & clean");
+        assert_eq!(p1.author_handle.as_deref(), Some("@alice_dev"));
+        assert_eq!(p1.metrics.get("likes"), Some(&json!(99)));
+        assert_eq!(p1.media_urls, vec!["https://cdn.example/cover.png"]);
+
+        let ld_html = r#"<html><head><script type="application/ld+json">{"@context":"https://schema.org","@type":"SocialMediaPosting","headline":"Threads Update","articleBody":"Launching zero-browser extraction!","datePublished":"2026-12-12T10:00:00Z","author":{"@type":"Person","name":"Bob","alternateName":"bob_rs"},"keywords":["rust","sns"],"interactionStatistic":[{"@type":"InteractionCounter","interactionType":"https://schema.org/LikeAction","userInteractionCount":42}]}</script></head><body>Please log in</body></html>"#;
+        let p2 = extract_structured_page_post(
+            ld_html,
+            "https://www.threads.net/@bob_rs/post/1",
+            "threads",
+        )
+        .expect("json_ld extracted");
+        assert_eq!(p2.extraction_source, "json_ld");
+        assert_eq!(p2.text, "Launching zero-browser extraction!");
+        assert_eq!(p2.author.as_deref(), Some("Bob"));
+        assert_eq!(p2.author_handle.as_deref(), Some("@bob_rs"));
+        assert_eq!(p2.metrics.get("likes"), Some(&json!(42)));
+
+        let ogp_html = r#"<html><head>
+            <meta property="og:title" content="Jane Doe (@janedoe) on Threads"/>
+            <meta property="og:description" content="Pure HTTP OGP extraction works even behind a login wall."/>
+            <meta property="og:image" content="https://cdn.threads.net/img1.jpg"/>
+        </head><body>Log in to continue</body></html>"#;
+        let p3 = extract_structured_page_post(
+            ogp_html,
+            "https://www.threads.net/@janedoe/post/2",
+            "threads",
+        )
+        .expect("ogp extracted");
+        assert_eq!(p3.extraction_source, "ogp_meta");
+        assert_eq!(p3.author.as_deref(), Some("Jane Doe"));
+        assert_eq!(p3.author_handle.as_deref(), Some("@janedoe"));
+        assert!(p3.text.contains("Pure HTTP OGP extraction"));
     }
 }

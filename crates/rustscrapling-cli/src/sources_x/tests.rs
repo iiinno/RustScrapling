@@ -390,10 +390,12 @@ fn test_cfg(fx_base: &str, syn_url: &str, nitter: Vec<String>) -> XConfig {
     XConfig {
         fx_base_url: fx_base.to_owned(),
         syndication_url: syn_url.to_owned(),
+        vx_base_url: None,
         yahoo_realtime_base_url: format!(
             "{}/yahoo-realtime-disabled",
             fx_base.trim_end_matches('/')
         ),
+        hedge_delay_ms: DEFAULT_X_HEDGE_DELAY_MS,
         nitter_instances: nitter,
         nitter_explicit: false,
         cache_path: std::env::temp_dir().join(format!("rscr-unit-x-{nanos}.json")),
@@ -1513,4 +1515,242 @@ fn yahoo_realtime_skipped_for_non_japanese_queries() {
         0,
         "Yahoo! Realtime leg must not be invoked for non-Japanese queries"
     );
+}
+
+#[test]
+fn hedged_racing_and_circuit_breaker_recover_in_ms_over_dead_mirror() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // Simulate a stalled primary FxTwitter mirror (sleeps 2400ms then 503) and a fast VxTwitter mirror (<5ms).
+    let dead_fx_hits = Arc::new(AtomicUsize::new(0));
+    let dead_fx_hits_c = Arc::clone(&dead_fx_hits);
+    let dead_fx = mock_http::LocalMock::spawn(move |_path| {
+        dead_fx_hits_c.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2_400));
+        (503, r#"{"error":"upstream stalled"}"#.to_owned())
+    });
+
+    // Also spawn a fast-failing 429 mirror to prove warm circuit-breaker skips fxembed_v2 in <1ms.
+    let rate_limited_fx_hits = Arc::new(AtomicUsize::new(0));
+    let rate_limited_fx_hits_c = Arc::clone(&rate_limited_fx_hits);
+    let rate_limited_fx = mock_http::LocalMock::spawn(move |path| {
+        if path.starts_with("/2/status/") {
+            rate_limited_fx_hits_c.fetch_add(1, Ordering::SeqCst);
+        }
+        (429, r#"{"error":"rate limited"}"#.to_owned())
+    });
+
+    let fast_vx = mock_http::LocalMock::spawn(|path| {
+        if path.ends_with("/status/99001") {
+            (
+                200,
+                r#"{"tweetID":"99001","text":"Recovered via hedged VxTwitter!","user_screen_name":"fast_dev","user_name":"Fast Dev","date":"Sat Dec 12 10:00:00 +0000 2026","likes":412,"retweets":88,"replies":19,"bookmarks":55,"quotes":14,"lang":"en"}"#.to_owned(),
+            )
+        } else {
+            (404, "{}".to_owned())
+        }
+    });
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // 1. Cold hedged race against stalled primary (2400ms stall baseline vs ~100ms hedge delay).
+    let mut cfg_stalled = test_cfg(
+        &dead_fx.base_url,
+        &format!("{}/syn", dead_fx.base_url),
+        vec![],
+    );
+    cfg_stalled.vx_base_url = Some(fast_vx.base_url.clone());
+    cfg_stalled.hedge_delay_ms = 100;
+    cfg_stalled.timeout = Duration::from_secs(5);
+
+    let t_cold = Instant::now();
+    let res_cold = rt
+        .block_on(run_read(
+            &cfg_stalled,
+            "https://x.com/fast_dev/status/99001",
+            false,
+            20,
+        ))
+        .expect("hedged racing must recover from stalled primary via VxTwitter");
+    let cold_ms = t_cold.elapsed().as_millis();
+
+    assert_eq!(res_cold["channel"], "vxtwitter");
+    assert_eq!(res_cold["post"]["id"], "99001");
+    assert_eq!(res_cold["post"]["bookmarks"], 55);
+    assert_eq!(res_cold["post"]["quotes"], 14);
+    assert!(
+        cold_ms < 1_000,
+        "hedged racing must beat 2400ms sequential stall (took {cold_ms}ms)"
+    );
+
+    // 2. Circuit-breaker proof: trip on 429, then verify second call skips dead mirror in <1ms with 0 HTTP hits.
+    let mut cfg_cb = test_cfg(
+        &rate_limited_fx.base_url,
+        &format!("{}/syn", rate_limited_fx.base_url),
+        vec![],
+    );
+    cfg_cb.vx_base_url = Some(fast_vx.base_url.clone());
+    cfg_cb.hedge_delay_ms = 80;
+
+    let res_first = rt
+        .block_on(run_read(
+            &cfg_cb,
+            "https://x.com/fast_dev/status/99001",
+            false,
+            20,
+        ))
+        .expect("first call recovers via VxTwitter after 429");
+    assert_eq!(res_first["channel"], "vxtwitter");
+    let hits_after_trip = rate_limited_fx_hits.load(Ordering::SeqCst);
+    assert!(
+        hits_after_trip >= 1,
+        "429 mirror should be hit once before tripping"
+    );
+
+    let t_warm = Instant::now();
+    let res_warm = rt
+        .block_on(run_read(
+            &cfg_cb,
+            "https://x.com/fast_dev/status/99001",
+            false,
+            20,
+        ))
+        .expect("warm call must skip tripped mirror via circuit breaker");
+    let warm_ms = t_warm.elapsed().as_millis();
+
+    assert_eq!(res_warm["channel"], "vxtwitter");
+    assert_eq!(
+        rate_limited_fx_hits.load(Ordering::SeqCst),
+        hits_after_trip,
+        "circuit-open primary must receive ZERO HTTP requests on warm call"
+    );
+    let attempts = res_warm["attempts"].as_array().unwrap();
+    assert!(
+        attempts
+            .iter()
+            .any(|a| a["error_kind"] == "circuit_open" && a["elapsed_ms"] == 0),
+        "attempts must record 0ms circuit_open skip: {attempts:?}"
+    );
+    eprintln!(
+        "[PROOF X-READ] sequential_stall_baseline=2400ms | cold_hedged_recovery={cold_ms}ms | warm_circuit_breaker_recovery={warm_ms}ms"
+    );
+}
+
+#[test]
+fn enriched_vxtwitter_and_markdown_rendering_preserve_schema_and_quotes() {
+    let vx = mock_http::LocalMock::spawn(|path| {
+        if path.starts_with("/i/status/99002") {
+            (
+                200,
+                r#"{
+                    "tweetID":"99002",
+                    "text":"Shipping enriched X extraction with media alt text and quote cards.",
+                    "user_screen_name":"builder_rs",
+                    "user_name":"Builder RS",
+                    "date":"Sat Dec 12 12:00:00 +0000 2026",
+                    "likes":1200,
+                    "retweets":310,
+                    "replies":44,
+                    "bookmarks":190,
+                    "quotes":27,
+                    "views":48000,
+                    "replyingTo":"upstream_dev",
+                    "conversationID":"99000",
+                    "media_extended":[
+                        {"type":"image","url":"https://pbs.twimg.com/media/demo1.jpg","altText":"Architecture diagram of hedged racing"}
+                    ],
+                    "qrt":{
+                        "tweetID":"99000",
+                        "text":"Original benchmark post",
+                        "user_screen_name":"upstream_dev",
+                        "user_name":"Upstream Dev",
+                        "likes":500
+                    }
+                }"#
+                .to_owned(),
+            )
+        } else {
+            (404, "{}".to_owned())
+        }
+    });
+
+    let dead = mock_http::LocalMock::spawn(|_| (404, "{}".to_owned()));
+    let mut cfg = test_cfg(&dead.base_url, &format!("{}/syn", dead.base_url), vec![]);
+    cfg.vx_base_url = Some(vx.base_url.clone());
+    cfg.hedge_delay_ms = 20;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt
+        .block_on(run_read(&cfg, "99002", false, 20))
+        .expect("enriched VxTwitter read must succeed");
+
+    let post = &res["post"];
+    assert_eq!(post["id"], "99002");
+    assert_eq!(post["bookmarks"], 190);
+    assert_eq!(post["quotes"], 27);
+    assert_eq!(post["in_reply_to_handle"], "upstream_dev");
+    assert_eq!(post["conversation_id"], "99000");
+    assert_eq!(post["media"][0]["kind"], "image");
+    assert_eq!(
+        post["media"][0]["alt_text"],
+        "Architecture diagram of hedged racing"
+    );
+    assert_eq!(post["quote"]["id"], "99000");
+    assert_eq!(post["quote"]["author_handle"], "upstream_dev");
+
+    let md = render::render_markdown(&res);
+    assert!(md.contains("bookmarks: 190"));
+    assert!(md.contains("quotes: 27"));
+    assert!(md.contains("Architecture diagram of hedged racing"));
+    assert!(md.contains("> Quoted @upstream_dev"));
+}
+
+#[test]
+fn profile_circuit_breaker_skips_dead_fxembed_and_recovers_via_yahoo_realtime() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let fx_hits = Arc::new(AtomicUsize::new(0));
+    let fx_hits_c = Arc::clone(&fx_hits);
+    let dead_fx = mock_http::LocalMock::spawn(move |path| {
+        if path.starts_with("/2/profile/") {
+            fx_hits_c.fetch_add(1, Ordering::SeqCst);
+        }
+        (429, r#"{"error":"rate limited"}"#.to_owned())
+    });
+
+    let yahoo_html = r#"<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"pageData":{"timeline":{"entry":[{"id":"77001","displayTextBody":"Profile post recovered via Yahoo Realtime","createdAt":1797066000,"screenName":"jp_builder","name":"JP Builder","likesCount":18,"rtCount":4,"replyCount":1}]}}}}}</script></head></html>"#;
+    let yahoo = mock_http::LocalMock::spawn(move |_path| (200, yahoo_html.to_owned()));
+
+    let mut cfg = test_cfg(
+        &dead_fx.base_url,
+        &format!("{}/syn", dead_fx.base_url),
+        vec![],
+    );
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo.base_url);
+    cfg.hedge_delay_ms = 50;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let first = rt
+        .block_on(run_profile(&cfg, "jp_builder", 5, false, None, true))
+        .expect("first profile call should recover via Yahoo Realtime");
+    assert_eq!(first["channel"], "yahoo_realtime_profile");
+    assert_eq!(first["posts"][0]["id"], "77001");
+    let hits_after_first = fx_hits.load(Ordering::SeqCst);
+
+    let second = rt
+        .block_on(run_profile(&cfg, "jp_builder", 5, false, None, true))
+        .expect("second profile call should skip tripped FxEmbed v2 profile");
+    assert_eq!(second["channel"], "yahoo_realtime_profile");
+    assert_eq!(
+        fx_hits.load(Ordering::SeqCst),
+        hits_after_first,
+        "tripped fxembed_v2_profile should not be called again while circuit is open"
+    );
+    let attempts = second["attempts"].as_array().unwrap();
+    assert!(attempts
+        .iter()
+        .any(|a| a["channel"] == "fxembed_v2_profile" && a["error_kind"] == "circuit_open"));
 }

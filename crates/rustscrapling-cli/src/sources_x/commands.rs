@@ -12,7 +12,9 @@ use super::http_and_nitter::*;
 use super::parsers::*;
 use super::yahoo_realtime::*;
 use super::*;
-use crate::sources_common::{now_unix_secs as now_epoch_secs, typed_error, SourceErrorKind};
+use crate::sources_common::{
+    global_mirror_breaker, now_unix_secs as now_epoch_secs, typed_error, SourceErrorKind,
+};
 
 const HYDRATION_CONCURRENCY: usize = 10;
 const STATUS_CACHE_TTL_SECS: u64 = 30 * 60; // 30 minutes
@@ -180,252 +182,330 @@ pub fn rank_search_posts(posts: &mut [XPost], required_terms: &[String]) -> bool
 }
 
 // ---------------------------------------------------------------------------
-// Capability 1: `read` (FxEmbed v2 -> FxEmbed v1 -> Syndication) + `--unroll`
+// Capability 1: `read` (Hedged Parallel Racing + Fast Circuit-Breaker across
+// FxEmbed v2, FxEmbed v1, Syndication, VxTwitter) + `--unroll`
 // ---------------------------------------------------------------------------
 
-pub(super) async fn fetch_single_post(
-    client: &HttpClient,
-    cfg: &XConfig,
-    target: &ParsedStatusTarget,
-) -> Result<(XPost, String, Vec<ChannelAttempt>), Vec<ChannelAttempt>> {
-    let mut attempts = Vec::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadLegKind {
+    FxEmbedV2,
+    FxEmbedV1,
+    Syndication,
+    VxTwitter,
+}
 
-    // 1. FxEmbed v2 status: GET /2/status/<id>
-    let v2_url = format!("{}/2/status/{}", cfg.fx_base_url, target.id);
-    let step = Instant::now();
-    match fetch_checked(client, &v2_url, "application/json", cfg.max_body_bytes).await {
-        Ok((resp, body)) => match serde_json::from_str::<Value>(&body) {
-            Ok(json_val) => {
-                let tweet_val = json_val
-                    .get("status")
-                    .or_else(|| json_val.get("tweet"))
-                    .or_else(|| {
-                        json_val
-                            .get("data")
-                            .and_then(|d| d.get("status").or_else(|| d.get("tweet")))
-                    })
-                    .unwrap_or(&json_val);
-                if let Some(post) = parse_fx_tweet(tweet_val, "fxembed_v2") {
-                    attempts.push(ChannelAttempt {
-                        channel: "fxembed_v2".to_owned(),
-                        target: v2_url,
-                        status: Some(resp.status),
-                        outcome: "ok".to_owned(),
-                        error_kind: None,
-                        elapsed_ms: step.elapsed().as_millis() as u64,
-                        detail: None,
-                    });
-                    return Ok((post, "fxembed_v2".to_owned(), attempts));
-                }
-                attempts.push(ChannelAttempt {
-                    channel: "fxembed_v2".to_owned(),
-                    target: v2_url,
-                    status: Some(resp.status),
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(ChannelFailureKind::Empty.as_str().to_owned()),
-                    elapsed_ms: step.elapsed().as_millis() as u64,
-                    detail: Some("response JSON missing status/tweet payload".to_owned()),
-                });
-            }
-            Err(e) => {
-                attempts.push(ChannelAttempt {
-                    channel: "fxembed_v2".to_owned(),
-                    target: v2_url,
-                    status: Some(resp.status),
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
-                    elapsed_ms: step.elapsed().as_millis() as u64,
-                    detail: Some(format!("invalid JSON: {e}")),
-                });
-            }
-        },
-        Err(fail) => {
-            attempts.push(ChannelAttempt {
-                channel: "fxembed_v2".to_owned(),
-                target: v2_url,
-                status: fail.status,
-                outcome: "failed".to_owned(),
-                error_kind: Some(fail.kind.as_str().to_owned()),
-                elapsed_ms: step.elapsed().as_millis() as u64,
-                detail: Some(fail.detail),
-            });
+impl ReadLegKind {
+    fn channel_name(self) -> &'static str {
+        match self {
+            Self::FxEmbedV2 => "fxembed_v2",
+            Self::FxEmbedV1 => "fxembed_v1",
+            Self::Syndication => "syndication",
+            Self::VxTwitter => "vxtwitter",
         }
     }
 
-    // 2. FxEmbed v1 status: GET /<handle_or_i>/status/<id>
-    let handle_seg = target.handle.as_deref().unwrap_or("i");
-    let v1_url = format!("{}/{handle_seg}/status/{}", cfg.fx_base_url, target.id);
-    let step = Instant::now();
-    match fetch_checked(client, &v1_url, "application/json", cfg.max_body_bytes).await {
-        Ok((resp, body)) => match serde_json::from_str::<Value>(&body) {
-            Ok(json_val) => {
-                let tweet_val = json_val
-                    .get("tweet")
-                    .or_else(|| json_val.get("status"))
-                    .unwrap_or(&json_val);
-                if let Some(post) = parse_fx_tweet(tweet_val, "fxembed_v1") {
-                    attempts.push(ChannelAttempt {
-                        channel: "fxembed_v1".to_owned(),
-                        target: v1_url,
-                        status: Some(resp.status),
-                        outcome: "ok".to_owned(),
-                        error_kind: None,
-                        elapsed_ms: step.elapsed().as_millis() as u64,
-                        detail: None,
-                    });
-                    return Ok((post, "fxembed_v1".to_owned(), attempts));
-                }
-                attempts.push(ChannelAttempt {
-                    channel: "fxembed_v1".to_owned(),
-                    target: v1_url,
-                    status: Some(resp.status),
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(ChannelFailureKind::Empty.as_str().to_owned()),
-                    elapsed_ms: step.elapsed().as_millis() as u64,
-                    detail: Some("response JSON missing tweet payload".to_owned()),
-                });
-            }
-            Err(e) => {
-                attempts.push(ChannelAttempt {
-                    channel: "fxembed_v1".to_owned(),
-                    target: v1_url,
-                    status: Some(resp.status),
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
-                    elapsed_ms: step.elapsed().as_millis() as u64,
-                    detail: Some(format!("invalid JSON: {e}")),
-                });
-            }
-        },
-        Err(fail) => {
-            attempts.push(ChannelAttempt {
-                channel: "fxembed_v1".to_owned(),
-                target: v1_url,
-                status: fail.status,
-                outcome: "failed".to_owned(),
-                error_kind: Some(fail.kind.as_str().to_owned()),
-                elapsed_ms: step.elapsed().as_millis() as u64,
-                detail: Some(fail.detail),
-            });
+    fn priority_rank(self) -> usize {
+        match self {
+            Self::FxEmbedV2 => 0,
+            Self::FxEmbedV1 => 1,
+            Self::Syndication => 2,
+            Self::VxTwitter => 3,
         }
     }
+}
 
-    // 3. Syndication: GET cdn.syndication.twimg.com/tweet-result?id=<id>&token=<tok>
-    let tok = syndication_token(&target.id);
-    let syn_url = format!("{}?id={}&token={tok}", cfg.syndication_url, target.id);
+pub(super) fn mirror_breaker_key(base_url: &str, channel: &str) -> String {
+    let origin = Url::parse(base_url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|_| base_url.to_owned());
+    format!("{origin}|{channel}")
+}
+
+fn is_circuit_tripping_failure(kind: ChannelFailureKind) -> bool {
+    matches!(
+        kind,
+        ChannelFailureKind::BotWall
+            | ChannelFailureKind::RateLimited
+            | ChannelFailureKind::Forbidden
+            | ChannelFailureKind::UpstreamError
+            | ChannelFailureKind::Transport
+    )
+}
+
+#[derive(Clone, Debug)]
+struct PlannedReadLeg {
+    kind: ReadLegKind,
+    url: String,
+    breaker_key: String,
+    custom_ua: Option<String>,
+}
+
+struct ReadLegResult {
+    kind: ReadLegKind,
+    breaker_key: String,
+    post: Option<XPost>,
+    attempt: ChannelAttempt,
+    trip_circuit: bool,
+    trip_reason: Option<String>,
+}
+
+async fn execute_read_leg(
+    client: Arc<HttpClient>,
+    leg: PlannedReadLeg,
+    max_body_bytes: usize,
+) -> ReadLegResult {
+    let channel = leg.kind.channel_name();
     let step = Instant::now();
-    match fetch_checked(client, &syn_url, "application/json", cfg.max_body_bytes).await {
+    let fetch_res = match &leg.custom_ua {
+        Some(ua) => {
+            fetch_checked_with_ua(&client, &leg.url, "application/json", ua, max_body_bytes).await
+        }
+        None => fetch_checked(&client, &leg.url, "application/json", max_body_bytes).await,
+    };
+
+    match fetch_res {
         Ok((resp, body)) => match serde_json::from_str::<Value>(&body) {
             Ok(json_val) => {
-                if let Some(post) = parse_fx_tweet(&json_val, "syndication") {
-                    attempts.push(ChannelAttempt {
-                        channel: "syndication".to_owned(),
-                        target: syn_url,
-                        status: Some(resp.status),
-                        outcome: "ok".to_owned(),
-                        error_kind: None,
-                        elapsed_ms: step.elapsed().as_millis() as u64,
-                        detail: None,
-                    });
-                    return Ok((post, "syndication".to_owned(), attempts));
-                }
-                attempts.push(ChannelAttempt {
-                    channel: "syndication".to_owned(),
-                    target: syn_url,
-                    status: Some(resp.status),
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(ChannelFailureKind::Empty.as_str().to_owned()),
-                    elapsed_ms: step.elapsed().as_millis() as u64,
-                    detail: Some("syndication response missing tweet fields".to_owned()),
-                });
-            }
-            Err(e) => {
-                attempts.push(ChannelAttempt {
-                    channel: "syndication".to_owned(),
-                    target: syn_url,
-                    status: Some(resp.status),
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
-                    elapsed_ms: step.elapsed().as_millis() as u64,
-                    detail: Some(format!("invalid JSON: {e}")),
-                });
-            }
-        },
-        Err(fail) => {
-            attempts.push(ChannelAttempt {
-                channel: "syndication".to_owned(),
-                target: syn_url,
-                status: fail.status,
-                outcome: "failed".to_owned(),
-                error_kind: Some(fail.kind.as_str().to_owned()),
-                elapsed_ms: step.elapsed().as_millis() as u64,
-                detail: Some(fail.detail),
-            });
-        }
-    }
-
-    // 4. VxTwitter API fallback (app UA required; bypassed on local loopback test servers)
-    if !cfg.fx_base_url.contains("127.0.0.1") && !cfg.fx_base_url.contains("localhost") {
-        let vx_url = format!(
-            "https://api.vxtwitter.com/{handle_seg}/status/{}",
-            target.id
-        );
-        let step = Instant::now();
-        match fetch_checked_with_ua(
-            client,
-            &vx_url,
-            "application/json",
-            concat!("RustScrapling/", env!("CARGO_PKG_VERSION")),
-            cfg.max_body_bytes,
-        )
-        .await
-        {
-            Ok((resp, body)) => match serde_json::from_str::<Value>(&body) {
-                Ok(json_val) => {
-                    if let Some(post) = parse_vx_tweet(&json_val) {
-                        attempts.push(ChannelAttempt {
-                            channel: "vxtwitter".to_owned(),
-                            target: vx_url,
+                let parsed = match leg.kind {
+                    ReadLegKind::FxEmbedV2 => {
+                        let tweet_val = json_val
+                            .get("status")
+                            .or_else(|| json_val.get("tweet"))
+                            .or_else(|| {
+                                json_val
+                                    .get("data")
+                                    .and_then(|d| d.get("status").or_else(|| d.get("tweet")))
+                            })
+                            .unwrap_or(&json_val);
+                        parse_fx_tweet(tweet_val, channel)
+                    }
+                    ReadLegKind::FxEmbedV1 => {
+                        let tweet_val = json_val
+                            .get("tweet")
+                            .or_else(|| json_val.get("status"))
+                            .unwrap_or(&json_val);
+                        parse_fx_tweet(tweet_val, channel)
+                    }
+                    ReadLegKind::Syndication => parse_fx_tweet(&json_val, channel),
+                    ReadLegKind::VxTwitter => parse_vx_tweet(&json_val),
+                };
+                if let Some(post) = parsed {
+                    return ReadLegResult {
+                        kind: leg.kind,
+                        breaker_key: leg.breaker_key,
+                        post: Some(post),
+                        attempt: ChannelAttempt {
+                            channel: channel.to_owned(),
+                            target: leg.url,
                             status: Some(resp.status),
                             outcome: "ok".to_owned(),
                             error_kind: None,
                             elapsed_ms: step.elapsed().as_millis() as u64,
                             detail: None,
-                        });
-                        return Ok((post, "vxtwitter".to_owned(), attempts));
-                    }
-                    attempts.push(ChannelAttempt {
-                        channel: "vxtwitter".to_owned(),
-                        target: vx_url,
+                        },
+                        trip_circuit: false,
+                        trip_reason: None,
+                    };
+                }
+                ReadLegResult {
+                    kind: leg.kind,
+                    breaker_key: leg.breaker_key,
+                    post: None,
+                    attempt: ChannelAttempt {
+                        channel: channel.to_owned(),
+                        target: leg.url,
                         status: Some(resp.status),
                         outcome: "failed".to_owned(),
                         error_kind: Some(ChannelFailureKind::Empty.as_str().to_owned()),
                         elapsed_ms: step.elapsed().as_millis() as u64,
-                        detail: Some("vxtwitter response missing tweet fields".to_owned()),
-                    });
+                        detail: Some(format!("{channel} response missing tweet payload")),
+                    },
+                    trip_circuit: false,
+                    trip_reason: None,
                 }
-                Err(e) => {
-                    attempts.push(ChannelAttempt {
-                        channel: "vxtwitter".to_owned(),
-                        target: vx_url,
-                        status: Some(resp.status),
-                        outcome: "failed".to_owned(),
-                        error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
-                        elapsed_ms: step.elapsed().as_millis() as u64,
-                        detail: Some(format!("invalid JSON: {e}")),
-                    });
-                }
+            }
+            Err(e) => ReadLegResult {
+                kind: leg.kind,
+                breaker_key: leg.breaker_key,
+                post: None,
+                attempt: ChannelAttempt {
+                    channel: channel.to_owned(),
+                    target: leg.url,
+                    status: Some(resp.status),
+                    outcome: "failed".to_owned(),
+                    error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
+                    elapsed_ms: step.elapsed().as_millis() as u64,
+                    detail: Some(format!("invalid JSON: {e}")),
+                },
+                trip_circuit: true,
+                trip_reason: Some(format!("invalid JSON: {e}")),
             },
-            Err(fail) => {
-                attempts.push(ChannelAttempt {
-                    channel: "vxtwitter".to_owned(),
-                    target: vx_url,
+        },
+        Err(fail) => {
+            let trip = is_circuit_tripping_failure(fail.kind);
+            let reason = format!("{}: {}", fail.kind.as_str(), fail.detail);
+            ReadLegResult {
+                kind: leg.kind,
+                breaker_key: leg.breaker_key,
+                post: None,
+                attempt: ChannelAttempt {
+                    channel: channel.to_owned(),
+                    target: leg.url,
                     status: fail.status,
                     outcome: "failed".to_owned(),
                     error_kind: Some(fail.kind.as_str().to_owned()),
                     elapsed_ms: step.elapsed().as_millis() as u64,
                     detail: Some(fail.detail),
-                });
+                },
+                trip_circuit: trip,
+                trip_reason: if trip { Some(reason) } else { None },
+            }
+        }
+    }
+}
+
+pub(super) async fn fetch_single_post(
+    client: &Arc<HttpClient>,
+    cfg: &XConfig,
+    target: &ParsedStatusTarget,
+) -> Result<(XPost, String, Vec<ChannelAttempt>), Vec<ChannelAttempt>> {
+    let breaker = global_mirror_breaker();
+    let handle_seg = target.handle.as_deref().unwrap_or("i");
+    let tok = syndication_token(&target.id);
+
+    let mut all_legs = vec![
+        PlannedReadLeg {
+            kind: ReadLegKind::FxEmbedV2,
+            url: format!("{}/2/status/{}", cfg.fx_base_url, target.id),
+            breaker_key: mirror_breaker_key(&cfg.fx_base_url, "fxembed_v2"),
+            custom_ua: None,
+        },
+        PlannedReadLeg {
+            kind: ReadLegKind::FxEmbedV1,
+            url: format!("{}/{handle_seg}/status/{}", cfg.fx_base_url, target.id),
+            breaker_key: mirror_breaker_key(&cfg.fx_base_url, "fxembed_v1"),
+            custom_ua: None,
+        },
+        PlannedReadLeg {
+            kind: ReadLegKind::Syndication,
+            url: format!("{}?id={}&token={tok}", cfg.syndication_url, target.id),
+            breaker_key: mirror_breaker_key(&cfg.syndication_url, "syndication"),
+            custom_ua: None,
+        },
+    ];
+    if let Some(ref vx_base) = cfg.vx_base_url {
+        all_legs.push(PlannedReadLeg {
+            kind: ReadLegKind::VxTwitter,
+            url: format!("{vx_base}/{handle_seg}/status/{}", target.id),
+            breaker_key: mirror_breaker_key(vx_base, "vxtwitter"),
+            custom_ua: Some(concat!("RustScrapling/", env!("CARGO_PKG_VERSION")).to_owned()),
+        });
+    }
+
+    let mut attempts = Vec::new();
+    let mut healthy_legs = Vec::new();
+    for leg in &all_legs {
+        if breaker.is_open(&leg.breaker_key) {
+            attempts.push(ChannelAttempt {
+                channel: leg.kind.channel_name().to_owned(),
+                target: leg.url.clone(),
+                status: None,
+                outcome: "skipped".to_owned(),
+                error_kind: Some("circuit_open".to_owned()),
+                elapsed_ms: 0,
+                detail: Some("skipped by mirror circuit-breaker (<1ms)".to_owned()),
+            });
+        } else {
+            healthy_legs.push(leg.clone());
+        }
+    }
+
+    // Half-open fallback: if every mirror is tripped open, probe all legs in parallel
+    // so the caller is never permanently locked out during recovery.
+    let half_open_all = healthy_legs.is_empty();
+    if half_open_all {
+        attempts.clear();
+        healthy_legs = all_legs;
+    }
+
+    // Order healthy legs by health score descending, then canonical priority rank.
+    healthy_legs.sort_by(|a, b| {
+        let sa = breaker.health_score(&a.breaker_key);
+        let sb = breaker.health_score(&b.breaker_key);
+        sb.partial_cmp(&sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.kind.priority_rank().cmp(&b.kind.priority_rank()))
+    });
+
+    let mut join_set: JoinSet<ReadLegResult> = JoinSet::new();
+    let mut pending = healthy_legs.into_iter();
+    let mut backups_launched = false;
+
+    if half_open_all || cfg.hedge_delay_ms == 0 {
+        for leg in pending.by_ref() {
+            let c = Arc::clone(client);
+            let max_b = cfg.max_body_bytes;
+            join_set.spawn(async move { execute_read_leg(c, leg, max_b).await });
+        }
+        backups_launched = true;
+    } else if let Some(primary) = pending.next() {
+        let c = Arc::clone(client);
+        let max_b = cfg.max_body_bytes;
+        join_set.spawn(async move { execute_read_leg(c, primary, max_b).await });
+    }
+
+    let hedge_sleep = tokio::time::sleep(Duration::from_millis(cfg.hedge_delay_ms));
+    tokio::pin!(hedge_sleep);
+
+    while !join_set.is_empty() {
+        let maybe_res = if !backups_launched {
+            tokio::select! {
+                res = join_set.join_next() => res,
+                () = &mut hedge_sleep => {
+                    backups_launched = true;
+                    for leg in pending.by_ref() {
+                        let c = Arc::clone(client);
+                        let max_b = cfg.max_body_bytes;
+                        join_set.spawn(async move { execute_read_leg(c, leg, max_b).await });
+                    }
+                    continue;
+                }
+            }
+        } else {
+            join_set.join_next().await
+        };
+
+        let Some(joined) = maybe_res else {
+            break;
+        };
+        let Ok(res) = joined else {
+            continue;
+        };
+
+        if let Some(post) = res.post {
+            breaker.record_success(&res.breaker_key, res.attempt.elapsed_ms);
+            attempts.push(res.attempt);
+            join_set.abort_all();
+            return Ok((post, res.kind.channel_name().to_owned(), attempts));
+        }
+
+        if res.trip_circuit {
+            breaker.record_failure(
+                &res.breaker_key,
+                res.trip_reason
+                    .unwrap_or_else(|| "mirror failure".to_owned()),
+                true,
+            );
+        }
+        attempts.push(res.attempt);
+
+        // Primary failed fast before hedge timer -> launch backups immediately!
+        if !backups_launched {
+            backups_launched = true;
+            for leg in pending.by_ref() {
+                let c = Arc::clone(client);
+                let max_b = cfg.max_body_bytes;
+                join_set.spawn(async move { execute_read_leg(c, leg, max_b).await });
             }
         }
     }
@@ -468,7 +548,7 @@ fn parse_vx_tweet(v: &Value) -> Option<XPost> {
         .and_then(parse_timestamp)
         .map(|(_, iso)| iso)
         .or_else(|| v.get("date").and_then(Value::as_str).map(str::to_owned));
-    let media_urls = v
+    let mut media_urls: Vec<String> = v
         .get("mediaURLs")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -478,6 +558,38 @@ fn parse_vx_tweet(v: &Value) -> Option<XPost> {
                 .collect()
         })
         .unwrap_or_default();
+
+    let mut media_items = Vec::new();
+    if let Some(ext) = v.get("media_extended").and_then(Value::as_array) {
+        for item in ext {
+            if let Some(u) = item.get("url").and_then(Value::as_str) {
+                if !media_urls.iter().any(|m| m == u) {
+                    media_urls.push(u.to_owned());
+                }
+                let size = item.get("size");
+                media_items.push(XMediaItem {
+                    url: u.to_owned(),
+                    kind: item.get("type").and_then(Value::as_str).map(str::to_owned),
+                    alt_text: item
+                        .get("altText")
+                        .or_else(|| item.get("alt_text"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    width: size.and_then(|s| s.get("width")).and_then(Value::as_u64),
+                    height: size.and_then(|s| s.get("height")).and_then(Value::as_u64),
+                });
+            }
+        }
+    }
+
+    let card = extract_fx_card(v);
+    let quote = v
+        .get("qrt")
+        .or_else(|| v.get("quoted_status"))
+        .and_then(parse_vx_tweet)
+        .map(Box::new);
+
     Some(XPost {
         id,
         url,
@@ -490,12 +602,25 @@ fn parse_vx_tweet(v: &Value) -> Option<XPost> {
         retweets: v.get("retweets").and_then(Value::as_u64),
         replies: v.get("replies").and_then(Value::as_u64),
         views: v.get("views").and_then(Value::as_u64),
+        bookmarks: v.get("bookmarks").and_then(Value::as_u64),
+        quotes_count: v.get("quotes").and_then(Value::as_u64),
         lang: v.get("lang").and_then(Value::as_str).map(str::to_owned),
         in_reply_to_id: v
             .get("replyingToID")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        in_reply_to_handle: v
+            .get("replyingTo")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        conversation_id: v
+            .get("conversationID")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         media_urls,
+        media_items,
+        card,
+        quote,
         source_channel: Some("vxtwitter".to_owned()),
         kind: Some("post".to_owned()),
         hydrated: Some(true),
@@ -665,14 +790,32 @@ fn apply_hydrated_fields(dst: &mut XPost, full: XPost) -> bool {
     if full.views.is_some() {
         dst.views = full.views;
     }
+    if full.bookmarks.is_some() {
+        dst.bookmarks = full.bookmarks;
+    }
+    if full.quotes_count.is_some() {
+        dst.quotes_count = full.quotes_count;
+    }
     if full.lang.is_some() {
         dst.lang = full.lang;
     }
     if full.in_reply_to_id.is_some() {
         dst.in_reply_to_id = full.in_reply_to_id;
     }
+    if full.in_reply_to_handle.is_some() {
+        dst.in_reply_to_handle = full.in_reply_to_handle;
+    }
+    if full.conversation_id.is_some() {
+        dst.conversation_id = full.conversation_id;
+    }
     if !full.media_urls.is_empty() {
         dst.media_urls = full.media_urls;
+    }
+    if !full.media_items.is_empty() {
+        dst.media_items = full.media_items;
+    }
+    if full.card.is_some() {
+        dst.card = full.card;
     }
     if full.quote.is_some() {
         dst.quote = full.quote;
@@ -782,7 +925,11 @@ pub(super) async fn run_read(
 ) -> Result<Value, String> {
     let total_start = Instant::now();
     let target = parse_status_target(target_raw)?;
-    let client = build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes)?;
+    let client = Arc::new(build_http_client(
+        cfg.timeout,
+        cfg.direct,
+        cfg.max_body_bytes,
+    )?);
 
     let (mut post, channel, mut attempts) = match fetch_single_post(&client, cfg, &target).await {
         Ok(res) => res,
@@ -1203,16 +1350,37 @@ pub(super) async fn run_profile(
             .or_else(|| env_non_empty("RUSTSCRAPLING_SEARCH_PROVIDER_URL"))
     };
 
-    // 1. Fetch FxEmbed v1 user metadata in parallel with FxEmbed v2 profile statuses (1 retry)
+    // 1. Hedged parallel racing across FxEmbed v2 profile + Yahoo! Realtime `ID:<handle>`
+    //    with fast (<1ms) circuit-breaker skipping for dead/rate-limited mirrors, alongside
+    //    FxEmbed v1 user metadata and local search hydration.
+    let breaker = global_mirror_breaker();
+    let fx_profile_bkey = mirror_breaker_key(&cfg.fx_base_url, "fxembed_v2_profile");
+    let yahoo_profile_bkey =
+        mirror_breaker_key(&cfg.yahoo_realtime_base_url, "yahoo_realtime_profile");
+
     let with_replies_flag = if with_replies { "1" } else { "0" };
     let fx_url = format!(
         "{}/2/profile/{handle}/statuses?count={count}&with_replies={with_replies_flag}",
         cfg.fx_base_url
     );
+    let fx_open = breaker.is_open(&fx_profile_bkey);
+    let yahoo_open = breaker.is_open(&yahoo_profile_bkey);
 
     let v2_fut = async {
         let mut v2_attempts = Vec::new();
         let mut v2_posts: Vec<XPost> = Vec::new();
+        if fx_open {
+            v2_attempts.push(ChannelAttempt {
+                channel: "fxembed_v2_profile".to_owned(),
+                target: fx_url.clone(),
+                status: None,
+                outcome: "skipped".to_owned(),
+                error_kind: Some("circuit_open".to_owned()),
+                elapsed_ms: 0,
+                detail: Some("skipped by mirror circuit-breaker (<1ms)".to_owned()),
+            });
+            return (v2_posts, v2_attempts);
+        }
         for attempt_idx in 0..2 {
             let step = Instant::now();
             match fetch_checked(&client, &fx_url, "application/json", cfg.max_body_bytes).await {
@@ -1235,13 +1403,15 @@ pub(super) async fn run_profile(
                             .unwrap_or_default();
 
                         if !posts.is_empty() {
+                            let elapsed = step.elapsed().as_millis() as u64;
+                            breaker.record_success(&fx_profile_bkey, elapsed);
                             v2_attempts.push(ChannelAttempt {
                                 channel: "fxembed_v2_profile".to_owned(),
                                 target: fx_url.clone(),
                                 status: Some(resp.status),
                                 outcome: "ok".to_owned(),
                                 error_kind: None,
-                                elapsed_ms: step.elapsed().as_millis() as u64,
+                                elapsed_ms: elapsed,
                                 detail: if attempt_idx == 1 {
                                     Some("succeeded on retry".to_owned())
                                 } else {
@@ -1265,6 +1435,11 @@ pub(super) async fn run_profile(
                         break;
                     }
                     Err(e) => {
+                        breaker.record_failure(
+                            &fx_profile_bkey,
+                            format!("invalid JSON: {e}"),
+                            true,
+                        );
                         v2_attempts.push(ChannelAttempt {
                             channel: "fxembed_v2_profile".to_owned(),
                             target: fx_url.clone(),
@@ -1277,6 +1452,13 @@ pub(super) async fn run_profile(
                     }
                 },
                 Err(fail) => {
+                    if is_circuit_tripping_failure(fail.kind) {
+                        breaker.record_failure(
+                            &fx_profile_bkey,
+                            format!("{}: {}", fail.kind.as_str(), fail.detail),
+                            true,
+                        );
+                    }
                     v2_attempts.push(ChannelAttempt {
                         channel: "fxembed_v2_profile".to_owned(),
                         target: fx_url.clone(),
@@ -1291,6 +1473,8 @@ pub(super) async fn run_profile(
                         ChannelFailureKind::RedirectBlocked
                             | ChannelFailureKind::NotFound
                             | ChannelFailureKind::Forbidden
+                            | ChannelFailureKind::RateLimited
+                            | ChannelFailureKind::BotWall
                     ) {
                         break;
                     }
@@ -1298,6 +1482,61 @@ pub(super) async fn run_profile(
             }
         }
         (v2_posts, v2_attempts)
+    };
+
+    let yahoo_fut = async {
+        if yahoo_open {
+            return (
+                Vec::<XPost>::new(),
+                vec![ChannelAttempt {
+                    channel: "yahoo_realtime_profile".to_owned(),
+                    target: format!("{}/search?p=ID%3A{handle}", cfg.yahoo_realtime_base_url),
+                    status: None,
+                    outcome: "skipped".to_owned(),
+                    error_kind: Some("circuit_open".to_owned()),
+                    elapsed_ms: 0,
+                    detail: Some("skipped by mirror circuit-breaker (<1ms)".to_owned()),
+                }],
+            );
+        }
+        let step = Instant::now();
+        let yahoo_query = format!("ID:{handle}");
+        let yahoo_leg = run_yahoo_realtime_timeline_leg(
+            cfg,
+            &yahoo_query,
+            count,
+            false,
+            "yahoo_realtime_profile",
+        )
+        .await;
+        let mut y_posts: Vec<XPost> = yahoo_leg
+            .posts
+            .into_iter()
+            .filter(|p| {
+                p.author_handle
+                    .as_deref()
+                    .is_none_or(|h| h.eq_ignore_ascii_case(&handle))
+                    && (with_replies || p.in_reply_to_id.is_none())
+            })
+            .collect();
+        y_posts.sort_by(|a, b| {
+            b.created_epoch
+                .unwrap_or(0)
+                .cmp(&a.created_epoch.unwrap_or(0))
+                .then_with(|| b.likes.unwrap_or(0).cmp(&a.likes.unwrap_or(0)))
+        });
+        y_posts.truncate(count);
+        if !y_posts.is_empty() {
+            breaker.record_success(&yahoo_profile_bkey, step.elapsed().as_millis() as u64);
+        } else if yahoo_leg.attempts.iter().any(|a| {
+            matches!(
+                a.error_kind.as_deref(),
+                Some("bot_wall" | "rate_limited" | "forbidden" | "upstream_error" | "transport")
+            )
+        }) {
+            breaker.record_failure(&yahoo_profile_bkey, "yahoo_realtime_profile failure", true);
+        }
+        (y_posts, yahoo_leg.attempts)
     };
 
     let local_fut = async {
@@ -1333,16 +1572,77 @@ pub(super) async fn run_profile(
         Some((leg, hydrated))
     };
 
-    let ((mut profile_meta, profile_attempt), (mut v2_posts, v2_attempts), local_hit) = tokio::join!(
+    // Race FxEmbed v2 profile vs Yahoo! Realtime profile (hedged so a hanging FxEmbed
+    // mirror never blocks Yahoo! Realtime recovery), while fetching profile metadata
+    // and local search in parallel.
+    let profile_race_fut = async {
+        let mut v2_fut = std::pin::pin!(v2_fut);
+        let mut yahoo_fut = std::pin::pin!(yahoo_fut);
+        let mut v2_done: Option<(Vec<XPost>, Vec<ChannelAttempt>)> = None;
+        let mut yahoo_done: Option<(Vec<XPost>, Vec<ChannelAttempt>)> = None;
+
+        if fx_open {
+            // FxEmbed circuit is open: run it (instant <1ms skip) and Yahoo immediately.
+            let (v2_res, y_res) = tokio::join!(v2_fut, yahoo_fut);
+            v2_done = Some(v2_res);
+            yahoo_done = Some(y_res);
+        } else {
+            let hedge_timer = tokio::time::sleep(Duration::from_millis(cfg.hedge_delay_ms));
+            tokio::pin!(hedge_timer);
+            let mut yahoo_started = false;
+
+            tokio::select! {
+                res = &mut v2_fut => {
+                    if !res.0.is_empty() {
+                        v2_done = Some(res);
+                    } else {
+                        v2_done = Some(res);
+                        yahoo_done = Some(yahoo_fut.as_mut().await);
+                    }
+                }
+                () = &mut hedge_timer => {
+                    yahoo_started = true;
+                }
+            }
+
+            if yahoo_started {
+                tokio::select! {
+                    res = &mut v2_fut => {
+                        if !res.0.is_empty() {
+                            v2_done = Some(res);
+                        } else {
+                            v2_done = Some(res);
+                            yahoo_done = Some(yahoo_fut.as_mut().await);
+                        }
+                    }
+                    res = &mut yahoo_fut => {
+                        if !res.0.is_empty() {
+                            yahoo_done = Some(res);
+                        } else {
+                            yahoo_done = Some(res);
+                            v2_done = Some(v2_fut.as_mut().await);
+                        }
+                    }
+                }
+            }
+        }
+        (v2_done, yahoo_done)
+    };
+
+    let ((mut profile_meta, profile_attempt), (v2_done, yahoo_done), local_hit) = tokio::join!(
         fetch_fx_user_profile(&client, cfg, &handle),
-        v2_fut,
+        profile_race_fut,
         local_fut
     );
 
     if profile_meta.is_some() {
         attempts.push(profile_attempt.clone());
     }
-    attempts.extend(v2_attempts);
+    let mut v2_posts = Vec::new();
+    if let Some((posts, v2_attempts)) = v2_done {
+        attempts.extend(v2_attempts);
+        v2_posts = posts;
+    }
 
     if !v2_posts.is_empty() {
         let freshness = compute_freshness(&v2_posts);
@@ -1375,34 +1675,8 @@ pub(super) async fn run_profile(
     }
 
     // 1b. Yahoo! Realtime Search `ID:<handle>` timeline retrieval leg
-    {
-        let yahoo_query = format!("ID:{handle}");
-        let yahoo_leg = run_yahoo_realtime_timeline_leg(
-            cfg,
-            &yahoo_query,
-            count,
-            false,
-            "yahoo_realtime_profile",
-        )
-        .await;
-        attempts.extend(yahoo_leg.attempts);
-        let mut y_posts: Vec<XPost> = yahoo_leg
-            .posts
-            .into_iter()
-            .filter(|p| {
-                p.author_handle
-                    .as_deref()
-                    .is_none_or(|h| h.eq_ignore_ascii_case(&handle))
-                    && (with_replies || p.in_reply_to_id.is_none())
-            })
-            .collect();
-        y_posts.sort_by(|a, b| {
-            b.created_epoch
-                .unwrap_or(0)
-                .cmp(&a.created_epoch.unwrap_or(0))
-                .then_with(|| b.likes.unwrap_or(0).cmp(&a.likes.unwrap_or(0)))
-        });
-        y_posts.truncate(count);
+    if let Some((mut y_posts, y_attempts)) = yahoo_done {
+        attempts.extend(y_attempts);
         if !y_posts.is_empty() {
             let freshness = compute_freshness(&y_posts);
             let mut escaped = 0usize;
