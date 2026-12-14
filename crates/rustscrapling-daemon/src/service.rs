@@ -3,7 +3,7 @@ use crate::persistence::{
 };
 use crate::protocol::{
     DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult, FetchTier,
-    LimitBreakInfo, NetworkRecord, Status,
+    LimitBreakInfo, NetworkRecord, Status, WarmPoolStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -144,6 +144,8 @@ struct Shared {
     backend: Arc<dyn FetchBackend>,
     tools: Option<Arc<dyn ToolHost>>,
     browser_idle_stats: SyncMutex<Option<IdleStatsFn>>,
+    warm_pool_stats: SyncMutex<Option<WarmPoolStatsFn>>,
+    warm_pool_evictor: SyncMutex<Option<WarmPoolEvictorFn>>,
     config: DaemonConfig,
     persistence: Persistence,
     inflight: SyncMutex<HashMap<String, Arc<Inflight>>>,
@@ -173,6 +175,8 @@ impl Shared {
             backend,
             tools: None,
             browser_idle_stats: SyncMutex::new(None),
+            warm_pool_stats: SyncMutex::new(None),
+            warm_pool_evictor: SyncMutex::new(None),
             config,
             persistence,
             inflight: SyncMutex::new(HashMap::new()),
@@ -624,6 +628,7 @@ impl Shared {
 
     fn status(&self, address: &str) -> Status {
         let (browsers_closed_idle, browser_idle_relaunches) = self.read_browser_idle_stats();
+        let warm_pool = self.read_warm_pool_stats();
         Status {
             pid: std::process::id(),
             address: address.into(),
@@ -641,6 +646,7 @@ impl Shared {
             session_http_errors: self.session_http_errors.load(Ordering::Relaxed),
             session_browser: self.session_browser.load(Ordering::Relaxed),
             session_browser_errors: self.session_browser_errors.load(Ordering::Relaxed),
+            warm_pool,
         }
     }
 }
@@ -1118,10 +1124,13 @@ async fn handle(
                             Err(err) => DaemonResponse::Error(err),
                         }
                     }
-                    DaemonRequest::AuthRelease { session } => DaemonResponse::AuthReleased {
-                        session,
-                        released: true,
-                    },
+                    DaemonRequest::AuthRelease { session } => {
+                        shared.evict_warm_pool_profile(&session);
+                        DaemonResponse::AuthReleased {
+                            session,
+                            released: true,
+                        }
+                    }
                 }
             }
             Ok(_) => {
@@ -1660,6 +1669,24 @@ impl Shared {
             .map(|f| f())
             .unwrap_or((0, 0))
     }
+
+    fn read_warm_pool_stats(&self) -> WarmPoolStatus {
+        self.warm_pool_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_default()
+    }
+
+    fn evict_warm_pool_profile(&self, profile_key: &str) -> usize {
+        self.warm_pool_evictor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|f| f(profile_key))
+            .unwrap_or(0)
+    }
 }
 
 impl DaemonServer {
@@ -1672,9 +1699,31 @@ impl DaemonServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
     }
+
+    /// Attach a lock-free telemetry callback returning [`WarmPoolStatus`]
+    /// for `DaemonRequest::Status` (De-Obscura Pillar B).
+    pub fn set_warm_pool_stats(&self, provider: WarmPoolStatsFn) {
+        *self
+            .shared
+            .warm_pool_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
+    }
+
+    /// Attach a callback invoked on `DaemonRequest::AuthRelease` to evict any
+    /// idle warm browser slots bound to that profile key.
+    pub fn set_warm_pool_evictor(&self, evictor: WarmPoolEvictorFn) {
+        *self
+            .shared
+            .warm_pool_evictor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evictor);
+    }
 }
 
 type IdleStatsFn = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
+type WarmPoolStatsFn = Arc<dyn Fn() -> WarmPoolStatus + Send + Sync>;
+type WarmPoolEvictorFn = Arc<dyn Fn(&str) -> usize + Send + Sync>;
 
 #[cfg(test)]
 mod cloudflare_prewarm_state_tests {
