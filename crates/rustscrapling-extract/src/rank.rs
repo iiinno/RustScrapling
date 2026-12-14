@@ -28,16 +28,20 @@ fn is_cjk(c: char) -> bool {
 /// overlapping character bigrams so a query works without word boundaries.
 /// Other alphabetic words are case-folded and split at punctuation.
 pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagraph> {
+    rank_paragraphs_owned(paragraphs.to_vec(), query)
+}
+
+pub(crate) fn rank_paragraphs_owned(paragraphs: Vec<String>, query: &str) -> Vec<RankedParagraph> {
     let mut result: Vec<_> = paragraphs
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(index, text)| RankedParagraph {
             index,
-            text: text.clone(),
+            text,
             score: 0.0,
         })
         .collect();
-    if paragraphs.is_empty() || query.trim().is_empty() {
+    if result.is_empty() || query.trim().is_empty() {
         return result;
     }
 
@@ -53,12 +57,9 @@ pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagrap
         }
     }
     let q_len = query_terms.len();
-    let mut query_map: HashMap<&str, usize> = HashMap::with_capacity(q_len);
-    for (i, t) in query_terms.iter().enumerate() {
-        query_map.insert(t.as_str(), i);
-    }
+    let q_index = QueryIndex::new(&query_terms);
 
-    let n_docs = paragraphs.len();
+    let n_docs = result.len();
     let mut doc_lengths = Vec::<usize>::with_capacity(n_docs);
     let mut total_tokens = 0usize;
     let mut df = vec![0usize; q_len];
@@ -69,9 +70,9 @@ pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagrap
     let mut word_buf = String::with_capacity(64);
     let mut cur_tf = vec![0usize; q_len];
 
-    for p in paragraphs {
+    for p in &result {
         cur_tf.fill(0);
-        let doc_len = stream_tokenize_counts(p, &query_map, &mut word_buf, &mut cur_tf);
+        let doc_len = stream_tokenize_counts(&p.text, &q_index, &mut word_buf, &mut cur_tf);
         doc_lengths.push(doc_len);
         total_tokens += doc_len;
 
@@ -119,19 +120,22 @@ pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagrap
     if any_positive {
         let mut norm_texts = Vec::<String>::with_capacity(n_docs);
         let mut non_ws_lens = Vec::<usize>::with_capacity(n_docs);
-        let mut norm_counts = HashMap::<String, usize>::with_capacity(n_docs);
         let mut max_non_ws_chars = 0usize;
 
-        for p in paragraphs {
-            let (norm, non_ws) = normalize_for_dedup_and_len(p);
+        for p in &result {
+            let (norm, non_ws) = normalize_for_dedup_and_len(&p.text);
             if non_ws > max_non_ws_chars {
                 max_non_ws_chars = non_ws;
             }
             non_ws_lens.push(non_ws);
-            if !norm.is_empty() {
-                *norm_counts.entry(norm.clone()).or_default() += 1;
-            }
             norm_texts.push(norm);
+        }
+
+        let mut norm_counts = HashMap::<&str, usize>::with_capacity(n_docs);
+        for norm in &norm_texts {
+            if !norm.is_empty() {
+                *norm_counts.entry(norm.as_str()).or_default() += 1;
+            }
         }
 
         let mut seen_norms = HashSet::<&str>::with_capacity(n_docs);
@@ -163,34 +167,175 @@ pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagrap
     result
 }
 
+struct QueryIndex<'a> {
+    ascii_words: Vec<(&'a [u8], usize)>,
+    ascii_len_mask: u64,
+    ascii_first_mask: u64,
+    cjk_bigrams: Vec<(u64, usize)>,
+    cjk_first_mask: u64,
+    cjk_unigrams: Vec<(char, usize)>,
+    other_words: HashMap<&'a str, usize>,
+}
+
+impl<'a> QueryIndex<'a> {
+    fn new(query_terms: &'a [String]) -> Self {
+        let mut ascii_words = Vec::new();
+        let mut ascii_len_mask = 0u64;
+        let mut ascii_first_mask = 0u64;
+        let mut cjk_bigrams = Vec::new();
+        let mut cjk_first_mask = 0u64;
+        let mut cjk_unigrams = Vec::new();
+        let mut other_words = HashMap::new();
+
+        for (i, term) in query_terms.iter().enumerate() {
+            if term.is_ascii() {
+                let bytes = term.as_bytes();
+                if !bytes.is_empty() {
+                    ascii_words.push((bytes, i));
+                    ascii_len_mask |= 1u64 << bytes.len().min(63);
+                    ascii_first_mask |= 1u64 << (bytes[0] & 63);
+                }
+            } else {
+                let mut chars = term.chars();
+                if let Some(c1) = chars.next() {
+                    if is_cjk(c1) {
+                        match (chars.next(), chars.next()) {
+                            (None, _) => cjk_unigrams.push((c1, i)),
+                            (Some(c2), None) if is_cjk(c2) => {
+                                let key = ((c1 as u64) << 32) | (c2 as u64);
+                                cjk_bigrams.push((key, i));
+                                cjk_first_mask |= 1u64 << ((c1 as u32) & 63);
+                            }
+                            _ => {
+                                other_words.insert(term.as_str(), i);
+                            }
+                        }
+                    } else {
+                        other_words.insert(term.as_str(), i);
+                    }
+                }
+            }
+        }
+
+        Self {
+            ascii_words,
+            ascii_len_mask,
+            ascii_first_mask,
+            cjk_bigrams,
+            cjk_first_mask,
+            cjk_unigrams,
+            other_words,
+        }
+    }
+
+    #[inline]
+    fn match_ascii_raw(&self, word: &[u8], cur_tf: &mut [usize]) {
+        if self.ascii_words.is_empty() {
+            return;
+        }
+        let len_bit = 1u64 << word.len().min(63);
+        if self.ascii_len_mask & len_bit == 0 {
+            return;
+        }
+        let first_lower = word[0].to_ascii_lowercase();
+        if self.ascii_first_mask & (1u64 << (first_lower & 63)) == 0 {
+            return;
+        }
+        for &(target, q_idx) in &self.ascii_words {
+            if target.len() == word.len() && word.eq_ignore_ascii_case(target) {
+                cur_tf[q_idx] += 1;
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn match_word_lower(&self, word: &str, cur_tf: &mut [usize]) {
+        if word.is_ascii() {
+            let bytes = word.as_bytes();
+            let len_bit = 1u64 << bytes.len().min(63);
+            if self.ascii_len_mask & len_bit == 0 {
+                return;
+            }
+            if self.ascii_first_mask & (1u64 << (bytes[0] & 63)) == 0 {
+                return;
+            }
+            for &(target, q_idx) in &self.ascii_words {
+                if target == bytes {
+                    cur_tf[q_idx] += 1;
+                    return;
+                }
+            }
+        } else if !self.other_words.is_empty() {
+            if let Some(&q_idx) = self.other_words.get(word) {
+                cur_tf[q_idx] += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn match_cjk_bigram(&self, prev: char, cur: char, cur_tf: &mut [usize]) {
+        if self.cjk_first_mask & (1u64 << ((prev as u32) & 63)) == 0 {
+            return;
+        }
+        let key = ((prev as u64) << 32) | (cur as u64);
+        for &(target, q_idx) in &self.cjk_bigrams {
+            if target == key {
+                cur_tf[q_idx] += 1;
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn match_cjk_unigram(&self, c: char, cur_tf: &mut [usize]) {
+        for &(target, q_idx) in &self.cjk_unigrams {
+            if target == c {
+                cur_tf[q_idx] += 1;
+                return;
+            }
+        }
+    }
+}
+
 /// Zero-allocation streaming tokenizer that counts total tokens and updates
-/// term frequencies only for terms present in `query_map`.
+/// term frequencies only for terms present in `q_index`.
 fn stream_tokenize_counts(
     input: &str,
-    query_map: &HashMap<&str, usize>,
+    q_index: &QueryIndex<'_>,
     word_buf: &mut String,
     cur_tf: &mut [usize],
 ) -> usize {
+    if input.is_ascii() {
+        let bytes = input.as_bytes();
+        let mut total_tokens = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            total_tokens += 1;
+            q_index.match_ascii_raw(&bytes[start..i], cur_tf);
+        }
+        return total_tokens;
+    }
+
     let mut total_tokens = 0usize;
     let mut prev_cjk: Option<char> = None;
     let mut cjk_run_len = 0usize;
-    let mut cjk_buf = [0u8; 8];
 
     let flush_word = |word: &mut String, total: &mut usize, tf: &mut [usize]| {
         if !word.is_empty() {
             *total += 1;
-            if let Some(&q_idx) = query_map.get(word.as_str()) {
-                tf[q_idx] += 1;
-            }
+            q_index.match_word_lower(word.as_str(), tf);
             word.clear();
-        }
-    };
-
-    let flush_single_cjk = |c: char, total: &mut usize, tf: &mut [usize], buf: &mut [u8; 8]| {
-        *total += 1;
-        let s = c.encode_utf8(buf);
-        if let Some(&q_idx) = query_map.get(&*s) {
-            tf[q_idx] += 1;
         }
     };
 
@@ -199,7 +344,8 @@ fn stream_tokenize_counts(
         if raw_c.is_ascii() {
             let c = raw_c.to_ascii_lowercase();
             if cjk_run_len == 1 {
-                flush_single_cjk(prev_cjk.unwrap(), &mut total_tokens, cur_tf, &mut cjk_buf);
+                total_tokens += 1;
+                q_index.match_cjk_unigram(prev_cjk.unwrap(), cur_tf);
             }
             cjk_run_len = 0;
             prev_cjk = None;
@@ -212,13 +358,7 @@ fn stream_tokenize_counts(
             flush_word(word_buf, &mut total_tokens, cur_tf);
             if let Some(prev) = prev_cjk {
                 total_tokens += 1;
-                let n1 = prev.encode_utf8(&mut cjk_buf[..4]).len();
-                let n2 = raw_c.encode_utf8(&mut cjk_buf[n1..n1 + 4]).len();
-                if let Ok(bigram) = std::str::from_utf8(&cjk_buf[..n1 + n2]) {
-                    if let Some(&q_idx) = query_map.get(bigram) {
-                        cur_tf[q_idx] += 1;
-                    }
-                }
+                q_index.match_cjk_bigram(prev, raw_c, cur_tf);
             }
             prev_cjk = Some(raw_c);
             cjk_run_len += 1;
@@ -228,36 +368,22 @@ fn stream_tokenize_counts(
                     flush_word(word_buf, &mut total_tokens, cur_tf);
                     if let Some(prev) = prev_cjk {
                         total_tokens += 1;
-                        let n1 = prev.encode_utf8(&mut cjk_buf[..4]).len();
-                        let n2 = c.encode_utf8(&mut cjk_buf[n1..n1 + 4]).len();
-                        if let Ok(bigram) = std::str::from_utf8(&cjk_buf[..n1 + n2]) {
-                            if let Some(&q_idx) = query_map.get(bigram) {
-                                cur_tf[q_idx] += 1;
-                            }
-                        }
+                        q_index.match_cjk_bigram(prev, c, cur_tf);
                     }
                     prev_cjk = Some(c);
                     cjk_run_len += 1;
                 } else if c.is_alphanumeric() {
                     if cjk_run_len == 1 {
-                        flush_single_cjk(
-                            prev_cjk.unwrap(),
-                            &mut total_tokens,
-                            cur_tf,
-                            &mut cjk_buf,
-                        );
+                        total_tokens += 1;
+                        q_index.match_cjk_unigram(prev_cjk.unwrap(), cur_tf);
                     }
                     cjk_run_len = 0;
                     prev_cjk = None;
                     word_buf.push(c);
                 } else {
                     if cjk_run_len == 1 {
-                        flush_single_cjk(
-                            prev_cjk.unwrap(),
-                            &mut total_tokens,
-                            cur_tf,
-                            &mut cjk_buf,
-                        );
+                        total_tokens += 1;
+                        q_index.match_cjk_unigram(prev_cjk.unwrap(), cur_tf);
                     }
                     cjk_run_len = 0;
                     prev_cjk = None;
@@ -267,7 +393,8 @@ fn stream_tokenize_counts(
         }
     }
     if cjk_run_len == 1 {
-        flush_single_cjk(prev_cjk.unwrap(), &mut total_tokens, cur_tf, &mut cjk_buf);
+        total_tokens += 1;
+        q_index.match_cjk_unigram(prev_cjk.unwrap(), cur_tf);
     }
     flush_word(word_buf, &mut total_tokens, cur_tf);
     total_tokens
@@ -313,17 +440,60 @@ fn normalize_for_dedup_and_len(text: &str) -> (String, usize) {
     (out, non_ws)
 }
 
-#[inline]
-fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
-        return true;
+fn has_citation_marker(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            let rest = &bytes[i..];
+            match b {
+                b' ' => {
+                    if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b" et al.") {
+                        return true;
+                    }
+                }
+                b'd' | b'D' => {
+                    if (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"doi:"))
+                        || (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"doi.org/"))
+                    {
+                        return true;
+                    }
+                }
+                b'p' | b'P' => {
+                    if (rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"pmid:"))
+                        || (rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"pmcid:"))
+                    {
+                        return true;
+                    }
+                }
+                b'i' | b'I' => {
+                    if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"isbn ") {
+                        return true;
+                    }
+                }
+                b'a' | b'A' => {
+                    if rest.len() >= 26
+                        && rest[..26].eq_ignore_ascii_case(b"archived from the original")
+                    {
+                        return true;
+                    }
+                }
+                b'r' | b'R' => {
+                    if rest.len() >= 13 && rest[..13].eq_ignore_ascii_case(b"retrieved on ") {
+                        return true;
+                    }
+                }
+                b'.' if rest.len() >= 12 && rest[..12].eq_ignore_ascii_case(b". retrieved ") => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
     }
-    if hb.len() < nb.len() {
-        return false;
-    }
-    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+    false
 }
 
 /// Detect academic bibliography / reference list lines that pack query keywords
@@ -334,16 +504,7 @@ pub(crate) fn looks_like_citation(text: &str) -> bool {
     if trimmed.is_empty() || trimmed.len() > 360 * 4 || trimmed.chars().take(361).count() > 360 {
         return false;
     }
-    if contains_ascii_icase(trimmed, " et al.")
-        || contains_ascii_icase(trimmed, "doi:")
-        || contains_ascii_icase(trimmed, "doi.org/")
-        || contains_ascii_icase(trimmed, "pmid:")
-        || contains_ascii_icase(trimmed, "pmcid:")
-        || contains_ascii_icase(trimmed, "isbn ")
-        || contains_ascii_icase(trimmed, "archived from the original")
-        || contains_ascii_icase(trimmed, "retrieved on ")
-        || contains_ascii_icase(trimmed, ". retrieved ")
-    {
+    if has_citation_marker(trimmed) {
         return true;
     }
     // Short structured bibliography entry: "Title. Publisher/Journal. Month DD, YYYY."
