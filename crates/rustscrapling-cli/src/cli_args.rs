@@ -86,16 +86,16 @@ Fetch (recommended default: auto):
   auto  get (HTTP)  fetch (browser)  stealth (browser)  post  put  delete
 
 Extract & Select:
-  md  extract  scrape  select  similar  relocate  selector-gen
+  md  extract  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  brain  verify  map  dossier  ledger  mission  crawl  replay  x  reddit  social  official
+  research  map  crawl  replay  x  reddit  social  media  images  official
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
 
 AI & Integration:
-  mcp  skills  shell  plugin  vault  adapter  app
+  mcp  skills  shell  plugin  vault  distill  adapter
 
 Setup & Diagnostics:
   install  doctor  persona  help
@@ -218,37 +218,10 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// Return Firecrawl v1 /scrape-compatible JSON for a URL.
-    Scrape {
-        /// Target URL to scrape.
-        url: String,
-        /// Return main content markdown only (`--only-main-content false` for the whole page).
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        only_main_content: bool,
-        /// Direct HTTP without environment proxies.
-        #[arg(long)]
-        direct: bool,
-        /// Request timeout in seconds.
-        #[arg(long, default_value_t = 15)]
-        timeout: u64,
-    },
     /// Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL.
     Research(crate::research::ResearchArgs),
-    /// Opt-in Local Research Brain: fast offline BM25 search, stats, indexing, and TTL/LRU cache management.
-    Brain(crate::brain::BrainArgs),
-    /// Fact-check a claim by collecting supporting, refuting, and primary/newer sources in parallel.
-    Verify(crate::verify::VerifyArgs),
     /// Map a site's URLs quickly via llms.txt, sitemaps, feeds, and top-page links (no TOML needed).
     Map(crate::map::MapArgs),
-    /// Fetch dozens of URLs concurrently, cluster duplicates, and compress into one cited dossier.
-    Dossier(crate::dossier::DossierArgs),
-    /// Semantic Web-Git tracker: watch pages, self-heal selectors, diff semantics, and verify SHA-256 provenance.
-    Ledger {
-        #[command(subcommand)]
-        action: crate::ledger::LedgerAction,
-    },
-    /// Persistent evidence graph & hypothesis-splitting research mission (imozuru + grove-insight).
-    Mission(crate::mission::MissionArgs),
     /// Fetch X (Twitter) posts, comments, profiles, and searches without login via mirror ladders.
     X(crate::sources_x::XArgs),
     /// Fetch Reddit subreddits, search results, and post comments via a login-free mirror ladder.
@@ -291,8 +264,6 @@ pub(crate) enum Command {
     Distill(crate::distill::DistillArgs),
     /// Compile HAR 1.2 traffic into reusable site API adapters with secret isolation and drift fallback.
     Adapter(crate::adapter::AdapterArgs),
-    /// Learn and run opt-in mobile app client API adapters with vault secret isolation and health fallback.
-    App(crate::app_client::AppArgs),
     /// List, validate, or invoke external plugins and domain playbooks.
     Plugin {
         #[command(subcommand)]

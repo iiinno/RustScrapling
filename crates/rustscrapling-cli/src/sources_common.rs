@@ -452,9 +452,6 @@ pub fn build_passthrough_request_options(opts: PassthroughRequestOpts) -> Reques
         distill_dir: None,
         no_adapter: false,
         adapter_dir: None,
-        use_brain: false,
-        brain_dir: None,
-        brain_ttl: None,
         unfold: false,
         limitbreak: crate::limitbreak::LimitBreakArgs {
             limitbreak: false,

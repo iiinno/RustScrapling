@@ -4,8 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustscrapling_extract::classify_source;
-use rustscrapling_extract::{SourceClassificationInput, WarcWriter};
+use rustscrapling_extract::WarcWriter;
 use rustscrapling_fetch::{FetchOptions, FetchTier, Fetcher};
 use rustscrapling_http::{HttpClient, HttpOptions};
 use serde_json::json;
@@ -14,7 +13,7 @@ use tokio::task::JoinSet;
 
 use super::fetch::{
     discover_research_fetch_handlers, fetch_one_timed, format_provider_http_error,
-    format_provider_status_error, skipped, FetchOneTimings, Fetched, ResearchBackend, Skipped,
+    format_provider_status_error, skipped, Fetched, ResearchBackend, Skipped,
 };
 
 use super::search_builtin::{
@@ -91,20 +90,6 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
     rt.block_on(async move {
         let total_started = Instant::now();
         let mut stages_ms = ResearchStagesMs::default();
-        let mut brain_store = if args.use_brain {
-            let dir = crate::brain::resolve_brain_dir(args.brain_dir.as_deref());
-            Some(crate::brain::BrainStore::open_readonly(dir)?)
-        } else {
-            None
-        };
-        let brain_now = if args.use_brain {
-            crate::brain::now_unix_secs()
-        } else {
-            0
-        };
-        let mut brain_cache_hits = 0usize;
-        let mut brain_live_fetches = 0usize;
-        let mut brain_indexed = 0usize;
 
         let effective_query = filters.build_provider_query(&args.query);
         let mut candidate_urls = args.urls.clone();
@@ -138,7 +123,10 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         let search_stage_started = Instant::now();
         let expand_started = Instant::now();
         let expanded_queries = if args.expand {
-            crate::verify::expand_research_queries(&effective_query, args.language.as_deref())
+            crate::research::query_expand::expand_research_queries(
+                &effective_query,
+                args.language.as_deref(),
+            )
         } else {
             Vec::new()
         };
@@ -157,7 +145,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 || candidate_urls.is_empty()
                 || args.search_engine.is_some())
         {
-            let cfg = crate::verify::SearchConfig {
+            let cfg = crate::research::query_expand::SearchConfig {
                 provider_cmd: provider_cmd.clone(),
                 provider_url: provider_url.clone(),
                 search_engine: args.search_engine,
@@ -167,7 +155,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 timeout: args.timeout,
             };
             let per_angle_limit = (search_limit / 2).max(4);
-            let (merged, meta) = crate::verify::run_expanded_search(
+            let (merged, meta) = crate::research::query_expand::run_expanded_search(
                 &cfg,
                 &http,
                 &expanded_queries,
@@ -395,31 +383,6 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 });
                 candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
                 search_hits.extend(hits);
-            }
-        }
-
-        // When --use-brain is enabled without explicit URLs or external providers,
-        // query the local brain first so fresh matching entries answer offline.
-        if provider_cmd.is_none()
-            && provider_url.is_none()
-            && candidate_urls.is_empty()
-            && args.search_engine.is_none()
-        {
-            if let Some(store) = brain_store.as_mut() {
-                let res = store.search_store(
-                    &args.query,
-                    &crate::brain::BrainSearchOptions {
-                        limit: args.max_urls,
-                        domain: None,
-                        include_stale: false,
-                        now_secs: brain_now,
-                        override_ttl: args.brain_ttl,
-                    },
-                );
-                if !res.hits.is_empty() {
-                    search_meta.engine = Some("brain".to_string());
-                    candidate_urls.extend(res.hits.into_iter().map(|h| h.url));
-                }
             }
         }
 
@@ -764,42 +727,11 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         let query = Arc::new(args.query.clone());
 
         let mut fetched: Vec<Fetched> = Vec::new();
-        let mut live_urls: Vec<(usize, String, Option<String>)> = Vec::new();
-        for (order, (url, lang)) in urls.into_iter().enumerate() {
-            if let Some(store) = brain_store.as_mut() {
-                if let Some(cached) = store.get_fresh_by_url(&url, brain_now, args.brain_ttl) {
-                    let doc = cached.to_provenance_document(&args.query);
-                    if !doc.blocks.is_empty() {
-                        let signal = classify_source(&SourceClassificationInput {
-                            url: &doc.source_url,
-                            title: doc.title.as_deref(),
-                            author: None,
-                            published_at: None,
-                            modified_at: None,
-                            text: &cached.body,
-                            headings: &cached.headings,
-                            outbound_link_count: 0,
-                            primary_link_count: 0,
-                            is_pdf: cached.source_kind == "pdf",
-                        });
-                        fetched.push(Fetched {
-                            order,
-                            lang,
-                            digest: cached.content_hash.clone(),
-                            doc,
-                            signal,
-                            primary_links: Vec::new(),
-                            from_brain: true,
-                            timings: FetchOneTimings::default(),
-                        });
-                        brain_cache_hits += 1;
-                        continue;
-                    }
-                }
-            }
-            live_urls.push((order, url, lang));
-        }
-        brain_live_fetches += live_urls.len();
+        let live_urls: Vec<(usize, String, Option<String>)> = urls
+            .into_iter()
+            .enumerate()
+            .map(|(order, (url, lang))| (order, url, lang))
+            .collect();
 
         let fetch_plugins = match backend.as_ref() {
             ResearchBackend::Direct(_) => discover_research_fetch_handlers(),
@@ -837,7 +769,6 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     doc,
                     signal,
                     primary_links,
-                    from_brain: false,
                     timings,
                 })
             });
@@ -907,7 +838,6 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             doc,
                             signal,
                             primary_links: Vec::new(),
-                            from_brain: false,
                             timings,
                         })
                     });
@@ -977,7 +907,6 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             doc,
                             signal,
                             primary_links,
-                            from_brain: false,
                             timings,
                         })
                     });
@@ -1010,25 +939,6 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 .round() as u64;
             stages_ms.extract_ms = est_extract.min(fetch_stage_wall_ms);
             stages_ms.fetch_ms = fetch_stage_wall_ms.saturating_sub(stages_ms.extract_ms);
-        }
-        if let Some(store) = brain_store.as_mut() {
-            let ttl_secs = crate::brain::resolve_default_ttl(args.brain_ttl);
-            let index_now = crate::brain::now_unix_secs();
-            for item in &fetched {
-                if !item.from_brain {
-                    let entry = crate::brain::doc_from_provenance(
-                        &item.doc,
-                        &args.query,
-                        ttl_secs,
-                        index_now,
-                    );
-                    store.upsert_doc(entry);
-                    brain_indexed += 1;
-                }
-            }
-            if brain_indexed > 0 || brain_cache_hits > 0 {
-                store.save_store()?;
-            }
         }
         if args.follow_primary {
             fetched.sort_by_key(|f| {
@@ -1185,19 +1095,11 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         if args.expand {
             summary["expanded_queries"] = json!(expanded_queries
                 .iter()
-                .map(crate::verify::ExpandedQuery::to_json)
+                .map(crate::research::query_expand::ExpandedQuery::to_json)
                 .collect::<Vec<_>>());
             if let Some(counts) = expanded_angle_counts {
                 summary["expanded_angle_hits"] = counts;
             }
-        }
-        if args.use_brain {
-            summary["brain"] = json!({
-                "enabled": true,
-                "cache_hits": brain_cache_hits,
-                "live_fetches": brain_live_fetches,
-                "indexed": brain_indexed,
-            });
         }
         eprintln!("{summary}");
         if failures.iter().any(|f| f.kind == "warc_write_failed") {

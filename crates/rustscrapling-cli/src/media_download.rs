@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -71,12 +71,6 @@ pub struct ImagesArgs {
     /// Also write per-image `<filename>.meta.json` provenance sidecars.
     #[arg(long)]
     pub sidecar: bool,
-    /// Append provenance records to the local ledger store (`media_provenance.jsonl`).
-    #[arg(long)]
-    pub record_ledger: bool,
-    /// Override local ledger store directory (implies --record-ledger).
-    #[arg(long)]
-    pub ledger_store: Option<PathBuf>,
     /// Maximum number of candidate images to download from an HTML page.
     #[arg(long, default_value_t = DEFAULT_MAX_IMAGES)]
     pub max_images: usize,
@@ -2316,68 +2310,6 @@ pub fn write_manifest(
     Ok(manifest_path)
 }
 
-pub fn append_ledger_provenance(
-    ledger_dir: &Path,
-    images: &[DownloadedImage],
-) -> Result<PathBuf, ImageDownloadError> {
-    if !ledger_dir.is_dir() {
-        fs::create_dir_all(ledger_dir).map_err(|e| ImageDownloadError::Io {
-            path: ledger_dir.to_path_buf(),
-            message: e.to_string(),
-        })?;
-    }
-    let log_path = ledger_dir.join("media_provenance.jsonl");
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| ImageDownloadError::Io {
-            path: log_path.clone(),
-            message: e.to_string(),
-        })?;
-    let mut writer = BufWriter::with_capacity(16 * 1024, file);
-    for img in images {
-        let write_line = (|| -> std::io::Result<()> {
-            writer
-                .write_all(b"{\"schema_version\":1,\"kind\":\"image_download\",\"fetched_at\":")?;
-            write_json_str(&mut writer, &img.fetched_at)?;
-            writer.write_all(b",\"page_url\":")?;
-            write_json_opt_str(&mut writer, img.page_url.as_deref())?;
-            writer.write_all(b",\"source_url\":")?;
-            write_json_str(&mut writer, &img.source_url)?;
-            writer.write_all(b",\"final_url\":")?;
-            write_json_str(&mut writer, &img.final_url)?;
-            writer.write_all(b",\"sha256\":\"sha256:")?;
-            writer.write_all(img.sha256.as_bytes())?;
-            writer.write_all(b"\",\"format\":")?;
-            write_json_str(&mut writer, img.format.as_str())?;
-            writer.write_all(b",\"width\":")?;
-            write_json_opt_u32(&mut writer, img.width)?;
-            writer.write_all(b",\"height\":")?;
-            write_json_opt_u32(&mut writer, img.height)?;
-            write!(writer, ",\"bytes\":{},\"path\":", img.bytes)?;
-            let path_str = img.path.to_string_lossy();
-            write_json_str(&mut writer, &path_str)?;
-            writeln!(
-                writer,
-                ",\"deduplicated\":{},\"svg_has_script\":{}}}",
-                img.deduplicated, img.svg_has_script
-            )
-        })();
-        if let Err(e) = write_line {
-            return Err(ImageDownloadError::Io {
-                path: log_path,
-                message: e.to_string(),
-            });
-        }
-    }
-    writer.flush().map_err(|e| ImageDownloadError::Io {
-        path: log_path.clone(),
-        message: e.to_string(),
-    })?;
-    Ok(log_path)
-}
-
 // ---------------------------------------------------------------------------
 // Async Download Execution & CLI Entrypoint
 // ---------------------------------------------------------------------------
@@ -2535,7 +2467,6 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
 
     let should_download = args.download || args.out.is_some();
     let out_dir = args.out.unwrap_or_else(|| PathBuf::from("images"));
-    let should_record_ledger = args.record_ledger || args.ledger_store.is_some();
 
     let mut http_opts = HttpOptions {
         direct: args.direct,
@@ -2643,22 +2574,12 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
             let errors = Vec::new();
             let manifest_path = write_manifest(&out_dir, &resp.final_url, &limits, &images, &errors)
                 .map_err(|e| typed_error(e.kind(), e.to_string(), "Check output directory"))?;
-            let ledger_path = if should_record_ledger {
-                let dir = crate::ledger::resolve_store_dir(args.ledger_store.clone());
-                Some(
-                    append_ledger_provenance(&dir, &images)
-                        .map_err(|e| typed_error(e.kind(), e.to_string(), "Check ledger directory"))?,
-                )
-            } else {
-                None
-            };
             return Ok(json!({
                 "schema_version": 1,
                 "url": resp.final_url,
                 "mode": "download",
                 "out_dir": out_dir.display().to_string(),
                 "manifest": manifest_path.display().to_string(),
-                "ledger_provenance": ledger_path.map(|p| p.display().to_string()),
                 "summary": {
                     "downloaded": images.len(),
                     "deduplicated": images.iter().filter(|i| i.deduplicated).count(),
@@ -2746,15 +2667,6 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
 
         let manifest_path = write_manifest(&out_dir, &resp.final_url, &limits, &images, &errors)
             .map_err(|e| typed_error(e.kind(), e.to_string(), "Check output directory"))?;
-        let ledger_path = if should_record_ledger && !images.is_empty() {
-            let dir = crate::ledger::resolve_store_dir(args.ledger_store.clone());
-            Some(
-                append_ledger_provenance(&dir, &images)
-                    .map_err(|e| typed_error(e.kind(), e.to_string(), "Check ledger directory"))?,
-            )
-        } else {
-            None
-        };
 
         Ok(json!({
             "schema_version": 1,
@@ -2762,7 +2674,6 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
             "mode": "download",
             "out_dir": out_dir.display().to_string(),
             "manifest": manifest_path.display().to_string(),
-            "ledger_provenance": ledger_path.map(|p| p.display().to_string()),
             "summary": {
                 "downloaded": images.len(),
                 "deduplicated": images.iter().filter(|i| i.deduplicated).count(),
@@ -3233,9 +3144,8 @@ mod tests {
     }
 
     #[test]
-    fn writes_manifest_sidecar_and_ledger_provenance() {
+    fn writes_manifest_and_sidecar_provenance() {
         let dir = unique_temp_dir("provenance");
-        let ledger_dir = unique_temp_dir("ledger_prov");
         let png = make_png(256, 256);
         let used = AtomicUsize::new(0);
         let limits = DownloadLimits::default();
@@ -3272,14 +3182,7 @@ mod tests {
         assert_eq!(manifest_val["summary"]["downloaded"], 1);
         assert_eq!(manifest_val["images"][0]["sha256"], img.sha256);
 
-        let log_path = append_ledger_provenance(&ledger_dir, std::slice::from_ref(&img)).unwrap();
-        let log_raw = fs::read_to_string(&log_path).unwrap();
-        let entry: Value = serde_json::from_str(log_raw.trim()).unwrap();
-        assert_eq!(entry["kind"], "image_download");
-        assert_eq!(entry["sha256"], format!("sha256:{}", img.sha256));
-
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&ledger_dir);
     }
 
     #[test]
@@ -3343,7 +3246,6 @@ mod tests {
         });
 
         let out_dir = unique_temp_dir("mock_http_e2e");
-        let ledger_dir = unique_temp_dir("mock_http_ledger");
         let url = format!("http://{addr}/gallery");
 
         let args = ImagesArgs {
@@ -3351,8 +3253,6 @@ mod tests {
             download: true,
             out: Some(out_dir.clone()),
             sidecar: true,
-            record_ledger: true,
-            ledger_store: Some(ledger_dir.clone()),
             max_images: 10,
             max_bytes: DEFAULT_MAX_BYTES_PER_FILE,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
@@ -3389,12 +3289,7 @@ mod tests {
         let stored_path = out_dir.join(format!("{}.png", &expected_sha[..CONTENT_HASH_PREFIX_LEN]));
         assert_eq!(fs::read(&stored_path).unwrap(), png_bytes);
 
-        // Verify ledger provenance file was appended.
-        let ledger_log = fs::read_to_string(ledger_dir.join("media_provenance.jsonl")).unwrap();
-        assert_eq!(ledger_log.lines().count(), 2);
-
         let _ = fs::remove_dir_all(&out_dir);
-        let _ = fs::remove_dir_all(&ledger_dir);
     }
 
     #[test]
@@ -3470,8 +3365,6 @@ mod tests {
             download: true,
             out: Some(out_dir.clone()),
             sidecar: false,
-            record_ledger: false,
-            ledger_store: None,
             max_images: 5,
             max_bytes: DEFAULT_MAX_BYTES_PER_FILE,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,

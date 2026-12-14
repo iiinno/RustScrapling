@@ -17,7 +17,7 @@ pub(crate) use execute::{
     fetch_request_document_with_rate_limiter, fetch_tier_document_with_rate_limiter,
 };
 pub use execute::{run_markdown, run_request, run_tier};
-pub(crate) use format::{emit_output, validate_and_extract, validate_extracted_content};
+pub(crate) use format::{emit_output, validate_extracted_content};
 pub(crate) use options::{archive_header_line, refuse_browser_only_options};
 
 #[cfg(test)]
@@ -173,15 +173,6 @@ pub struct RequestOptions {
     /// Override the HAR-to-API site adapter store directory (default: RUSTSCRAPLING_ADAPTER_DIR).
     #[arg(long, value_name = "DIR")]
     pub adapter_dir: Option<PathBuf>,
-    /// Opt-in Local Research Brain: auto-index the fetched document into the local BM25 store (default: off).
-    #[arg(long)]
-    pub use_brain: bool,
-    /// Local Research Brain storage directory (overrides RUSTSCRAPLING_BRAIN_DIR).
-    #[arg(long, value_name = "DIR")]
-    pub brain_dir: Option<PathBuf>,
-    /// Freshness TTL in seconds for entries indexed into the Local Research Brain.
-    #[arg(long, value_name = "SECS")]
-    pub brain_ttl: Option<u64>,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
     #[command(flatten)]

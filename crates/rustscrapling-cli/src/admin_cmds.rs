@@ -1,86 +1,15 @@
-//! Inline administrative and utility command handlers (`skills`, `scrape`, `replay`, `plugin`, `learning`).
+//! Inline administrative and utility command handlers (`skills`, `replay`, `plugin`, `learning`).
 
 use std::path::PathBuf;
 
 use serde_json::json;
 
 use crate::cli_args::{LearningAction, PluginAction, SkillsAction};
-use crate::network;
-use crate::policy;
 use crate::research;
 use crate::skills_bundle;
 
 pub(crate) fn run_skills(action: SkillsAction) -> Result<(), String> {
     skills_bundle::run(action)
-}
-
-pub(crate) fn run_scrape(
-    url: String,
-    only_main_content: bool,
-    direct: bool,
-    timeout: u64,
-) -> Result<(), String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("creating runtime: {e}"))?;
-    rt.block_on(async move {
-        let mut options = rustscrapling_http::HttpOptions {
-            direct,
-            timeout: std::time::Duration::from_secs(timeout),
-            ..Default::default()
-        };
-        policy::guard_http(&mut options);
-        let http =
-            rustscrapling_http::HttpClient::new(options).map_err(|e| format!("http init: {e}"))?;
-        let resp = http
-            .get(url.clone())
-            .await
-            .map_err(|e| format!("scrape failed: {e}"))?;
-        // Validate bot checks, HTTP status, empty bodies, and charset
-        // through the same shared gate as `get`/`fetch`/`auto` before
-        // serializing output.
-        let input = rustscrapling_fetch::ContentInput::from(&resp);
-        let content_language = input.header("content-language").map(str::to_owned);
-        let decoded = network::validate_and_extract(input, None)?;
-        let extracted = match decoded.extracted {
-            Some(page) => page,
-            None => rustscrapling_extract::extract(
-                &decoded.source,
-                rustscrapling_extract::ExtractOptions {
-                    page_url: Some(&resp.final_url),
-                    query: None,
-                    content_language: content_language.as_deref(),
-                },
-            )?,
-        };
-        let md = if only_main_content {
-            extracted.markdown
-        } else {
-            rustscrapling_extract::markdown(&decoded.source)?
-        };
-        let payload = json!({
-            "success": (200..300).contains(&resp.status),
-            "data": {
-                "markdown": md,
-                "html": extracted.html,
-                "metadata": {
-                    "title": extracted.metadata.title,
-                    "description": extracted.metadata.description,
-                    "author": extracted.metadata.author,
-                    "language": extracted.metadata.language,
-                    "sourceURL": resp.final_url,
-                    "statusCode": resp.status,
-                }
-            }
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload)
-                .map_err(|e| format!("serializing scrape JSON: {e}"))?
-        );
-        Ok(())
-    })
 }
 
 pub(crate) fn run_replay(

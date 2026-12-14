@@ -92,9 +92,6 @@ fn transport_options_scales_read_timeout_with_flag() {
         distill_dir: None,
         no_adapter: false,
         adapter_dir: None,
-        use_brain: false,
-        brain_dir: None,
-        brain_ttl: None,
         obscura_path: None,
         cdp_url: None,
         init_script: None,
@@ -729,18 +726,10 @@ fn auto_soft_404_with_bot_wall_markers_escalates_to_browser() {
 
 #[test]
 #[ignore]
-fn network_brain_ledger_bench() {
+fn network_classification_bench() {
     use std::time::Instant;
 
-    // --- (a) brain.rs ---
-    let (brain_lookups_ms, brain_search_ms, brain_updates_ms, brain_persist_ms) =
-        crate::brain::bench_brain_workload();
-
-    // --- (b) ledger.rs ---
-    let (ledger_append_ms, ledger_query_ms, ledger_diff_ms) =
-        crate::ledger::bench_ledger_workload();
-
-    // --- (c) network/ classification on 300KB HTML bodies ---
+    // --- network/ classification on 300KB HTML bodies ---
     let style_pad = "/* css rule */ .box { margin: 0; padding: 4px; color: #222; }\n".repeat(450);
     let script_pad = "var _chunk = 'abcdefghijklmnopqrstuvwxyz0123456789';\n".repeat(500);
     let article_para = "<p>RustScrapling delivers deterministic high-throughput web acquisition and structured Markdown extraction for local AI agents.</p>\n";
@@ -845,13 +834,6 @@ fn network_brain_ledger_bench() {
     let net_jsshell_ms = t_net_jsshell.elapsed().as_secs_f64() * 1000.0;
 
     println!("=== LB2-06 BENCHMARK ===");
-    println!("brain_lookups_10k_ms:   {brain_lookups_ms:.3}");
-    println!("brain_search_100_ms:    {brain_search_ms:.3}");
-    println!("brain_updates_1k_ms:    {brain_updates_ms:.3}");
-    println!("brain_persist_10x_ms:   {brain_persist_ms:.3}");
-    println!("ledger_append_500_ms:   {ledger_append_ms:.3}");
-    println!("ledger_query_ms:        {ledger_query_ms:.3}");
-    println!("ledger_diff_200_ms:     {ledger_diff_ms:.3}");
     println!("net_clean_300kb_500_ms: {net_clean_ms:.3}");
     println!("net_404_300kb_500_ms:   {net_404_ms:.3}");
     println!("net_soft404_500_ms:     {net_soft404_ms:.3}");
@@ -860,7 +842,7 @@ fn network_brain_ledger_bench() {
 
 #[test]
 fn network_bandit_planning_respects_tier_pins_and_graduation() {
-    use crate::brain::domain_ledger::{
+    use crate::domain_ledger::{
         BackendObservation, DomainLedger, FetchBackend, GraduationStage, OutcomeKind,
     };
     use clap::Parser;
