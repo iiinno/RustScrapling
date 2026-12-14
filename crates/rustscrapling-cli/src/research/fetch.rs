@@ -31,7 +31,6 @@ pub(super) struct Fetched {
     pub(super) doc: ProvenanceDocument,
     pub(super) signal: SourceSignal,
     pub(super) primary_links: Vec<PrimaryLinkCandidate>,
-    pub(super) from_brain: bool,
     pub(super) timings: FetchOneTimings,
 }
 
@@ -244,37 +243,6 @@ pub(super) async fn fetch_direct_with_handlers(
         .fetch(HttpRequest::get(url.to_owned()), tier)
         .await
         .map_err(|e| skipped(url, e.kind.as_str(), e.message))
-}
-
-pub(crate) async fn fetch_one(
-    backend: &ResearchBackend,
-    url: String,
-    tier: FetchTier,
-    timeout: std::time::Duration,
-    query: &str,
-    warc: Option<&WarcWriter>,
-    filters: &crate::research_filters::ResolvedResearchFilters,
-) -> Result<
-    (
-        String,
-        ProvenanceDocument,
-        SourceSignal,
-        Vec<PrimaryLinkCandidate>,
-    ),
-    Skipped,
-> {
-    let (digest, doc, signal, primary_links, _timings) = fetch_one_timed(
-        backend,
-        url,
-        tier,
-        timeout,
-        query,
-        warc,
-        filters,
-        discover_research_fetch_handlers(),
-    )
-    .await?;
-    Ok((digest, doc, signal, primary_links))
 }
 
 #[allow(clippy::too_many_arguments)]

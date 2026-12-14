@@ -159,13 +159,7 @@ fn bot_check_and_empty_pages_fail_uniformly_across_all_formats_and_commands() {
         );
     }
 
-    // 3. `scrape` must also reject Amazon bot-check and empty pages.
-    let scrape_blocked = run_cli(&["scrape", &amazon_en, "--direct"]);
-    assert_structured_failure(&scrape_blocked, "source_refused", "scrape amazon-en");
-    let scrape_empty = run_cli(&["scrape", &empty_url, "--direct"]);
-    assert_structured_failure(&scrape_empty, "empty", "scrape empty");
-
-    // 4. `extract get` across .html, .md, .txt must reject without writing any file.
+    // 3. `extract get` across .html, .md, .txt must reject without writing any file.
     let dir = std::env::temp_dir().join(format!("rs-issue-146-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     for ext in ["html", "md", "txt"] {

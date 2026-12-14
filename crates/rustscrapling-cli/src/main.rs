@@ -5,11 +5,9 @@
 mod adapter;
 mod admin_cmds;
 mod ai_ergonomics;
-mod app_client;
 mod auth;
 mod auth_cdp;
 mod batch_explain;
-mod brain;
 mod browser_adapter;
 mod cli_args;
 mod crawler;
@@ -17,18 +15,16 @@ mod curl;
 mod daemon;
 mod distill;
 mod doctor_bench;
-mod dossier;
+mod domain_ledger;
 mod error_meta;
 mod extract;
 mod fetch_handler;
 mod install;
-mod ledger;
 mod limitbreak;
 mod logging;
 mod map;
 mod mcp_cmd;
 mod media_download;
-mod mission;
 mod network;
 mod open_browser;
 mod output_controls;
@@ -50,7 +46,6 @@ mod sources_x;
 #[cfg(test)]
 mod tear_pbt_tests;
 mod vault;
-mod verify;
 
 use std::process::ExitCode;
 
@@ -145,19 +140,8 @@ fn run() -> Result<(), String> {
         Command::Md { target, options } => network::run_markdown(&target, &options),
         Command::Crawl(args) => crawler::run(args),
         Command::Skills { action } => admin_cmds::run_skills(action),
-        Command::Scrape {
-            url,
-            only_main_content,
-            direct,
-            timeout,
-        } => admin_cmds::run_scrape(url, only_main_content, direct, timeout),
         Command::Research(args) => research::run(args),
-        Command::Brain(args) => brain::run_brain(args),
-        Command::Verify(args) => verify::run(args, cli.no_input),
         Command::Map(args) => map::run(args),
-        Command::Dossier(args) => dossier::run(args, cli.no_input),
-        Command::Ledger { action } => ledger::run(action),
-        Command::Mission(args) => mission::run(args),
         Command::X(args) => sources_x::run(args),
         Command::Reddit(args) => sources_reddit::run(args),
         Command::Social(args) => sources_social::run(args),
@@ -172,7 +156,6 @@ fn run() -> Result<(), String> {
         Command::Vault { action } => vault::run(action, cli.no_input),
         Command::Distill(args) => distill::run(args),
         Command::Adapter(args) => adapter::run(args, cli.no_input),
-        Command::App(args) => app_client::run_app(args),
         Command::Plugin { action } => admin_cmds::run_plugin(action),
         Command::Auth { action } => auth::run(action, cli.no_input),
         Command::Learning { action } => admin_cmds::run_learning(action),

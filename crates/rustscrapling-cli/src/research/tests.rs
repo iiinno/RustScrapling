@@ -420,7 +420,6 @@ fn select_primary_hop_urls_respects_budget_dedup_and_max_per_host() {
                 signals: vec![],
             },
             primary_links: links,
-            from_brain: false,
             timings: FetchOneTimings::default(),
         };
 
@@ -1118,7 +1117,6 @@ fn research_perf_bench() {
                 signals: Vec::new(),
             },
             primary_links,
-            from_brain: false,
             timings: FetchOneTimings::default(),
         });
     }

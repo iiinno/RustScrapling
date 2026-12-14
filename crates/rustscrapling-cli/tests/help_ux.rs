@@ -45,7 +45,6 @@ fn root_help_is_grouped_task_oriented_and_free_of_internal_spec_refs() {
             "delete",
             "md",
             "extract",
-            "scrape",
             "select",
             "similar",
             "relocate",
@@ -86,9 +85,7 @@ fn root_help_is_grouped_task_oriented_and_free_of_internal_spec_refs() {
     }
 
     // Spot-check subcommand --help no longer prints internal § or stale stage 3 notes.
-    for sub in [
-        "skills", "scrape", "learning", "vault", "plugin", "select", "auth",
-    ] {
+    for sub in ["skills", "learning", "vault", "plugin", "select", "auth"] {
         let out = Command::new(bin)
             .args([sub, "--help"])
             .output()

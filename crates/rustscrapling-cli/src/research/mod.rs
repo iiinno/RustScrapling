@@ -5,6 +5,7 @@
 //! from §4.1 provenance.
 
 mod fetch;
+pub(crate) mod query_expand;
 pub(crate) mod runner;
 mod search_builtin;
 mod url_select;
@@ -24,10 +25,7 @@ pub use search_builtin::{
 };
 pub use url_select::canonicalize_url;
 
-pub(crate) use fetch::{
-    fetch_one, format_provider_http_error, format_provider_status_error, skipped, ResearchBackend,
-    Skipped,
-};
+pub(crate) use fetch::{format_provider_http_error, format_provider_status_error};
 pub(crate) use url_select::{extract_host_slice_fast, host_from_canonical, host_of_url};
 
 #[cfg(test)]
@@ -287,15 +285,6 @@ pub struct ResearchArgs {
     /// Fall back to the latest Wayback Machine 200 snapshot on 404, 410, DNS failure, or connection refused.
     #[arg(long)]
     pub archive_fallback: bool,
-    /// Opt-in Local Research Brain: serve fresh cached hits offline and auto-index newly fetched pages (default: off).
-    #[arg(long)]
-    pub use_brain: bool,
-    /// Local Research Brain storage directory (overrides RUSTSCRAPLING_BRAIN_DIR).
-    #[arg(long, value_name = "DIR")]
-    pub brain_dir: Option<PathBuf>,
-    /// Freshness TTL in seconds for Local Research Brain cache lookups and newly indexed pages.
-    #[arg(long, value_name = "SECS")]
-    pub brain_ttl: Option<u64>,
     #[command(flatten)]
     pub filters: crate::research_filters::ResearchFilterArgs,
     #[command(flatten)]

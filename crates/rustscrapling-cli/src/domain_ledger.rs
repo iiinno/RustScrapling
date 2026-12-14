@@ -53,6 +53,7 @@ impl FetchBackend {
         !matches!(self, Self::Obscura)
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -63,6 +64,7 @@ impl FetchBackend {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_label(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "http" => Some(Self::Http),
@@ -243,6 +245,7 @@ impl BackendArmStats {
         (self.consecutive_failures as f64) * 0.45 * decay
     }
 
+    #[allow(dead_code)]
     fn to_json(self) -> Value {
         json!({
             "observations": self.observations,
@@ -260,6 +263,7 @@ impl BackendArmStats {
         })
     }
 
+    #[allow(dead_code)]
     fn from_json(val: &Value) -> Option<Self> {
         let obj = val.as_object()?;
         Some(Self {
@@ -333,6 +337,7 @@ pub enum GraduationStage {
 }
 
 impl GraduationStage {
+    #[allow(dead_code)]
     fn to_json(self) -> Value {
         match self {
             Self::Exploring => json!({"kind": "exploring"}),
@@ -359,6 +364,7 @@ impl GraduationStage {
         }
     }
 
+    #[allow(dead_code)]
     fn from_json(val: &Value) -> Self {
         let Some(obj) = val.as_object() else {
             return Self::Exploring;
@@ -643,6 +649,7 @@ impl DomainBanditState {
         decision
     }
 
+    #[allow(dead_code)]
     fn to_json(self) -> Value {
         let mut arms_obj = Map::new();
         for b in FetchBackend::ALL {
@@ -660,6 +667,7 @@ impl DomainBanditState {
         })
     }
 
+    #[allow(dead_code)]
     fn from_json(val: &Value) -> Option<Self> {
         let obj = val.as_object()?;
         let mut state = Self {
@@ -1159,6 +1167,7 @@ impl DomainLedger {
         self.domains.len()
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
@@ -1248,6 +1257,7 @@ impl DomainLedger {
     }
 
     /// Serialize domain ledger state to JSON for persistence inside `BrainMeta`.
+    #[allow(dead_code)]
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
         for (domain, state) in &self.domains {
@@ -1259,6 +1269,7 @@ impl DomainLedger {
     }
 
     /// Deserialize domain ledger state from JSON (gracefully ignores malformed entries).
+    #[allow(dead_code)]
     pub fn from_json(val: &Value) -> Self {
         let mut ledger = Self::default();
         if let Some(obj) = val.as_object() {
@@ -1284,6 +1295,13 @@ static GLOBAL_DOMAIN_LEDGER: OnceLock<RwLock<DomainLedger>> = OnceLock::new();
 #[inline]
 pub(crate) fn global_ledger() -> &'static RwLock<DomainLedger> {
     GLOBAL_DOMAIN_LEDGER.get_or_init(|| RwLock::new(DomainLedger::default()))
+}
+
+#[inline]
+pub(crate) fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

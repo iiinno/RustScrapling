@@ -12,11 +12,11 @@ use rustscrapling_fetch::{
 use rustscrapling_http::{HttpClient, HttpRequest};
 use serde_json::{json, Value};
 
-use crate::brain::domain_ledger::{
-    global_ledger, BackendObservation, BackendSelection, DomainLedger, FetchBackend,
+use crate::browser_adapter::BrowserLane;
+use crate::domain_ledger::{
+    global_ledger, now_unix_secs, BackendObservation, BackendSelection, DomainLedger, FetchBackend,
     GraduationStage, OutcomeKind,
 };
-use crate::browser_adapter::BrowserLane;
 
 use super::daemon_bridge::request_via_daemon;
 use super::format::{
@@ -469,15 +469,6 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     if options.output_controls.charts && decoded.binary.is_none() {
         inject_extracted_charts(&mut document, &body, Some(&decoded.source))?;
     }
-    if options.use_brain {
-        crate::brain::index_cli_document(
-            &document,
-            &body,
-            decoded.binary.is_some(),
-            options.brain_dir.as_deref(),
-            options.brain_ttl,
-        )?;
-    }
     emit_output(
         document,
         options,
@@ -501,15 +492,6 @@ pub(crate) fn fetch_tier_document_with_rate_limiter(
     }
     if options.output_controls.charts && decoded.binary.is_none() {
         inject_extracted_charts(&mut document, &body, Some(&decoded.source))?;
-    }
-    if options.use_brain {
-        crate::brain::index_cli_document(
-            &document,
-            &body,
-            decoded.binary.is_some(),
-            options.brain_dir.as_deref(),
-            options.brain_ttl,
-        )?;
     }
     if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(
@@ -1464,7 +1446,7 @@ fn execute_tier_inner(
             let mut thin_http_fallback: Option<FetchResponse> = None;
             let mut defect_fallback: Option<rustscrapling_fetch::FetchError> = None;
             let mut escalate_from_browser = false;
-            let bandit_now_secs = crate::brain::now_unix_secs();
+            let bandit_now_secs = now_unix_secs();
             let bandit_plan = plan_backend_selection(target, options, effective_tier, bandit_now_secs);
 
             let http_fast_eligible = auto_http_fast_path_eligible(
