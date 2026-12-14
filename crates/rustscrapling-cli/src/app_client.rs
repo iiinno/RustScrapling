@@ -7,6 +7,8 @@
 //! - `rscr app check [<name>] [--store <dir>] [--vault <path>] [--live]`
 //! - `rscr app remove <name> [--store <dir>]`
 
+use std::fmt::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -168,11 +170,68 @@ fn read_passphrase_opt(passphrase_file: Option<&Path>) -> Result<Option<String>,
     }
 }
 
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f => {
+                out.push_str(&s[last..i]);
+                let _ = write!(out, "\\u{b:04x}");
+                last = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+    out.push('"');
+}
+
+fn write_pretty_json_to<W: std::io::Write>(writer: &mut W, value: &Value) {
+    let _ = serde_json::to_writer_pretty(&mut *writer, value);
+    let _ = writer.write_all(b"\n");
+}
+
+fn print_pretty_json(value: &Value) {
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(16 * 1024, stdout.lock());
+    write_pretty_json_to(&mut out, value);
+    let _ = out.flush();
+}
+
 fn structured_error_json(kind: &str, message: &str, hint: &str, extra: Value) -> String {
+    let is_empty_extra = match &extra {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    };
+    if is_empty_extra {
+        let mut out = String::with_capacity(72 + kind.len() + message.len() + hint.len());
+        out.push_str("{\"schema_version\":1,\"error\":{\"kind\":");
+        push_json_escaped(&mut out, kind);
+        out.push_str(",\"message\":");
+        push_json_escaped(&mut out, message);
+        out.push_str(",\"hint\":");
+        push_json_escaped(&mut out, hint);
+        out.push_str("}}");
+        return out;
+    }
     let mut err_obj = serde_json::Map::new();
-    err_obj.insert("kind".into(), json!(kind));
-    err_obj.insert("message".into(), json!(message));
-    err_obj.insert("hint".into(), json!(hint));
+    err_obj.insert("kind".into(), Value::String(kind.to_owned()));
+    err_obj.insert("message".into(), Value::String(message.to_owned()));
+    err_obj.insert("hint".into(), Value::String(hint.to_owned()));
     if let Value::Object(map) = extra {
         for (k, v) in map {
             err_obj.insert(k, v);
@@ -232,9 +291,9 @@ fn resolve_adapter_secrets(
     passphrase_file: Option<&Path>,
 ) -> Result<ResolvedAppSecrets, String> {
     let mut out = ResolvedAppSecrets {
-        headers: Vec::new(),
+        headers: Vec::with_capacity(adapter.vault_refs.len()),
         query_params: Vec::new(),
-        raw_secrets: Vec::new(),
+        raw_secrets: Vec::with_capacity(adapter.vault_refs.len()),
         resolved_count: 0,
     };
     if adapter.vault_refs.is_empty() {
@@ -245,7 +304,7 @@ fn resolve_adapter_secrets(
     let mut resolved_profiles = std::collections::HashSet::new();
     for vref in &adapter.vault_refs {
         if let Some(ref profile) = vref.vault_profile {
-            if resolved_profiles.insert(profile.clone()) {
+            if resolved_profiles.insert(profile.as_str()) {
                 if let Ok(resolved) = crate::vault::resolve_profile_for_request(
                     profile,
                     vault_arg,
@@ -378,10 +437,7 @@ async fn execute_web_fallback(
         "markdown": clean_md,
     });
     redact_secrets_from_json(&mut payload, secrets_to_redact);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-    );
+    print_pretty_json(&payload);
     Ok(())
 }
 
@@ -464,10 +520,7 @@ pub fn run_app(args: AppArgs) -> Result<(), String> {
                 "secrets_sealed_in_vault": secrets_sealed_in_vault,
                 "health": learned.adapter.health,
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&receipt).unwrap_or_else(|_| receipt.to_string())
-            );
+            print_pretty_json(&receipt);
             Ok(())
         }
         AppAction::Fetch {
@@ -576,11 +629,7 @@ pub fn run_app(args: AppArgs) -> Result<(), String> {
                         "adapter_health": adapter.health,
                     });
                     redact_secrets_from_json(&mut payload, &resolved_secrets.raw_secrets);
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&payload)
-                            .unwrap_or_else(|_| payload.to_string())
-                    );
+                    print_pretty_json(&payload);
                     Ok(())
                 }
                 AppFetchOutcome::FallbackRequired {
@@ -640,10 +689,7 @@ pub fn run_app(args: AppArgs) -> Result<(), String> {
                 "count": rows.len(),
                 "adapters": rows,
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-            );
+            print_pretty_json(&payload);
             Ok(())
         }
         AppAction::Check {
@@ -750,10 +796,7 @@ pub fn run_app(args: AppArgs) -> Result<(), String> {
                 "checked": results.len(),
                 "results": results,
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-            );
+            print_pretty_json(&payload);
             Ok(())
         }
         AppAction::Remove { name, store } => {
@@ -776,11 +819,65 @@ pub fn run_app(args: AppArgs) -> Result<(), String> {
                 "name": name,
                 "removed": true,
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-            );
+            print_pretty_json(&payload);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_error_json_fast_path_produces_valid_json() {
+        let raw = structured_error_json("not_found", "missing \"a\"\nline", "hint", json!({}));
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["error"]["kind"], "not_found");
+        assert_eq!(parsed["error"]["message"], "missing \"a\"\nline");
+        assert_eq!(parsed["error"]["hint"], "hint");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_l3_08_app_client() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let iters = 20_000;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(structured_error_json(
+                "not_found",
+                "app adapter 'demo' not found in /tmp/store",
+                "Run `rscr app list` to see available adapters",
+                json!({}),
+            ));
+        }
+        let d_err = t0.elapsed();
+
+        let payload = json!({
+            "schema_version": 1,
+            "adapter": "demo_app",
+            "tier": "app_client",
+            "items": (0..50).map(|i| json!({"id": i, "title": format!("Item {i}"), "body": "sample text ".repeat(20)})).collect::<Vec<_>>(),
+            "markdown": "## Heading\n\n".repeat(400),
+        });
+        let iters_ser = 500;
+        let t0 = Instant::now();
+        let mut sink = Vec::with_capacity(65_536);
+        for _ in 0..iters_ser {
+            sink.clear();
+            write_pretty_json_to(&mut sink, &payload);
+            black_box(sink.len());
+        }
+        let d_ser = t0.elapsed();
+
+        eprintln!(
+            "BENCH app_client | structured_error_json={:.2}us | pretty_json_payload={:.2}us",
+            d_err.as_secs_f64() * 1e6 / iters as f64,
+            d_ser.as_secs_f64() * 1e6 / iters_ser as f64,
+        );
     }
 }

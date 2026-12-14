@@ -2,6 +2,8 @@
 //! `run`, `remove`) with Read-Only Auth Vault secret isolation and schema-drift
 //! fallback (#309).
 
+use std::fmt::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -152,16 +154,62 @@ pub enum AdapterAction {
     },
 }
 
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f => {
+                out.push_str(&s[last..i]);
+                let _ = write!(out, "\\u{b:04x}");
+                last = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+    out.push('"');
+}
+
+fn write_json_to<W: std::io::Write>(writer: &mut W, value: &Value) {
+    let _ = serde_json::to_writer(&mut *writer, value);
+    let _ = writer.write_all(b"\n");
+}
+
+fn print_json(value: &Value) {
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(16 * 1024, stdout.lock());
+    write_json_to(&mut out, value);
+    let _ = out.flush();
+}
+
+#[inline]
+fn count_lines(s: &str) -> usize {
+    s.lines().count()
+}
+
 fn typed_error(kind: &str, message: &str, hint: &str) -> String {
-    json!({
-        "schema_version": 1,
-        "error": {
-            "kind": kind,
-            "message": message,
-            "hint": hint,
-        }
-    })
-    .to_string()
+    let mut out = String::with_capacity(72 + kind.len() + message.len() + hint.len());
+    out.push_str("{\"schema_version\":1,\"error\":{\"kind\":");
+    push_json_escaped(&mut out, kind);
+    out.push_str(",\"message\":");
+    push_json_escaped(&mut out, message);
+    out.push_str(",\"hint\":");
+    push_json_escaped(&mut out, hint);
+    out.push_str("}}");
+    out
 }
 
 fn adapter_broken_error(broken: &AdapterBroken) -> String {
@@ -395,7 +443,7 @@ fn run_learn(
         "har_retained": false,
         "stats": compiled.stats,
     });
-    println!("{receipt}");
+    print_json(&receipt);
     Ok(())
 }
 
@@ -419,15 +467,12 @@ fn run_list(store_dir: Option<&Path>) -> Result<(), String> {
             })
         })
         .collect();
-    println!(
-        "{}",
-        json!({
-            "schema_version": 1,
-            "store_dir": store.dir().to_string_lossy(),
-            "count": rows.len(),
-            "adapters": rows,
-        })
-    );
+    print_json(&json!({
+        "schema_version": 1,
+        "store_dir": store.dir().to_string_lossy(),
+        "count": rows.len(),
+        "adapters": rows,
+    }));
     Ok(())
 }
 
@@ -446,14 +491,11 @@ fn run_show(id: &str, store_dir: Option<&Path>, raw: bool) -> Result<(), String>
         print!("{text}");
         return Ok(());
     }
-    println!(
-        "{}",
-        json!({
-            "schema_version": 1,
-            "path": path.to_string_lossy(),
-            "adapter": adapter,
-        })
-    );
+    print_json(&json!({
+        "schema_version": 1,
+        "path": path.to_string_lossy(),
+        "adapter": adapter,
+    }));
     Ok(())
 }
 
@@ -512,7 +554,7 @@ fn run_check(
             if let Some(ref auth) = resolved_auth {
                 auth.redact_json(&mut doc);
             }
-            println!("{doc}");
+            print_json(&doc);
             Ok(())
         }
         Err(broken) => {
@@ -524,7 +566,7 @@ fn run_check(
             if let Some(ref auth) = resolved_auth {
                 auth.redact_json(&mut doc);
             }
-            println!("{doc}");
+            print_json(&doc);
             Err(adapter_broken_error(&broken))
         }
     }
@@ -614,8 +656,8 @@ fn run_execute(
             if let Some(ref auth) = resolved_auth {
                 ok.markdown = auth.redact_text(&ok.markdown);
             }
-            let rendered = match format {
-                AdapterRunFormat::Md => ok.markdown.clone(),
+            match format {
+                AdapterRunFormat::Md => emit_or_save(&ok.markdown, out_path),
                 AdapterRunFormat::Json => {
                     let mut doc = json!({
                         "schema_version": 1,
@@ -631,10 +673,9 @@ fn run_execute(
                     if let Some(ref auth) = resolved_auth {
                         auth.redact_json(&mut doc);
                     }
-                    doc.to_string()
+                    emit_or_save_json(&doc, out_path)
                 }
-            };
-            emit_or_save(&rendered, out_path)
+            }
         }
         Err(broken) => {
             if !allow_fallback {
@@ -670,11 +711,14 @@ fn run_execute(
                 Some(auth) => auth.redact_text(&fb_markdown),
                 None => fb_markdown,
             };
-            let rendered = match format {
-                AdapterRunFormat::Md => format!(
-                    "<!-- adapter '{}' drifted ({}); fell back to {} -->\n\n{}",
-                    broken.adapter_id, broken.reason, fb_url, fb_markdown
-                ),
+            match format {
+                AdapterRunFormat::Md => {
+                    let rendered = format!(
+                        "<!-- adapter '{}' drifted ({}); fell back to {} -->\n\n{}",
+                        broken.adapter_id, broken.reason, fb_url, fb_markdown
+                    );
+                    emit_or_save(&rendered, out_path)
+                }
                 AdapterRunFormat::Json => {
                     let mut doc = json!({
                         "schema_version": 1,
@@ -688,12 +732,37 @@ fn run_execute(
                     if let Some(ref auth) = resolved_auth {
                         auth.redact_json(&mut doc);
                     }
-                    doc.to_string()
+                    emit_or_save_json(&doc, out_path)
                 }
-            };
-            emit_or_save(&rendered, out_path)
+            }
         }
     }
+}
+
+fn emit_or_save_json(doc: &Value, out_path: Option<&Path>) -> Result<(), String> {
+    if let Some(path) = out_path {
+        let mut buf = Vec::with_capacity(4096);
+        serde_json::to_writer(&mut buf, doc)
+            .map_err(|e| typed_error("io", &format!("serializing JSON: {e}"), "Retry"))?;
+        std::fs::write(path, &buf).map_err(|e| {
+            typed_error(
+                "io",
+                &format!("writing {}: {e}", path.display()),
+                "Check path",
+            )
+        })?;
+        // Single-line compact JSON has 1 line if non-empty.
+        let lines = usize::from(!buf.is_empty());
+        print_json(&json!({
+            "schema_version": 1,
+            "saved_to": path.to_string_lossy(),
+            "bytes": buf.len(),
+            "lines": lines,
+        }));
+    } else {
+        print_json(doc);
+    }
+    Ok(())
 }
 
 fn emit_or_save(content: &str, out_path: Option<&Path>) -> Result<(), String> {
@@ -705,17 +774,18 @@ fn emit_or_save(content: &str, out_path: Option<&Path>) -> Result<(), String> {
                 "Check path",
             )
         })?;
-        println!(
-            "{}",
-            json!({
-                "schema_version": 1,
-                "saved_to": path.to_string_lossy(),
-                "bytes": content.len(),
-                "lines": content.lines().count(),
-            })
-        );
+        print_json(&json!({
+            "schema_version": 1,
+            "saved_to": path.to_string_lossy(),
+            "bytes": content.len(),
+            "lines": count_lines(content),
+        }));
     } else {
-        println!("{content}");
+        let stdout = std::io::stdout();
+        let mut out = BufWriter::with_capacity(16 * 1024, stdout.lock());
+        let _ = out.write_all(content.as_bytes());
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
     }
     Ok(())
 }
@@ -729,14 +799,83 @@ fn run_remove(id: &str, store_dir: Option<&Path>) -> Result<(), String> {
             "Run `rscr adapter list` to inspect available adapters",
         )
     })?;
-    println!(
-        "{}",
-        json!({
-            "schema_version": 1,
-            "status": "removed",
-            "adapter_id": id,
-            "removed_path": removed.to_string_lossy(),
-        })
-    );
+    print_json(&json!({
+        "schema_version": 1,
+        "status": "removed",
+        "adapter_id": id,
+        "removed_path": removed.to_string_lossy(),
+    }));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_lines_matches_str_lines_on_edge_cases() {
+        for sample in ["", "a", "a\n", "a\nb", "a\nb\n", "a\r\nb\r\n", "\n", "\n\n"] {
+            assert_eq!(
+                count_lines(sample),
+                sample.lines().count(),
+                "sample={sample:?}"
+            );
+        }
+        let err: Value =
+            serde_json::from_str(&typed_error("io", "bad \"quote\"\nline", "fix")).unwrap();
+        assert_eq!(err["schema_version"], 1);
+        assert_eq!(err["error"]["kind"], "io");
+        assert_eq!(err["error"]["message"], "bad \"quote\"\nline");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_l3_08_adapter() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let iters = 20_000;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(typed_error(
+                "invalid_arguments",
+                "adapter 'demo' not found",
+                "Run `rscr adapter list` to inspect available adapters",
+            ));
+        }
+        let d_err = t0.elapsed();
+
+        let large_content = "line of extracted markdown content with data\n".repeat(2500);
+        let iters_lines = 2_000;
+        let t0 = Instant::now();
+        for _ in 0..iters_lines {
+            black_box(count_lines(&large_content));
+        }
+        let d_lines = t0.elapsed();
+
+        let payload = json!({
+            "schema_version": 1,
+            "mode": "adapter",
+            "fallback_used": false,
+            "adapter_id": "demo",
+            "items": (0..50).map(|i| json!({"id": i, "title": format!("Item {i}")})).collect::<Vec<_>>(),
+            "markdown": large_content,
+        });
+        let iters_ser = 500;
+        let mut sink = Vec::with_capacity(131_072);
+        let t0 = Instant::now();
+        for _ in 0..iters_ser {
+            sink.clear();
+            write_json_to(&mut sink, &payload);
+            black_box(sink.len());
+        }
+        let d_ser = t0.elapsed();
+
+        eprintln!(
+            "BENCH adapter | typed_error={:.2}us | line_count_110k={:.2}us | json_serialize_110k={:.2}us",
+            d_err.as_secs_f64() * 1e6 / iters as f64,
+            d_lines.as_secs_f64() * 1e6 / iters_lines as f64,
+            d_ser.as_secs_f64() * 1e6 / iters_ser as f64,
+        );
+    }
 }

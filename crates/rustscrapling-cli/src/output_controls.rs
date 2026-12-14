@@ -4,7 +4,8 @@
 //! - `--fields <comma_separated>`: top-level JSON key whitelist (`schema_version` always retained)
 //! - `--wrap-untrusted`: explicit, collision-escaped untrusted-content boundary markers
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use clap::Args;
 use rustscrapling_extract::charts::{
@@ -22,7 +23,7 @@ use rustscrapling_extract::tables::{
     render_tables_csv, render_tables_html, render_tables_jsonl, render_tables_markdown,
     ExtractedTable,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::network::OutputFormat;
 
@@ -145,16 +146,45 @@ impl OutputControlArgs {
     }
 }
 
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f => {
+                out.push_str(&s[last..i]);
+                let _ = write!(out, "\\u{b:04x}");
+                last = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+    out.push('"');
+}
+
 fn typed_error(kind: &str, message: &str, hint: &str) -> String {
-    json!({
-        "schema_version": 1,
-        "error": {
-            "kind": kind,
-            "message": message,
-            "hint": hint,
-        }
-    })
-    .to_string()
+    let mut out = String::with_capacity(72 + kind.len() + message.len() + hint.len());
+    out.push_str("{\"schema_version\":1,\"error\":{\"kind\":");
+    push_json_escaped(&mut out, kind);
+    out.push_str(",\"message\":");
+    push_json_escaped(&mut out, message);
+    out.push_str(",\"hint\":");
+    push_json_escaped(&mut out, hint);
+    out.push_str("}}");
+    out
 }
 
 fn map_section_select_error(err: SectionSelectError) -> String {
@@ -222,46 +252,73 @@ fn select_sections<'a>(
 }
 
 fn render_outline_bullets(sections: &[MarkdownSection]) -> String {
-    sections
+    if sections.is_empty() {
+        return String::new();
+    }
+    let est_cap: usize = sections
         .iter()
-        .map(|s| {
-            let indent = "  ".repeat(usize::from(s.level.saturating_sub(1)));
-            format!(
-                "{indent}- [{}] {} (H{}, id={}, ~{} tok)",
-                s.index, s.title, s.level, s.id, s.estimated_tokens
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|s| usize::from(s.level.saturating_sub(1)) * 2 + s.title.len() + s.id.len() + 32)
+        .sum();
+    let mut out = String::with_capacity(est_cap);
+    for (idx, s) in sections.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        for _ in 0..s.level.saturating_sub(1) {
+            out.push_str("  ");
+        }
+        let _ = write!(
+            out,
+            "- [{}] {} (H{}, id={}, ~{} tok)",
+            s.index, s.title, s.level, s.id, s.estimated_tokens
+        );
+    }
+    out
 }
 
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+fn write_escaped_html(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
 }
 
 fn render_outline_html(sections: &[MarkdownSection]) -> String {
-    let mut html = String::from("<ul>");
+    let est_cap: usize = 9 + sections.iter().map(|s| s.title.len() + 88).sum::<usize>();
+    let mut html = String::with_capacity(est_cap);
+    html.push_str("<ul>");
     for s in sections {
-        html.push_str(&format!(
-            "<li data-index=\"{}\" data-level=\"{}\" data-chars=\"{}\">[{}] {} (H{}, {} chars)</li>",
-            s.index,
-            s.level,
-            s.chars,
-            s.index,
-            escape_html(&s.title),
-            s.level,
-            s.chars
-        ));
+        let _ = write!(
+            html,
+            "<li data-index=\"{}\" data-level=\"{}\" data-chars=\"{}\">[{}] ",
+            s.index, s.level, s.chars, s.index
+        );
+        write_escaped_html(&mut html, &s.title);
+        let _ = write!(html, " (H{}, {} chars)</li>", s.level, s.chars);
     }
     html.push_str("</ul>");
     html
 }
 
-fn sanitize_marker_attr(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+fn sanitize_marker_attr(raw: &str) -> Cow<'_, str> {
+    if !raw
+        .bytes()
+        .any(|b| matches!(b, b'"' | b'<' | b'>' | 0x00..=0x1f | 0x7f))
+    {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
         match ch {
             '"' => out.push_str("%22"),
@@ -272,20 +329,30 @@ fn sanitize_marker_attr(raw: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn open_marker(source: Option<&str>) -> String {
     match source.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) => format!(
-            "{RAW_START_PREFIX} source=\"{}\">>>",
-            sanitize_marker_attr(url)
-        ),
-        None => format!("{RAW_START_PREFIX}>>>"),
+        Some(url) => {
+            let clean = sanitize_marker_attr(url);
+            let mut out = String::with_capacity(RAW_START_PREFIX.len() + clean.len() + 13);
+            out.push_str(RAW_START_PREFIX);
+            out.push_str(" source=\"");
+            out.push_str(&clean);
+            out.push_str("\">>>");
+            out
+        }
+        None => {
+            let mut out = String::with_capacity(RAW_START_PREFIX.len() + 3);
+            out.push_str(RAW_START_PREFIX);
+            out.push_str(">>>");
+            out
+        }
     }
 }
 
-fn escape_untrusted_markers(input: &str) -> (String, usize) {
+fn escape_untrusted_markers(input: &str) -> (Cow<'_, str>, usize) {
     let bytes = input.as_bytes();
     let start_pat = RAW_START_PREFIX.as_bytes();
     let end_pat = RAW_END_PREFIX.as_bytes();
@@ -294,10 +361,18 @@ fn escape_untrusted_markers(input: &str) -> (String, usize) {
     let mut last = 0usize;
     let mut i = 0usize;
     let mut escaped = 0usize;
+    let min_pat_len = start_pat.len().min(end_pat.len());
 
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if bytes[i..].len() >= end_pat.len()
+    while i + min_pat_len <= bytes.len() {
+        let Some(rel) = input[i..].find('<') else {
+            break;
+        };
+        i += rel;
+        if i + min_pat_len > bytes.len() {
+            break;
+        }
+        if bytes[i + 1] == b'<' && bytes[i + 2] == b'<' {
+            if bytes.len() - i >= end_pat.len()
                 && bytes[i..i + end_pat.len()].eq_ignore_ascii_case(end_pat)
             {
                 if escaped == 0 {
@@ -310,7 +385,7 @@ fn escape_untrusted_markers(input: &str) -> (String, usize) {
                 escaped += 1;
                 continue;
             }
-            if bytes[i..].len() >= start_pat.len()
+            if bytes.len() - i >= start_pat.len()
                 && bytes[i..i + start_pat.len()].eq_ignore_ascii_case(start_pat)
             {
                 if escaped == 0 {
@@ -328,27 +403,30 @@ fn escape_untrusted_markers(input: &str) -> (String, usize) {
     }
 
     if escaped == 0 {
-        return (input.to_owned(), 0);
+        return (Cow::Borrowed(input), 0);
     }
     out.push_str(&input[last..]);
-    (out, escaped)
+    (Cow::Owned(out), escaped)
 }
 
 fn wrap_untrusted_content(content: &str, start_marker: &str) -> (String, usize) {
     let (escaped, count) = escape_untrusted_markers(content);
-    let wrapped = if escaped.is_empty() {
-        format!("{start_marker}\n{UNTRUSTED_END_MARKER}")
-    } else if escaped.ends_with('\n') {
-        format!("{start_marker}\n{escaped}{UNTRUSTED_END_MARKER}")
-    } else {
-        format!("{start_marker}\n{escaped}\n{UNTRUSTED_END_MARKER}")
-    };
+    let cap = start_marker.len() + escaped.len() + UNTRUSTED_END_MARKER.len() + 2;
+    let mut wrapped = String::with_capacity(cap);
+    wrapped.push_str(start_marker);
+    wrapped.push('\n');
+    if !escaped.is_empty() {
+        wrapped.push_str(&escaped);
+        if !escaped.ends_with('\n') {
+            wrapped.push('\n');
+        }
+    }
+    wrapped.push_str(UNTRUSTED_END_MARKER);
     (wrapped, count)
 }
 
-fn parse_fields_list(raw: &str) -> Result<Vec<String>, String> {
+fn parse_fields_list(raw: &str) -> Result<Vec<&str>, String> {
     let mut fields = Vec::new();
-    let mut seen = HashSet::new();
     for segment in raw.split(',') {
         let key = segment.trim();
         if key.is_empty() {
@@ -358,8 +436,8 @@ fn parse_fields_list(raw: &str) -> Result<Vec<String>, String> {
                 "Example: --fields url,metadata,content",
             ));
         }
-        if seen.insert(key.to_owned()) {
-            fields.push(key.to_owned());
+        if !fields.contains(&key) {
+            fields.push(key);
         }
     }
     if fields.is_empty() {
@@ -378,23 +456,23 @@ fn filter_json_fields(
     allow_optional_http_keys: bool,
 ) -> Result<(), String> {
     let requested = parse_fields_list(raw_fields)?;
-    let Some(obj) = document.as_object() else {
+    let Some(obj) = document.as_object_mut() else {
         return Ok(());
     };
 
     let has_content_obj = obj.get("content").and_then(Value::as_object).is_some();
-    let unknown: Vec<&str> = requested
-        .iter()
-        .map(String::as_str)
-        .filter(|key| {
-            let is_final_url_alias = *key == "final_url" && obj.contains_key("url");
-            let is_content_alias = has_content_obj && matches!(*key, "markdown" | "text");
-            !obj.contains_key(*key)
-                && !is_final_url_alias
-                && !is_content_alias
-                && !(allow_optional_http_keys && OPTIONAL_HTTP_RESPONSE_KEYS.contains(key))
-        })
-        .collect();
+    let mut unknown: Vec<&str> = Vec::new();
+    for &key in &requested {
+        let is_final_url_alias = key == "final_url" && obj.contains_key("url");
+        let is_content_alias = has_content_obj && matches!(key, "markdown" | "text");
+        if !obj.contains_key(key)
+            && !is_final_url_alias
+            && !is_content_alias
+            && !(allow_optional_http_keys && OPTIONAL_HTTP_RESPONSE_KEYS.contains(&key))
+        {
+            unknown.push(key);
+        }
+    }
 
     if !unknown.is_empty() {
         let mut valid_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -416,31 +494,60 @@ fn filter_json_fields(
         ));
     }
 
-    let keep: HashSet<&str> = requested.iter().map(String::as_str).collect();
-    let mut filtered = Map::new();
-    if let Some(ver) = obj.get("schema_version") {
-        filtered.insert("schema_version".to_owned(), ver.clone());
-    }
-    for (k, v) in obj {
-        if k != "schema_version" && keep.contains(k.as_str()) {
-            filtered.insert(k.clone(), v.clone());
+    let keep_contains = |k: &str| requested.contains(&k);
+    let wants_final_url = keep_contains("final_url") && !obj.contains_key("final_url");
+    let wants_md = keep_contains("markdown") && !obj.contains_key("markdown");
+    let wants_text = keep_contains("text") && !obj.contains_key("text");
+    let keep_content = keep_contains("content");
+    let keep_url = keep_contains("url");
+
+    let final_url_val = if wants_final_url {
+        if keep_url {
+            obj.get("url").cloned()
+        } else {
+            obj.shift_remove("url")
         }
-    }
-    if keep.contains("final_url") && !filtered.contains_key("final_url") {
-        if let Some(url_val) = obj.get("url") {
-            filtered.insert("final_url".to_owned(), url_val.clone());
-        }
-    }
-    if let Some(content_obj) = obj.get("content").and_then(Value::as_object) {
-        for field in ["markdown", "text"] {
-            if keep.contains(field) && !filtered.contains_key(field) {
-                if let Some(val) = content_obj.get(field) {
-                    filtered.insert(field.to_owned(), val.clone());
+    } else {
+        None
+    };
+
+    let mut extracted_aliases: [Option<(&'static str, Value)>; 2] = [None, None];
+    if (wants_md || wants_text) && has_content_obj {
+        if keep_content {
+            if let Some(content_obj) = obj.get("content").and_then(Value::as_object) {
+                if wants_md {
+                    if let Some(v) = content_obj.get("markdown") {
+                        extracted_aliases[0] = Some(("markdown", v.clone()));
+                    }
+                }
+                if wants_text {
+                    if let Some(v) = content_obj.get("text") {
+                        extracted_aliases[1] = Some(("text", v.clone()));
+                    }
+                }
+            }
+        } else if let Some(Value::Object(mut content_obj)) = obj.shift_remove("content") {
+            if wants_md {
+                if let Some(v) = content_obj.shift_remove("markdown") {
+                    extracted_aliases[0] = Some(("markdown", v));
+                }
+            }
+            if wants_text {
+                if let Some(v) = content_obj.shift_remove("text") {
+                    extracted_aliases[1] = Some(("text", v));
                 }
             }
         }
     }
-    *document = Value::Object(filtered);
+
+    obj.retain(|k, _| k == "schema_version" || keep_contains(k.as_str()));
+
+    if let Some(url_val) = final_url_val {
+        obj.insert("final_url".to_owned(), url_val);
+    }
+    for (field, val) in extracted_aliases.into_iter().flatten() {
+        obj.insert(field.to_owned(), val);
+    }
     Ok(())
 }
 
@@ -470,11 +577,16 @@ pub fn apply(
         }
     }
 
-    let markdown = document
-        .pointer("/content/markdown")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let needs_markdown = args.outline || args.section.is_some() || (!args.outline && !args.tables);
+    let markdown = if needs_markdown {
+        document
+            .pointer("/content/markdown")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        String::new()
+    };
     let source_url = document
         .get("url")
         .and_then(Value::as_str)
@@ -516,7 +628,7 @@ pub fn apply(
             "status": document.get("status").cloned().unwrap_or(Value::Null),
             "tier": document.get("tier").cloned().unwrap_or(Value::Null),
             "title": title,
-            "total_chars": markdown.chars().count(),
+            "total_chars": count_utf8_chars(&markdown),
             "total_estimated_tokens": estimate_tokens(&markdown),
             "section_count": sections.len(),
             "outline": outline_json,
@@ -860,20 +972,54 @@ pub struct SmartTruncateResult {
     pub closed_code_fence: bool,
 }
 
-/// Format an integer with ASCII thousands separators (e.g. `12400` -> `"12,400"`).
-pub fn format_thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let len = digits.len();
-    if len <= 3 {
-        return digits;
+/// Fast UTF-8 scalar count delegating to stdlib's vectorized implementation.
+#[inline]
+fn count_utf8_chars(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Find the byte offset of the `max_chars`-th UTF-8 scalar and the total scalar
+/// count without scanning the prefix twice.
+#[inline]
+fn utf8_cut_and_total(s: &str, max_chars: usize) -> (usize, usize) {
+    if s.is_ascii() {
+        return (max_chars.min(s.len()), s.len());
     }
-    let mut out = String::with_capacity(len + (len - 1) / 3);
-    for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx).is_multiple_of(3) {
-            out.push(',');
+    match s.char_indices().nth(max_chars) {
+        Some((cut_byte, _)) => (cut_byte, max_chars + s[cut_byte..].chars().count()),
+        None => (s.len(), s.chars().count()),
+    }
+}
+
+/// Write an integer with ASCII thousands separators directly into `out`.
+#[inline]
+fn write_thousands(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 32];
+    let mut pos = buf.len();
+    let mut digits = 0usize;
+    loop {
+        if digits > 0 && digits.is_multiple_of(3) {
+            pos -= 1;
+            buf[pos] = b',';
         }
-        out.push(ch);
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        digits += 1;
+        if n == 0 {
+            break;
+        }
     }
+    // SAFETY: `buf[pos..]` contains only ASCII digits and commas.
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[pos..]) };
+    out.push_str(s);
+}
+
+/// Format an integer with ASCII thousands separators (e.g. `12400` -> `"12,400"`).
+#[cfg(test)]
+pub fn format_thousands(n: usize) -> String {
+    let mut out = String::with_capacity(26);
+    write_thousands(&mut out, n);
     out
 }
 
@@ -1026,8 +1172,8 @@ fn adjust_cut_out_of_markdown_link(line: &str, offset_in_line: usize) -> usize {
 /// - Appends a crisp footer reporting omitted chars, estimated tokens, and
 ///   `--max-chars 0` expansion instructions.
 pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateResult {
-    let original_chars = input.chars().count();
-    if max_chars == 0 || original_chars <= max_chars {
+    if max_chars == 0 || input.len() <= max_chars {
+        let original_chars = count_utf8_chars(input);
         return SmartTruncateResult {
             text: input.to_owned(),
             truncated: false,
@@ -1039,11 +1185,18 @@ pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateRe
         };
     }
 
-    let raw_cut_byte = input
-        .char_indices()
-        .nth(max_chars)
-        .map(|(idx, _)| idx)
-        .unwrap_or(input.len());
+    let (raw_cut_byte, original_chars) = utf8_cut_and_total(input, max_chars);
+    if original_chars <= max_chars {
+        return SmartTruncateResult {
+            text: input.to_owned(),
+            truncated: false,
+            original_chars,
+            kept_chars: original_chars,
+            omitted_chars: 0,
+            omitted_tokens: 0,
+            closed_code_fence: false,
+        };
+    }
 
     // Line-by-line structural scan up through the line containing `raw_cut_byte`.
     #[derive(Clone, Copy)]
@@ -1068,14 +1221,17 @@ pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateRe
     let mut cut_line_text = "";
     let mut in_fence_at_cut: Option<FenceState> = None;
 
+    let bytes = input.as_bytes();
     let mut pos = 0usize;
-    while pos < input.len() {
+    while pos < bytes.len() {
         let next_nl = input[pos..].find('\n').map(|rel| pos + rel);
-        let line_end = next_nl.unwrap_or(input.len());
-        let line_with_nl_end = next_nl.map(|nl| nl + 1).unwrap_or(input.len());
-        let line = input[pos..line_end]
-            .strip_suffix('\r')
-            .unwrap_or(&input[pos..line_end]);
+        let line_end = next_nl.unwrap_or(bytes.len());
+        let line_with_nl_end = next_nl.map(|nl| nl + 1).unwrap_or(bytes.len());
+        let line = if line_end > pos && bytes[line_end - 1] == b'\r' {
+            &input[pos..line_end - 1]
+        } else {
+            &input[pos..line_end]
+        };
 
         let crosses_cut = raw_cut_byte >= pos && raw_cut_byte <= line_with_nl_end;
 
@@ -1128,7 +1284,7 @@ pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateRe
     let min_preferred_cut = raw_cut_byte * 60 / 100;
     let mut final_cut_byte = raw_cut_byte;
     let mut closed_code_fence = false;
-    let mut closing_fence_str: Option<String> = None;
+    let mut closing_fence: Option<(char, usize)> = None;
 
     if let Some(fence) = in_fence_at_cut {
         // Inside a fenced code block: never slice mid-line and always close the fence cleanly.
@@ -1139,7 +1295,7 @@ pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateRe
             // Cut at the end of the last complete line inside the fence and close it.
             final_cut_byte = cut_line_start;
             closed_code_fence = true;
-            closing_fence_str = Some(std::iter::repeat_n(fence.ch, fence.len).collect());
+            closing_fence = Some((fence.ch, fence.len));
         }
     } else if is_table_row(cut_line_text) || is_table_separator(cut_line_text) {
         // Never slice a Markdown table mid-row.
@@ -1165,16 +1321,10 @@ pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateRe
         // Avoid chopping an ASCII word in half when a nearby space is available.
         if adjusted_rel == rel_offset
             && final_cut_byte > cut_line_start
-            && final_cut_byte < input.len()
+            && final_cut_byte < bytes.len()
         {
-            let before_is_ascii_word = input[..final_cut_byte]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-            let after_is_ascii_word = input[final_cut_byte..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let before_is_ascii_word = bytes[final_cut_byte - 1].is_ascii_alphanumeric();
+            let after_is_ascii_word = bytes[final_cut_byte].is_ascii_alphanumeric();
             if before_is_ascii_word && after_is_ascii_word {
                 if let Some(ws_rel) = cut_line_text[..rel_offset].rfind(|c: char| c.is_whitespace())
                 {
@@ -1191,31 +1341,34 @@ pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateRe
     if final_cut_byte == 0 && raw_cut_byte > 0 {
         final_cut_byte = raw_cut_byte;
         closed_code_fence = false;
-        closing_fence_str = None;
+        closing_fence = None;
     }
 
     let kept_body = input[..final_cut_byte].trim_end_matches(['\n', '\r', ' ', '\t']);
-    let kept_chars = kept_body.chars().count();
+    let kept_chars = count_utf8_chars(kept_body);
     let omitted_slice = &input[final_cut_byte..];
     let omitted_chars = original_chars.saturating_sub(kept_chars);
     let omitted_tokens = estimate_tokens(omitted_slice).max(usize::from(omitted_chars > 0));
 
-    let mut text = String::with_capacity(kept_body.len() + 96);
+    let extra_fence = closing_fence.map_or(0, |(_, len)| len + 1);
+    let mut text = String::with_capacity(kept_body.len() + extra_fence + 96);
     text.push_str(kept_body);
-    if let Some(closing) = closing_fence_str {
+    if let Some((ch, len)) = closing_fence {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&closing);
+        for _ in 0..len {
+            text.push(ch);
+        }
     }
     if !text.is_empty() {
         text.push_str("\n\n");
     }
-    text.push_str(&format!(
-        "[... truncated {} chars (~{} tokens); pass --max-chars 0 for full output]",
-        format_thousands(omitted_chars),
-        format_thousands(omitted_tokens),
-    ));
+    text.push_str("[... truncated ");
+    write_thousands(&mut text, omitted_chars);
+    text.push_str(" chars (~");
+    write_thousands(&mut text, omitted_tokens);
+    text.push_str(" tokens); pass --max-chars 0 for full output]");
 
     SmartTruncateResult {
         text,
@@ -1508,5 +1661,109 @@ Second section begins here with additional details that exceed the budget.
         assert_eq!(format_thousands(1_000), "1,000");
         assert_eq!(format_thousands(12_400), "12,400");
         assert_eq!(format_thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_l3_08_output_controls() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut large_md = String::with_capacity(120_000);
+        for i in 1..=120 {
+            large_md.push_str(&format!(
+                "## Section {i}: Performance & Architecture <Spec>\n\n\
+                 Paragraph {i} with [RustScrapling Docs](https://example.com/docs/section-{i}?a=1&b=2) and 日本語テスト🦀 content for UTF-8 budgeting.\n\n\
+                 ```rust\nfn work_{i}(x: usize) -> usize {{ x * {i} + 42 }}\n```\n\n\
+                 | Key | Value | Notes |\n| --- | --- | --- |\n| k{i} | {i}00 | row {i} |\n\n"
+            ));
+        }
+        let base_doc = json!({
+            "schema_version": 1,
+            "url": "https://example.com/large-article",
+            "status": 200,
+            "tier": "http",
+            "metadata": {
+                "title": "Large Benchmark Article & <Guide>",
+                "description": "Benchmark payload",
+            },
+            "headings": ["Section 1", "Section 2"],
+            "paragraphs": ["Para 1", "Para 2"],
+            "links": ["https://example.com/1", "https://example.com/2"],
+            "content": {
+                "markdown": large_md,
+                "text": large_md,
+                "html": format!("<article>{}</article>", large_md),
+            }
+        });
+
+        // 1. smart_truncate_markdown (truncated)
+        let iters = 300;
+        for _ in 0..10 {
+            black_box(smart_truncate_markdown(&large_md, 16_000));
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(smart_truncate_markdown(&large_md, 16_000));
+        }
+        let d_trunc = t0.elapsed();
+
+        // 2. smart_truncate_markdown (fits within budget)
+        let iters_fit = 500;
+        for _ in 0..10 {
+            black_box(smart_truncate_markdown(&large_md, 500_000));
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters_fit {
+            black_box(smart_truncate_markdown(&large_md, 500_000));
+        }
+        let d_fit = t0.elapsed();
+
+        // 3. filter_json_fields on large document
+        let iters_fields = 500;
+        let mut docs_f: Vec<Value> = (0..iters_fields).map(|_| base_doc.clone()).collect();
+        let t0 = Instant::now();
+        for doc in &mut docs_f {
+            black_box(filter_json_fields(doc, "url,metadata,content", true).unwrap());
+        }
+        let d_fields = t0.elapsed();
+
+        // 4. render_outline_bullets + render_outline_html
+        let sections = parse_markdown_sections(&large_md);
+        let iters_out = 1000;
+        let t0 = Instant::now();
+        for _ in 0..iters_out {
+            black_box(render_outline_bullets(&sections));
+            black_box(render_outline_html(&sections));
+        }
+        let d_outline = t0.elapsed();
+
+        // 5. wrap_untrusted_content on large payload
+        let start_marker = open_marker(Some("https://example.com/large-article"));
+        let iters_wrap = 500;
+        let t0 = Instant::now();
+        for _ in 0..iters_wrap {
+            black_box(wrap_untrusted_content(&large_md, &start_marker));
+        }
+        let d_wrap = t0.elapsed();
+
+        // 6. format_thousands
+        let iters_fmt = 50_000;
+        let t0 = Instant::now();
+        for i in 0..iters_fmt {
+            black_box(format_thousands(123_456 + i));
+        }
+        let d_fmt = t0.elapsed();
+
+        eprintln!(
+            "BENCH output_controls | md_bytes={} | trunc_16k={:.2}us | fit_500k={:.2}us | filter_fields={:.2}us | outline_md+html={:.2}us | wrap_untrusted={:.2}us | fmt_thousands={:.3}us",
+            large_md.len(),
+            d_trunc.as_secs_f64() * 1e6 / iters as f64,
+            d_fit.as_secs_f64() * 1e6 / iters_fit as f64,
+            d_fields.as_secs_f64() * 1e6 / iters_fields as f64,
+            d_outline.as_secs_f64() * 1e6 / iters_out as f64,
+            d_wrap.as_secs_f64() * 1e6 / iters_wrap as f64,
+            d_fmt.as_secs_f64() * 1e6 / iters_fmt as f64,
+        );
     }
 }
