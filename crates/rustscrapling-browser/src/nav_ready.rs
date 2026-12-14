@@ -173,7 +173,7 @@ pub(crate) const PROBE_EXPRESSION: &str = "(() => {\
 })()";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NavProbe {
+pub struct NavProbe {
     pub href: String,
     pub ready_state: String,
     pub title: String,
@@ -187,7 +187,7 @@ pub(crate) enum PendingNavOutcome {
     EarlyReady,
 }
 
-pub(crate) fn parse_nav_probe(value: &Value) -> Option<NavProbe> {
+pub fn parse_nav_probe(value: &Value) -> Option<NavProbe> {
     if value.get("exceptionDetails").is_some() {
         return None;
     }
@@ -209,30 +209,45 @@ pub(crate) fn parse_nav_probe(value: &Value) -> Option<NavProbe> {
     })
 }
 
+#[inline]
 fn is_challenge_probe(href: &str, title: &str) -> bool {
-    let href_lower = href.to_ascii_lowercase();
-    if href_lower.contains("js_challenge=")
-        || href_lower.contains("/cdn-cgi/challenge-platform/")
-        || href_lower.contains("/cdn-cgi/l/chk_jschl")
-        || href_lower.contains("captcha-delivery.com")
-        || href_lower.contains("/_incapsula_resource")
+    use crate::network::contains_ascii_ignore_case;
+    const HREF_MARKERS: [&[u8]; 5] = [
+        b"js_challenge=",
+        b"/cdn-cgi/challenge-platform/",
+        b"/cdn-cgi/l/chk_jschl",
+        b"captcha-delivery.com",
+        b"/_incapsula_resource",
+    ];
+    let href_bytes = href.as_bytes();
+    if HREF_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(href_bytes, marker))
     {
         return true;
     }
-    let title_lower = title.to_ascii_lowercase();
-    title_lower.contains("just a moment")
-        || title_lower.contains("attention required")
-        || title_lower.contains("checking your browser")
-        || title_lower.contains("verify you are human")
-        || title_lower.contains("human verification")
-        || title_lower.contains("pardon our interruption")
-        || title_lower.contains("ddos-guard")
-        || title_lower.contains("one more step")
-        || title_lower.contains("access to this page has been denied")
+    if title.is_empty() {
+        return false;
+    }
+    const TITLE_MARKERS: [&[u8]; 9] = [
+        b"just a moment",
+        b"attention required",
+        b"checking your browser",
+        b"verify you are human",
+        b"human verification",
+        b"pardon our interruption",
+        b"ddos-guard",
+        b"one more step",
+        b"access to this page has been denied",
+    ];
+    let title_bytes = title.as_bytes();
+    TITLE_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(title_bytes, marker))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PostCommitReadiness {
+pub enum PostCommitReadiness {
     NotReady,
     /// Document reached `complete` or two consecutive `interactive` probes.
     ReadyState,
@@ -242,33 +257,34 @@ pub(crate) enum PostCommitReadiness {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct NavReadinessTracker {
+pub struct NavReadinessTracker {
     consecutive_interactive: bool,
-    stable_loading_href: Option<String>,
+    loading_href: String,
     stable_loading_anchor_len: u64,
     stable_loading_streak: u32,
-    growing_loading_href: Option<String>,
+    growing_loading_active: bool,
     growing_loading_last_len: u64,
     growing_loading_streak: u32,
     substantial_loading_streak: u32,
 }
 
 impl NavReadinessTracker {
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.consecutive_interactive = false;
         self.reset_stable_loading();
     }
 
+    #[inline]
     fn reset_stable_loading(&mut self) {
-        self.stable_loading_href = None;
         self.stable_loading_anchor_len = 0;
         self.stable_loading_streak = 0;
-        self.growing_loading_href = None;
+        self.growing_loading_active = false;
         self.growing_loading_last_len = 0;
         self.growing_loading_streak = 0;
         self.substantial_loading_streak = 0;
     }
 
+    #[inline]
     fn is_within_stability_tolerance(anchor: u64, current: u64) -> bool {
         let tolerance = (anchor / 20).max(STABLE_TEXT_MIN_TOLERANCE);
         anchor.abs_diff(current) <= tolerance
@@ -279,12 +295,17 @@ impl NavReadinessTracker {
             self.reset_stable_loading();
             return false;
         }
-        if self.stable_loading_href.as_deref() == Some(href)
+        let same_href = self.stable_loading_streak > 0 && self.loading_href == href;
+        if same_href
             && Self::is_within_stability_tolerance(self.stable_loading_anchor_len, text_len)
         {
             self.stable_loading_streak = self.stable_loading_streak.saturating_add(1);
         } else {
-            self.stable_loading_href = Some(href.to_owned());
+            if !same_href {
+                self.loading_href.clear();
+                self.loading_href.push_str(href);
+                self.growing_loading_active = false;
+            }
             self.stable_loading_anchor_len = text_len;
             self.stable_loading_streak = 1;
         }
@@ -299,7 +320,7 @@ impl NavReadinessTracker {
         // early after GROWING_LOADING_PROBES monotonic growths or after the
         // substantial-loading ceiling (~6 s).
         if text_len >= GROWING_LOADING_TEXT_MIN {
-            if self.growing_loading_href.as_deref() == Some(href) {
+            if self.growing_loading_active {
                 self.substantial_loading_streak = self.substantial_loading_streak.saturating_add(1);
                 if text_len > self.growing_loading_last_len
                     && !Self::is_within_stability_tolerance(self.growing_loading_last_len, text_len)
@@ -311,7 +332,7 @@ impl NavReadinessTracker {
                     self.growing_loading_streak = 1;
                 }
             } else {
-                self.growing_loading_href = Some(href.to_owned());
+                self.growing_loading_active = true;
                 self.growing_loading_last_len = text_len;
                 self.growing_loading_streak = 1;
                 self.substantial_loading_streak = 1;
@@ -322,7 +343,7 @@ impl NavReadinessTracker {
                 return true;
             }
         } else {
-            self.growing_loading_href = None;
+            self.growing_loading_active = false;
             self.growing_loading_last_len = 0;
             self.growing_loading_streak = 0;
             self.substantial_loading_streak = 0;
@@ -335,7 +356,7 @@ impl NavReadinessTracker {
     /// once the navigated target document has rendered usable, non-challenge
     /// content (either `complete`, 2× `interactive`, or `stable_loading_probes`
     /// consecutive stable `loading` probes with substantial text).
-    pub(crate) fn observe_pending(
+    pub fn observe_pending(
         &mut self,
         probe: &NavProbe,
         target_url: &str,
@@ -376,7 +397,7 @@ impl NavReadinessTracker {
     /// regardless of text length, and additionally exits early with
     /// [`PostCommitReadiness::StableLoading`] when a page stuck in `loading`
     /// has rendered substantial, stable, non-challenge text.
-    pub(crate) fn observe_post_commit(
+    pub fn observe_post_commit(
         &mut self,
         probe: &NavProbe,
         target_url: &str,
@@ -574,6 +595,7 @@ impl BrowserPage {
             loop {
                 let probe_at = next_probe.min(deadline);
                 tokio::select! {
+                    biased;
                     response = &mut nav_rx => {
                         return match response {
                             Ok(Ok(value)) => Ok(PendingNavOutcome::Acknowledged(value)),
