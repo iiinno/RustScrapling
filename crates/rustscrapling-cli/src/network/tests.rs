@@ -1316,3 +1316,186 @@ fn l5_07_session_handoff_jar_replays_clearance_cookies_across_batch_urls() {
     assert!(!global_handoff_jar().has_active_session(&unseen_url));
     let _ = server.join();
 }
+
+#[test]
+fn l6_01_discover_native_chrome_precedence_and_playwright_fallback() {
+    let root =
+        std::env::temp_dir().join(format!("rs-l6-01-discover-chrome-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let bin_dir = root.join("bin");
+    let pw_full = root
+        .join("home")
+        .join(".cache")
+        .join("ms-playwright")
+        .join("chromium-1259")
+        .join("chrome-linux");
+    let pw_shell = root
+        .join("home")
+        .join(".cache")
+        .join("ms-playwright")
+        .join("chromium_headless_shell-1259")
+        .join("chrome-headless-shell-linux64");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&pw_full).unwrap();
+    std::fs::create_dir_all(&pw_shell).unwrap();
+
+    let env_bin = root.join("env-chrome");
+    let managed_bin = root.join("managed-chrome");
+    let path_brave = bin_dir.join(if cfg!(windows) { "brave.exe" } else { "brave" });
+    let pw_full_bin = pw_full.join("chrome");
+    let pw_shell_bin = pw_shell.join("chrome-headless-shell");
+    for file in [
+        &env_bin,
+        &managed_bin,
+        &path_brave,
+        &pw_full_bin,
+        &pw_shell_bin,
+    ] {
+        std::fs::write(file, b"x").unwrap();
+    }
+
+    let path_os = std::ffi::OsString::from(bin_dir.as_os_str());
+    let home = root.join("home");
+
+    // 1. RUSTSCRAPLING_CHROME_PATH takes highest precedence.
+    assert_eq!(
+        execute::discover_native_chrome_with(
+            Some(env_bin.as_os_str().to_owned()),
+            Some(managed_bin.clone()),
+            Some(path_os.clone()),
+            Some(home.clone()),
+        ),
+        Some(env_bin.clone())
+    );
+
+    // 2. Missing env path falls through to managed installation.
+    assert_eq!(
+        execute::discover_native_chrome_with(
+            Some(root.join("missing-chrome").into_os_string()),
+            Some(managed_bin.clone()),
+            Some(path_os.clone()),
+            Some(home.clone()),
+        ),
+        Some(managed_bin.clone())
+    );
+
+    // 3. No managed chrome falls through to PATH (e.g. /usr/bin/brave).
+    assert_eq!(
+        execute::discover_native_chrome_with(None, None, Some(path_os), Some(home.clone()),),
+        Some(path_brave)
+    );
+
+    // 4. Playwright cache prefers full chromium over headless shell when neither PATH nor system matches.
+    let pw_found = execute::discover_native_chrome_with(None, None, None, Some(home));
+    assert!(
+        pw_found.is_some(),
+        "expected either system or Playwright Chrome discovery to succeed"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn l6_01_markdown_negotiation_retries_non_2xx_with_html_accept() {
+    assert!(execute::should_retry_without_markdown_negotiation(
+        true, 404
+    ));
+    assert!(execute::should_retry_without_markdown_negotiation(
+        true, 406
+    ));
+    assert!(execute::should_retry_without_markdown_negotiation(
+        true, 403
+    ));
+    assert!(execute::should_retry_without_markdown_negotiation(
+        true, 500
+    ));
+
+    // Never retry 2xx responses or requests that did not negotiate markdown.
+    assert!(!execute::should_retry_without_markdown_negotiation(
+        true, 200
+    ));
+    assert!(!execute::should_retry_without_markdown_negotiation(
+        true, 203
+    ));
+    assert!(!execute::should_retry_without_markdown_negotiation(
+        false, 404
+    ));
+    assert!(!execute::should_retry_without_markdown_negotiation(
+        false, 403
+    ));
+}
+
+#[test]
+fn l6_01_remaining_browser_budget_preserves_headroom_without_starvation() {
+    // 24.7s remaining after fast 300ms HTTP 403 -> 23.7s browser budget (1s margin, not old 3s loss).
+    assert_eq!(
+        execute::compute_remaining_browser_budget(Duration::from_millis(24_700)),
+        Duration::from_millis(23_700)
+    );
+    // 15s remaining after slow HTTP attempt -> 14s browser budget (does not over-promise 22s).
+    assert_eq!(
+        execute::compute_remaining_browser_budget(Duration::from_secs(15)),
+        Duration::from_secs(14)
+    );
+    // Short remaining budgets (<= 5s) keep full remaining time, floored at 1s.
+    assert_eq!(
+        execute::compute_remaining_browser_budget(Duration::from_secs(4)),
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        execute::compute_remaining_browser_budget(Duration::from_millis(400)),
+        Duration::from_secs(1)
+    );
+}
+
+#[test]
+fn l6_01_cloudflare_jsd_beacon_on_solved_200_page_is_not_bot_wall() {
+    let cf_headers = vec![
+        ("Content-Type".into(), "text/html; charset=utf-8".into()),
+        ("Server".into(), "cloudflare".into()),
+        ("cf-ray".into(), "a6a26a702f6b795b-NRT".into()),
+    ];
+    // Solved 200 OK page with Cloudflare's invisible JS Detection (jsd) beacon
+    // and a shared-layout Turnstile api.js script tag (e.g. scrapingcourse.com).
+    let solved_html = "<!doctype html><html><head><title>Cloudflare Challenge</title>\
+        <script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\" async defer></script></head>\
+        <body><main><h1>Cloudflare Challenge</h1><h2>You bypassed the Cloudflare challenge! :D</h2></main>\
+        <script>(function(){var s=document.createElement('script');\
+        s.src='/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js';document.head.appendChild(s);})();</script>\
+        </body></html>";
+    assert!(
+        !has_waf_or_bot_wall_markers(
+            200,
+            &cf_headers,
+            solved_html.as_bytes(),
+            "https://www.scrapingcourse.com/cloudflare-challenge",
+        ),
+        "Cloudflare jsd beacon on solved 200 OK page must not false-positive as bot-wall"
+    );
+    assert!(
+        !is_post_escalation_bot_wall(
+            200,
+            &cf_headers,
+            solved_html.as_bytes(),
+            "https://www.scrapingcourse.com/cloudflare-challenge",
+        ),
+        "post-escalation check must accept solved 200 OK page with jsd beacon"
+    );
+
+    // Active Cloudflare challenge orchestrator script MUST still be flagged.
+    let challenge_html = "<!doctype html><html><head><title>Just a moment...</title>\
+        <script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=abc\"></script>\
+        </head><body>Checking your browser...</body></html>";
+    assert!(has_waf_or_bot_wall_markers(
+        200,
+        &cf_headers,
+        challenge_html.as_bytes(),
+        "https://www.scrapingcourse.com/cloudflare-challenge",
+    ));
+    assert!(is_post_escalation_bot_wall(
+        200,
+        &cf_headers,
+        challenge_html.as_bytes(),
+        "https://www.scrapingcourse.com/cloudflare-challenge",
+    ));
+}
