@@ -90,9 +90,32 @@ mod body_base64 {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::de::{self, SeqAccess, Visitor};
     use serde::{Deserializer, Serializer};
+    use std::cell::RefCell;
+
+    const INITIAL_B64_SCRATCH: usize = 4096;
+    const MAX_RETAINED_B64_SCRATCH: usize = 256 * 1024;
+
+    thread_local! {
+        static B64_SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(INITIAL_B64_SCRATCH));
+    }
 
     pub fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(body))
+        if body.is_empty() {
+            return serializer.serialize_str("");
+        }
+        B64_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                scratch.clear();
+                STANDARD.encode_string(body, &mut scratch);
+                let result = serializer.serialize_str(&scratch);
+                if scratch.capacity() > MAX_RETAINED_B64_SCRATCH {
+                    *scratch = String::with_capacity(INITIAL_B64_SCRATCH);
+                }
+                result
+            } else {
+                serializer.serialize_str(&STANDARD.encode(body))
+            }
+        })
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {

@@ -23,8 +23,15 @@ use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use url::Url;
 
 const MAX_POOLED_CONNS: usize = 8;
-const IO_BUF_SIZE: usize = 8 * 1024;
+const MAX_POOLED_CONN_BUFS: usize = 16;
+const IO_BUF_SIZE: usize = 64 * 1024;
 const MAX_RETAINED_BUF: usize = 256 * 1024;
+/// Tight connect timeout for fast-fail daemon auto-probing (dead loopback
+/// ports fail immediately with ECONNREFUSED in <0.1ms; stalled sockets fail
+/// within this budget instead of blocking for 3s).
+const FAST_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
+/// Tight status reply timeout for fast-fail daemon auto-probing.
+const FAST_PROBE_REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[inline]
 fn lock_sync<T>(m: &SyncMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -142,12 +149,72 @@ const REPROBE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 type Inflight = OnceCell<Result<FetchResult, DaemonError>>;
 
+struct ConnBuffers {
+    reader: FrameReader,
+    frame_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+}
+
+impl ConnBuffers {
+    fn new() -> Self {
+        Self {
+            reader: FrameReader::new(),
+            frame_buf: Vec::with_capacity(512),
+            write_buf: Vec::with_capacity(1024),
+        }
+    }
+
+    fn reset_for_pool(&mut self) {
+        self.reader.reset();
+        self.frame_buf.clear();
+        self.write_buf.clear();
+        if self.frame_buf.capacity() > MAX_RETAINED_BUF {
+            self.frame_buf = Vec::with_capacity(512);
+        }
+        if self.write_buf.capacity() > MAX_RETAINED_BUF {
+            self.write_buf = Vec::with_capacity(1024);
+        }
+    }
+}
+
+struct PooledBuffersGuard {
+    pool: Arc<SyncMutex<Vec<ConnBuffers>>>,
+    bufs: Option<ConnBuffers>,
+}
+
+impl PooledBuffersGuard {
+    fn acquire(pool: &Arc<SyncMutex<Vec<ConnBuffers>>>) -> Self {
+        let bufs = lock_sync(pool).pop().unwrap_or_else(ConnBuffers::new);
+        Self {
+            pool: Arc::clone(pool),
+            bufs: Some(bufs),
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut ConnBuffers {
+        self.bufs.as_mut().expect("conn buffers present")
+    }
+}
+
+impl Drop for PooledBuffersGuard {
+    fn drop(&mut self) {
+        if let Some(mut bufs) = self.bufs.take() {
+            bufs.reset_for_pool();
+            let mut pool = lock_sync(&self.pool);
+            if pool.len() < MAX_POOLED_CONN_BUFS {
+                pool.push(bufs);
+            }
+        }
+    }
+}
+
 struct Shared {
     backend: Arc<dyn FetchBackend>,
     tools: Option<Arc<dyn ToolHost>>,
-    browser_idle_stats: SyncMutex<Option<IdleStatsFn>>,
-    warm_pool_stats: SyncMutex<Option<WarmPoolStatsFn>>,
-    warm_pool_evictor: SyncMutex<Option<WarmPoolEvictorFn>>,
+    browser_idle_stats: SyncRwLock<Option<IdleStatsFn>>,
+    warm_pool_stats: SyncRwLock<Option<WarmPoolStatsFn>>,
+    warm_pool_evictor: SyncRwLock<Option<WarmPoolEvictorFn>>,
+    conn_bufs: Arc<SyncMutex<Vec<ConnBuffers>>>,
     config: DaemonConfig,
     persistence: Persistence,
     inflight: SyncMutex<HashMap<String, Arc<Inflight>>>,
@@ -176,9 +243,10 @@ impl Shared {
         Self {
             backend,
             tools: None,
-            browser_idle_stats: SyncMutex::new(None),
-            warm_pool_stats: SyncMutex::new(None),
-            warm_pool_evictor: SyncMutex::new(None),
+            browser_idle_stats: SyncRwLock::new(None),
+            warm_pool_stats: SyncRwLock::new(None),
+            warm_pool_evictor: SyncRwLock::new(None),
+            conn_bufs: Arc::new(SyncMutex::new(Vec::with_capacity(4))),
             config,
             persistence,
             inflight: SyncMutex::new(HashMap::new()),
@@ -250,8 +318,7 @@ impl Shared {
                 "unsupported HTTP method",
             ));
         }
-        let key = serde_json::to_string(&request)
-            .map_err(|e| DaemonError::new("parse", e.to_string()))?;
+        let key = request_cache_key(&request)?;
         self.requests.fetch_add(1, Ordering::Relaxed);
         // Never merge mutating requests. Repeating an identical POST may be
         // intentional and must reach the upstream for each invocation.
@@ -674,6 +741,37 @@ fn is_tool_error(result: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Build the canonical JSON cache/inflight key for `FetchRequest`.
+/// Fast-paths the common case (no headers, no body, URL without JSON escape
+/// characters) to produce byte-for-byte identical output to
+/// `serde_json::to_string(&request)` without invoking the JSON serializer.
+fn request_cache_key(request: &FetchRequest) -> Result<String, DaemonError> {
+    if request.headers.is_empty()
+        && request.body.is_none()
+        && !request
+            .url
+            .bytes()
+            .any(|b| b == b'"' || b == b'\\' || b < 0x20)
+    {
+        let tier = match request.tier {
+            FetchTier::Auto => "auto",
+            FetchTier::Http => "http",
+            FetchTier::Browser => "browser",
+            FetchTier::Headed => "headed",
+        };
+        let mut out = String::with_capacity(request.url.len() + request.method.len() + 64);
+        out.push_str("{\"url\":\"");
+        out.push_str(&request.url);
+        out.push_str("\",\"method\":\"");
+        out.push_str(&request.method);
+        out.push_str("\",\"headers\":{},\"body\":null,\"tier\":\"");
+        out.push_str(tier);
+        out.push_str("\"}");
+        return Ok(out);
+    }
+    serde_json::to_string(request).map_err(|e| DaemonError::new("parse", e.to_string()))
+}
+
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
@@ -923,7 +1021,7 @@ impl DaemonServer {
         let shared = Arc::new(shared);
         let task = tokio::spawn(serve(
             listener,
-            state,
+            Arc::new(state),
             Arc::clone(&shared),
             stop.clone(),
             stop_rx,
@@ -1048,7 +1146,7 @@ async fn holder_may_be_alive(state: &StateFile) -> bool {
 
 async fn serve(
     listener: TcpListener,
-    state: StateFile,
+    state: Arc<StateFile>,
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
     mut stop: watch::Receiver<bool>,
@@ -1060,8 +1158,8 @@ async fn serve(
                 if let Ok((socket, peer)) = incoming {
                     if !peer.ip().is_loopback() { continue; }
                     let _ = socket.set_nodelay(true);
-                    let state = state.clone();
-                    let shared = shared.clone();
+                    let state = Arc::clone(&state);
+                    let shared = Arc::clone(&shared);
                     let shutdown = shutdown.clone();
                     tokio::spawn(async move { let _ = handle(socket, state, shared, shutdown).await; });
                 }
@@ -1076,18 +1174,18 @@ async fn serve(
 
 async fn handle(
     mut socket: TcpStream,
-    state: StateFile,
+    state: Arc<StateFile>,
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), DaemonError> {
-    let mut reader = FrameReader::new();
-    let mut frame_buf = Vec::with_capacity(512);
-    let mut write_buf = Vec::with_capacity(1024);
+    let mut bufs_guard = PooledBuffersGuard::acquire(&shared.conn_bufs);
+    let bufs = bufs_guard.get_mut();
 
     loop {
         let Some(frame) = timeout(
             shared.config.request_timeout,
-            reader.read_frame_slice(&mut socket, &mut frame_buf, MAX_REQUEST_FRAME),
+            bufs.reader
+                .read_frame_slice(&mut socket, &mut bufs.frame_buf, MAX_REQUEST_FRAME),
         )
         .await
         .map_err(|_| DaemonError::new("timeout", "IPC request timed out"))??
@@ -1147,13 +1245,15 @@ async fn handle(
             }
         };
         let result =
-            match write_frame_into(&mut socket, &response, &mut write_buf, MAX_REPLY_FRAME).await {
+            match write_frame_into(&mut socket, &response, &mut bufs.write_buf, MAX_REPLY_FRAME)
+                .await
+            {
                 Err(err) if err.kind == "size" => {
                     close_after_reply = true;
                     write_frame_into(
                         &mut socket,
                         &DaemonResponse::Error(err),
-                        &mut write_buf,
+                        &mut bufs.write_buf,
                         MAX_REPLY_FRAME,
                     )
                     .await
@@ -1167,11 +1267,11 @@ async fn handle(
         if close_after_reply {
             return Ok(());
         }
-        if frame_buf.capacity() > MAX_RETAINED_BUF {
-            frame_buf = Vec::with_capacity(512);
+        if bufs.frame_buf.capacity() > MAX_RETAINED_BUF {
+            bufs.frame_buf = Vec::with_capacity(512);
         }
-        if write_buf.capacity() > MAX_RETAINED_BUF {
-            write_buf = Vec::with_capacity(1024);
+        if bufs.write_buf.capacity() > MAX_RETAINED_BUF {
+            bufs.write_buf = Vec::with_capacity(1024);
         }
     }
 }
@@ -1314,6 +1414,24 @@ impl DaemonClient {
     pub fn from_state_file(path: impl AsRef<Path>) -> Result<Self, DaemonError> {
         let path = path.as_ref();
         let meta = std::fs::symlink_metadata(path).map_err(io_err)?;
+        Self::from_state_file_with_meta(path, &meta)
+    }
+
+    /// Single-`lstat` fast-fail loader: returns `Ok(None)` immediately when the
+    /// state file does not exist instead of issuing a separate `exists()` stat.
+    fn try_from_state_file(path: &Path) -> Result<Option<Self>, DaemonError> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_err(err)),
+        };
+        Self::from_state_file_with_meta(path, &meta).map(Some)
+    }
+
+    fn from_state_file_with_meta(
+        path: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Result<Self, DaemonError> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(DaemonError::new(
                 "permission",
@@ -1352,23 +1470,77 @@ impl DaemonClient {
         })
     }
 
-    /// `None` when there is no active daemon; callers may fall back to direct
-    /// fetching. Authentication errors remain errors, not silent fallback.
-    pub async fn discover(path: impl AsRef<Path>) -> Result<Option<Self>, DaemonError> {
-        let path = path.as_ref();
-        if !path.exists() {
+    /// Fast-fail daemon discovery returning both the warm-pooled [`DaemonClient`]
+    /// and the probed [`Status`] in a single IPC round-trip.
+    ///
+    /// When no daemon is running (missing state file or refused loopback socket),
+    /// returns `Ok(None)` in sub-millisecond time (< 0.2ms typical). When a
+    /// daemon IS running, the verified socket is retained in the client's
+    /// connection pool so the immediately following `fetch()`/`tool()` reuses it
+    /// with zero extra TCP handshake. Authentication and state-file errors
+    /// propagate so tampered credentials never silently fall back.
+    pub async fn discover_with_status(
+        path: impl AsRef<Path>,
+    ) -> Result<Option<(Self, Status)>, DaemonError> {
+        let Some(client) = Self::try_from_state_file(path.as_ref())? else {
             return Ok(None);
-        }
-        let client = Self::from_state_file(path)?;
-        match client.status().await {
-            Ok(_) => Ok(Some(client)),
+        };
+        match client.probe_status().await {
+            Ok(status) => Ok(Some((client, status))),
             Err(e) if e.kind == "io" || e.kind == "timeout" => Ok(None),
             Err(e) => Err(e),
         }
     }
 
+    /// `None` when there is no active daemon; callers may fall back to direct
+    /// fetching. Authentication errors remain errors, not silent fallback.
+    pub async fn discover(path: impl AsRef<Path>) -> Result<Option<Self>, DaemonError> {
+        Self::discover_with_status(path)
+            .await
+            .map(|opt| opt.map(|(client, _)| client))
+    }
+
+    /// Fast-fail liveness check: returns `true` only when a state file exists
+    /// and its loopback socket accepts a connection within the tight probe
+    /// timeout. Returns `false` in < 0.2ms when no daemon is running.
+    pub async fn probe_fast(path: impl AsRef<Path>) -> bool {
+        let Ok(Some(client)) = Self::try_from_state_file(path.as_ref()) else {
+            return false;
+        };
+        timeout(FAST_PROBE_CONNECT_TIMEOUT, TcpStream::connect(client.addr))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+
+    async fn probe_status(&self) -> Result<Status, DaemonError> {
+        let mut conn = self
+            .connect_with_timeout(FAST_PROBE_CONNECT_TIMEOUT)
+            .await?;
+        let response = self
+            .exchange_with_timeout(&mut conn, &DaemonRequest::Status, FAST_PROBE_REPLY_TIMEOUT)
+            .await?;
+        match response {
+            DaemonResponse::Status(status) => {
+                let mut pool = lock_sync(&self.pool);
+                if pool.len() < MAX_POOLED_CONNS {
+                    pool.push(conn);
+                }
+                Ok(status)
+            }
+            DaemonResponse::Error(err) => Err(err),
+            _ => Err(DaemonError::new("protocol", "expected status")),
+        }
+    }
+
     async fn connect_fresh(&self) -> Result<PooledConn, DaemonError> {
-        let stream = timeout(Duration::from_secs(3), TcpStream::connect(self.addr))
+        self.connect_with_timeout(Duration::from_secs(3)).await
+    }
+
+    async fn connect_with_timeout(
+        &self,
+        connect_timeout: Duration,
+    ) -> Result<PooledConn, DaemonError> {
+        let stream = timeout(connect_timeout, TcpStream::connect(self.addr))
             .await
             .map_err(|_| DaemonError::new("timeout", "daemon connection timeout"))?
             .map_err(io_err)?;
@@ -1386,6 +1558,16 @@ impl DaemonClient {
         conn: &mut PooledConn,
         request: &DaemonRequest,
     ) -> Result<DaemonResponse, DaemonError> {
+        self.exchange_with_timeout(conn, request, Duration::from_secs(70))
+            .await
+    }
+
+    async fn exchange_with_timeout(
+        &self,
+        conn: &mut PooledConn,
+        request: &DaemonRequest,
+        reply_timeout: Duration,
+    ) -> Result<DaemonResponse, DaemonError> {
         write_frame_into(
             &mut conn.stream,
             &WireRequestRef {
@@ -1397,7 +1579,7 @@ impl DaemonClient {
         )
         .await?;
         let Some(frame) = timeout(
-            Duration::from_secs(70),
+            reply_timeout,
             conn.reader
                 .read_frame_slice(&mut conn.stream, &mut conn.frame_buf, MAX_REPLY_FRAME),
         )
@@ -1542,6 +1724,11 @@ impl FrameReader {
             pos: 0,
             filled: 0,
         }
+    }
+
+    fn reset(&mut self) {
+        self.pos = 0;
+        self.filled = 0;
     }
 
     /// Reads the next `\n`-delimited frame, borrowing directly from the internal
@@ -1693,27 +1880,21 @@ impl Shared {
     }
 
     fn read_browser_idle_stats(&self) -> (u64, u64) {
-        self.browser_idle_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        read_sync(&self.browser_idle_stats)
             .as_ref()
             .map(|f| f())
             .unwrap_or((0, 0))
     }
 
     fn read_warm_pool_stats(&self) -> WarmPoolStatus {
-        self.warm_pool_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        read_sync(&self.warm_pool_stats)
             .as_ref()
             .map(|f| f())
             .unwrap_or_default()
     }
 
     fn evict_warm_pool_profile(&self, profile_key: &str) -> usize {
-        self.warm_pool_evictor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        read_sync(&self.warm_pool_evictor)
             .as_ref()
             .map(|f| f(profile_key))
             .unwrap_or(0)
@@ -1724,31 +1905,19 @@ impl DaemonServer {
     /// Attach a callback returning `(browsers_closed_idle, browser_idle_relaunches)`
     /// for `DaemonRequest::Status` (#109).
     pub fn set_browser_idle_stats(&self, provider: IdleStatsFn) {
-        *self
-            .shared
-            .browser_idle_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
+        *write_sync(&self.shared.browser_idle_stats) = Some(provider);
     }
 
     /// Attach a lock-free telemetry callback returning [`WarmPoolStatus`]
     /// for `DaemonRequest::Status` (De-Obscura Pillar B).
     pub fn set_warm_pool_stats(&self, provider: WarmPoolStatsFn) {
-        *self
-            .shared
-            .warm_pool_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
+        *write_sync(&self.shared.warm_pool_stats) = Some(provider);
     }
 
     /// Attach a callback invoked on `DaemonRequest::AuthRelease` to evict any
     /// idle warm browser slots bound to that profile key.
     pub fn set_warm_pool_evictor(&self, evictor: WarmPoolEvictorFn) {
-        *self
-            .shared
-            .warm_pool_evictor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evictor);
+        *write_sync(&self.shared.warm_pool_evictor) = Some(evictor);
     }
 
     /// Wire a [`WarmBrowserPool`] directly into daemon status reporting and
@@ -1921,5 +2090,40 @@ mod cloudflare_prewarm_state_tests {
         daemon.request_shutdown();
         daemon.wait().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_cache_key_matches_serde_json_byte_for_byte() {
+        let mut with_headers = FetchRequest::get("https://example.com/a");
+        with_headers
+            .headers
+            .insert("Accept".into(), "text/html".into());
+        let mut with_body = FetchRequest::get("https://example.com/post");
+        with_body.method = "POST".into();
+        with_body.body = Some(b"hello".to_vec());
+        let with_quotes = FetchRequest::get(r#"https://example.com/?q="test"\x"#);
+
+        for req in [
+            FetchRequest::get("https://example.com/page/0"),
+            FetchRequest {
+                tier: FetchTier::Http,
+                ..FetchRequest::get("https://example.com/http")
+            },
+            FetchRequest {
+                tier: FetchTier::Browser,
+                ..FetchRequest::get("https://example.com/browser")
+            },
+            FetchRequest {
+                tier: FetchTier::Headed,
+                ..FetchRequest::get("https://example.com/headed")
+            },
+            with_headers,
+            with_body,
+            with_quotes,
+        ] {
+            let fast = request_cache_key(&req).unwrap();
+            let serde = serde_json::to_string(&req).unwrap();
+            assert_eq!(fast, serde);
+        }
     }
 }

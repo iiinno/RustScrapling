@@ -93,6 +93,58 @@ async fn main() {
         fetch_elapsed.as_secs_f64() * 1000.0 / fetch_iters as f64
     );
 
+    // [G] Fast-fail auto-probe when no daemon is running (missing + stale closed port)
+    let probe_iters = 1000usize;
+    let missing_state = dir.join("missing.json");
+    let start_missing = Instant::now();
+    for _ in 0..probe_iters {
+        let res = DaemonClient::discover_with_status(&missing_state)
+            .await
+            .expect("missing probe");
+        black_box(res.is_none());
+    }
+    let missing_elapsed = start_missing.elapsed();
+
+    let closed_addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .to_string();
+    let stale_state = dir.join("stale.json");
+    std::fs::write(
+        &stale_state,
+        format!(
+            r#"{{"version":1,"address":"{closed_addr}","token":"{}","pid":999999}}"#,
+            "a".repeat(64)
+        ),
+    )
+    .expect("write stale");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stale_state, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod stale");
+    }
+    let start_stale = Instant::now();
+    for _ in 0..probe_iters {
+        let res = DaemonClient::discover_with_status(&stale_state)
+            .await
+            .expect("stale probe");
+        black_box(res.is_none());
+    }
+    let stale_elapsed = start_stale.elapsed();
+
+    println!(
+        "[G1] Fast-fail probe missing state ({probe_iters} calls): {:.2} ms ({:.4} ms/probe)",
+        missing_elapsed.as_secs_f64() * 1000.0,
+        missing_elapsed.as_secs_f64() * 1000.0 / probe_iters as f64
+    );
+    println!(
+        "[G2] Fast-fail probe stale dead port ({probe_iters} calls): {:.2} ms ({:.4} ms/probe)",
+        stale_elapsed.as_secs_f64() * 1000.0,
+        stale_elapsed.as_secs_f64() * 1000.0 / probe_iters as f64
+    );
+
     client.stop().await.expect("stop");
     server.wait().await.expect("wait");
     let _ = std::fs::remove_dir_all(&dir);
