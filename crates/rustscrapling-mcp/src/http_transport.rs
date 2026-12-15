@@ -26,6 +26,39 @@ use crate::RustScraplingMcp;
 /// Environment variable read for the token when none is passed explicitly.
 pub const MCP_AUTH_TOKEN_ENV: &str = "SCRAPLING_MCP_AUTH_TOKEN";
 
+/// Standard MCP Streamable HTTP headers (including SEP-2243 `Mcp-Method` /
+/// `Mcp-Name` for `2026-07-28` and legacy `Mcp-Session-Id`).
+pub const HEADER_MCP_PROTOCOL_VERSION: &str = "MCP-Protocol-Version";
+pub const HEADER_MCP_METHOD: &str = "Mcp-Method";
+pub const HEADER_MCP_NAME: &str = "Mcp-Name";
+pub const HEADER_MCP_SESSION_ID: &str = "Mcp-Session-Id";
+
+/// Extracted standard MCP HTTP headers for observability and stateless routing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpRequestHeaders {
+    pub protocol_version: Option<String>,
+    pub method: Option<String>,
+    pub name: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// Extract MCP protocol, method, tool/prompt name, and legacy session headers
+/// from an inbound HTTP request.
+pub fn extract_mcp_headers(headers: &hyper::HeaderMap) -> McpRequestHeaders {
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    McpRequestHeaders {
+        protocol_version: get(HEADER_MCP_PROTOCOL_VERSION),
+        method: get(HEADER_MCP_METHOD),
+        name: get(HEADER_MCP_NAME),
+        session_id: get(HEADER_MCP_SESSION_ID),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpServeOptions {
     pub host: String,
@@ -82,8 +115,13 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Build the rmcp service configuration for these options.
+///
+/// Enables direct JSON responses for stateless MCP `2026-07-28` requests
+/// (`server/discover`, `tools/list`, `tools/call`) while keeping
+/// `legacy_session_mode = true` for 100% backward compatibility with
+/// `initialize` + `Mcp-Session-Id` clients.
 pub fn service_config(options: &HttpServeOptions) -> StreamableHttpServerConfig {
-    let config = StreamableHttpServerConfig::default();
+    let config = StreamableHttpServerConfig::default().with_json_response(true);
     if !options.allowed_hosts.is_empty() {
         let origins: Vec<String> = options
             .allowed_hosts
@@ -101,6 +139,18 @@ pub fn service_config(options: &HttpServeOptions) -> StreamableHttpServerConfig 
     }
 }
 
+/// Construct the underlying Streamable HTTP service for `server` and `options`.
+pub fn build_http_service(
+    server: RustScraplingMcp,
+    options: &HttpServeOptions,
+) -> StreamableHttpService<RustScraplingMcp, LocalSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        service_config(options),
+    )
+}
+
 /// Serve until the listener fails. Returns the bound address through
 /// `on_bound` (useful with port 0).
 pub async fn serve_http(
@@ -115,11 +165,7 @@ pub async fn serve_http(
         .await
         .map_err(|e| format!("cannot bind {}:{}: {e}", options.host, options.port))?;
     on_bound(listener.local_addr().map_err(|e| e.to_string())?);
-    let service = Arc::new(StreamableHttpService::new(
-        move || Ok(server.clone()),
-        Arc::new(LocalSessionManager::default()),
-        service_config(&options),
-    ));
+    let service = Arc::new(build_http_service(server, &options));
     let token: Option<Arc<[u8]>> = options.auth_token.map(|t| Arc::from(t.into_bytes()));
     loop {
         let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;

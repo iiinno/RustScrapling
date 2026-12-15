@@ -33,6 +33,8 @@ fn build_tool(
     description: &str,
     input_schema: Value,
     read_only: bool,
+    idempotent: bool,
+    open_world: bool,
 ) -> Tool {
     let schema = input_schema
         .as_object()
@@ -41,7 +43,8 @@ fn build_tool(
     let mut annotations = ToolAnnotations::default();
     annotations.read_only_hint = Some(read_only);
     annotations.destructive_hint = Some(!read_only);
-    annotations.open_world_hint = Some(false);
+    annotations.idempotent_hint = Some(idempotent);
+    annotations.open_world_hint = Some(open_world);
     Tool::new(name.to_owned(), description.to_owned(), Arc::new(schema))
         .with_title(title.to_owned())
         .with_annotations(annotations)
@@ -71,6 +74,8 @@ pub fn extension_tools() -> &'static [Tool] {
                     "additionalProperties": false
                 }),
                 true,
+                true,
+                false,
             ),
             build_tool(
                 "auth_request",
@@ -101,6 +106,8 @@ pub fn extension_tools() -> &'static [Tool] {
                     "additionalProperties": false
                 }),
                 true,
+                true,
+                false,
             ),
             build_tool(
                 "auto_fetch",
@@ -137,6 +144,8 @@ pub fn extension_tools() -> &'static [Tool] {
                     "required": ["url"],
                     "additionalProperties": false
                 }),
+                true,
+                true,
                 true,
             ),
         ]
@@ -468,10 +477,11 @@ mod tests {
         assert_eq!(exts[1].name, "auth_request");
         assert_eq!(exts[2].name, "auto_fetch");
         for tool in exts {
-            assert_eq!(
-                tool.annotations.as_ref().unwrap().read_only_hint,
-                Some(true)
-            );
+            let ann = tool.annotations.as_ref().expect("extension annotations");
+            assert_eq!(ann.read_only_hint, Some(true));
+            assert_eq!(ann.destructive_hint, Some(false));
+            assert_eq!(ann.idempotent_hint, Some(true));
+            assert_eq!(ann.open_world_hint, Some(tool.name == "auto_fetch"));
             assert!(!tool.description.as_deref().unwrap_or("").is_empty());
         }
     }
