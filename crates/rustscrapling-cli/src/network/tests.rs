@@ -929,3 +929,389 @@ fn network_bandit_planning_respects_tier_pins_and_graduation() {
     assert_eq!(demoted.primary, FetchBackend::Obscura);
     assert!(demoted.graduation.demoted_to_obscura);
 }
+
+#[test]
+fn l5_07_zero_bot_wall_guarantee_escalates_200_ok_waf_and_antibot_walls() {
+    // Verbose padding (> 1,200 visible chars) proves WAF checks run BEFORE
+    // AUTO_FAST_ACCEPT_VISIBLE_CHARS so verbose 200-OK bot-walls NEVER leak.
+    let verbose_pad =
+        "Security verification policy details and browser diagnostic notice. ".repeat(30);
+
+    let cases: &[(&str, u16, Vec<(String, String)>, String, &str)] = &[
+        (
+            "vercel_200_security_checkpoint",
+            200,
+            vec![
+                ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                ("x-vercel-id".into(), "hnd1::abc123".into()),
+            ],
+            format!(
+                "<html><head><title>Vercel Security Checkpoint</title></head>\
+                 <body><h1>Vercel Security Checkpoint</h1><p>We're verifying your browser.</p>\
+                 <p>{verbose_pad}</p><script src=\"/_vercel/security/challenge.js\"></script></body></html>"
+            ),
+            "https://protected.vercel.app/",
+        ),
+        (
+            "akamai_200_access_denied_reference",
+            200,
+            vec![
+                ("Content-Type".into(), "text/html".into()),
+                ("Server".into(), "AkamaiGHost".into()),
+            ],
+            format!(
+                "<html><head><title>Access Denied</title></head><body>\
+                 <h1>Access Denied</h1><p>You don't have permission to access this server.</p>\
+                 <p>Reference #18.2c3d4e5f.1700000000.abcdef12</p><p>{verbose_pad}</p></body></html>"
+            ),
+            "https://shop.akamai-example.com/product",
+        ),
+        (
+            "cloudflare_200_turnstile_challenge",
+            200,
+            vec![
+                ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                ("cf-ray".into(), "8a1b2c3d4e5f-NRT".into()),
+                ("Server".into(), "cloudflare".into()),
+            ],
+            format!(
+                "<html><head><title>Just a moment...</title></head><body>\
+                 <div class=\"cf-turnstile\"></div><p>Checking your browser before accessing.</p>\
+                 <p>{verbose_pad}</p><script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script></body></html>"
+            ),
+            "https://cf-protected.example.com/docs",
+        ),
+        (
+            "antibot_200_challenge",
+            200,
+            vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+            format!(
+                "<html><head><title>Antibot Verification</title></head><body>\
+                 <h1>Anti-Bot Protection Challenge</h1><p>Please verify you are human to continue.</p>\
+                 <p>{verbose_pad}</p></body></html>"
+            ),
+            "https://antibot.example.org/news",
+        ),
+        (
+            "datadome_200_interstitial",
+            200,
+            vec![("Content-Type".into(), "text/html".into())],
+            "<html><body><script src=\"https://js.datadome.co/dd.js\"></script>\
+             <iframe src=\"https://geo.captcha-delivery.com/captcha/\"></iframe></body></html>"
+                .into(),
+            "https://datadome.example.com/listing",
+        ),
+        (
+            "perimeterx_403_block",
+            403,
+            vec![
+                ("Content-Type".into(), "text/html".into()),
+                ("x-px-block".into(), "1".into()),
+            ],
+            "<html><body><h1>Press &amp; Hold</h1><p>PerimeterX verification</p></body></html>"
+                .into(),
+            "https://px.example.com/item",
+        ),
+        (
+            "vercel_429_mitigated_header",
+            429,
+            vec![
+                ("Content-Type".into(), "text/html".into()),
+                ("x-vercel-mitigated".into(), "challenge".into()),
+            ],
+            "<html><body>Rate limit verification</body></html>".into(),
+            "https://rate.vercel.app/api",
+        ),
+        (
+            "cloudflare_503_interstitial",
+            503,
+            vec![
+                ("Content-Type".into(), "text/html".into()),
+                ("cf-mitigated".into(), "challenge".into()),
+            ],
+            "<html><body>Checking your browser</body></html>".into(),
+            "https://cf503.example.com/",
+        ),
+        (
+            "thin_js_spa_shell_200",
+            200,
+            vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+            "<!doctype html><html><head><title>App</title></head><body>\
+             <div id=\"root\"></div><script src=\"/assets/app.bundle.js\"></script></body></html>"
+                .into(),
+            "https://spa.example.com/dashboard",
+        ),
+    ];
+
+    for (name, status, headers, body, url) in cases {
+        let decision = classify_auto_http_response(*status, headers, body.as_bytes(), url);
+        assert!(
+            matches!(decision, AutoHttpEscalation::EscalateBrowser(_)),
+            "case {name} leaked out of auto instead of escalating: {decision:?}"
+        );
+        if *name != "thin_js_spa_shell_200" {
+            assert!(
+                has_waf_or_bot_wall_markers(*status, headers, body.as_bytes(), url),
+                "case {name} must be detected by has_waf_or_bot_wall_markers"
+            );
+            assert!(
+                is_post_escalation_bot_wall(*status, headers, body.as_bytes(), url),
+                "case {name} must be caught by is_post_escalation_bot_wall"
+            );
+        }
+    }
+
+    // Clean 200-OK content behind Cloudflare/Vercel CDN headers MUST stay on HTTP.
+    let clean_body = format!(
+        "<!doctype html><html><head><title>Engineering Guide</title></head><body><main>\
+         <h1>Distributed Systems Notes</h1><p>{}</p></main></body></html>",
+        "Consistent hashing and consensus protocols keep clusters resilient under load. "
+            .repeat(30)
+    );
+    let clean_headers = vec![
+        ("Content-Type".into(), "text/html; charset=utf-8".into()),
+        ("Server".into(), "cloudflare".into()),
+        ("cf-ray".into(), "8a1b2c3d4e5f-NRT".into()),
+        ("x-vercel-id".into(), "hnd1::clean".into()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            200,
+            &clean_headers,
+            clean_body.as_bytes(),
+            "https://clean.example.com/guide",
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+    assert!(!is_post_escalation_bot_wall(
+        200,
+        &clean_headers,
+        clean_body.as_bytes(),
+        "https://clean.example.com/guide",
+    ));
+}
+
+#[test]
+fn l5_07_native_chrome_selected_first_on_waf_and_graduated_domains() {
+    use crate::domain_ledger::{BackendObservation, DomainLedger, FetchBackend, OutcomeKind};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        opts: RequestOptions,
+    }
+
+    let plain = Wrapper::parse_from(["test"]).opts;
+    let pinned_chrome = Wrapper::parse_from(["test", "--chrome-path", "/usr/bin/chrome"]).opts;
+    let pinned_obscura = Wrapper::parse_from(["test", "--obscura-path", "/usr/bin/obscura"]).opts;
+    let remote_cdp = Wrapper::parse_from([
+        "test",
+        "--cdp-url",
+        "ws://127.0.0.1:9222/devtools/browser/1",
+    ])
+    .opts;
+
+    let mut ledger = DomainLedger::default();
+    let t0 = 1_700_000_000u64;
+    let url = "https://waf-target.example.com/article";
+
+    // Cold/WAF domain with Native Chrome installed -> NativeChromeFirst.
+    let cold_sel = plan_backend_selection_with_ledger(&ledger, url, &plain, FetchTier::Auto, t0);
+    assert_eq!(
+        select_browser_engine_order(&plain, &cold_sel, true, true),
+        BrowserEngineOrder::NativeChromeFirst
+    );
+    // Without Chrome installed -> falls back cleanly to ObscuraFirst.
+    assert_eq!(
+        select_browser_engine_order(&plain, &cold_sel, false, true),
+        BrowserEngineOrder::ObscuraFirst
+    );
+
+    // After HTTP bot-wall + 2 NativeChrome successes -> NativeChrome graduates and is selected first.
+    ledger.record_observation(
+        url,
+        BackendObservation {
+            backend: FetchBackend::Http,
+            outcome: OutcomeKind::BotWallOrSoft404,
+            latency_ms: 85,
+            meaningful_chars: 0,
+            timestamp_secs: t0 + 1,
+        },
+    );
+    for i in 0..2 {
+        ledger.record_observation(
+            url,
+            BackendObservation {
+                backend: FetchBackend::NativeChrome,
+                outcome: OutcomeKind::EffectiveSuccess,
+                latency_ms: 480,
+                meaningful_chars: 5_000,
+                timestamp_secs: t0 + 2 + i,
+            },
+        );
+    }
+    let grad_sel =
+        plan_backend_selection_with_ledger(&ledger, url, &plain, FetchTier::Auto, t0 + 10);
+    assert_eq!(grad_sel.primary, FetchBackend::NativeChrome);
+    assert_eq!(
+        select_browser_engine_order(&plain, &grad_sel, true, true),
+        BrowserEngineOrder::NativeChromeFirst
+    );
+
+    // If NativeChrome suffers 2 consecutive bot-wall regressions -> demoted to ObscuraFirst.
+    for i in 0..2 {
+        ledger.record_observation(
+            url,
+            BackendObservation {
+                backend: FetchBackend::NativeChrome,
+                outcome: OutcomeKind::BotWallOrSoft404,
+                latency_ms: 600,
+                meaningful_chars: 0,
+                timestamp_secs: t0 + 20 + i,
+            },
+        );
+    }
+    let demoted_sel =
+        plan_backend_selection_with_ledger(&ledger, url, &plain, FetchTier::Auto, t0 + 30);
+    assert_eq!(demoted_sel.primary, FetchBackend::Obscura);
+    assert_eq!(
+        select_browser_engine_order(&plain, &demoted_sel, true, true),
+        BrowserEngineOrder::ObscuraFirst
+    );
+
+    // Explicit CLI pins always override bandit engine order.
+    assert_eq!(
+        select_browser_engine_order(&pinned_chrome, &demoted_sel, true, true),
+        BrowserEngineOrder::PinnedChrome
+    );
+    assert_eq!(
+        select_browser_engine_order(&pinned_obscura, &grad_sel, true, true),
+        BrowserEngineOrder::PinnedObscura
+    );
+    assert_eq!(
+        select_browser_engine_order(&remote_cdp, &grad_sel, true, true),
+        BrowserEngineOrder::RemoteCdp
+    );
+}
+
+#[test]
+fn l5_07_session_handoff_jar_replays_clearance_cookies_across_batch_urls() {
+    use clap::Parser;
+    use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, SessionHandoffJar};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        opts: RequestOptions,
+    }
+    let plain = Wrapper::parse_from(["test"]).opts;
+    let cdp = Wrapper::parse_from(["test", "--cdp-url", "ws://127.0.0.1:9222/x"]).opts;
+    assert!(handoff_jar_eligible(&plain, false));
+    assert!(!handoff_jar_eligible(&plain, true));
+    assert!(!handoff_jar_eligible(&cdp, false));
+
+    // Clearance cookie name matcher covers Cloudflare, Vercel, Akamai, DataDome, PerimeterX, AWS WAF.
+    for name in [
+        "cf_clearance",
+        "__cf_bm",
+        "_vercel_jwt",
+        "_abck",
+        "bm_sz",
+        "datadome",
+        "_px3",
+        "aws-waf-token",
+    ] {
+        assert!(is_clearance_cookie_name(name), "expected {name} to match");
+    }
+    assert!(!is_clearance_cookie_name("theme"));
+    assert!(!is_clearance_cookie_name(""));
+
+    // Spin up a local loopback server that echoes the incoming Cookie header.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let cookie_line = req_str
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .unwrap_or("cookie: <none>");
+            let body = format!("<html><body><p>{cookie_line}</p></body></html>");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let jar = SessionHandoffJar::default();
+    let origin_url = format!("http://{addr}/batch-page-1");
+    let next_batch_url = format!("http://{addr}/batch-page-2");
+    let other_origin_url = "http://127.0.0.1:1/other-origin";
+
+    let browser_headers = vec![
+        (
+            "Set-Cookie".to_owned(),
+            "cf_clearance=tok_cf_12345; Path=/; HttpOnly".to_owned(),
+        ),
+        (
+            "Set-Cookie".to_owned(),
+            "_vercel_jwt=vjwt_67890; Path=/".to_owned(),
+        ),
+        (
+            "Set-Cookie".to_owned(),
+            "_abck=ak_token_abc; Path=/".to_owned(),
+        ),
+    ];
+    let stored = harvest_handoff_cookies(
+        &jar,
+        &origin_url,
+        &browser_headers,
+        Some("chrome_147"),
+        Some(Duration::from_secs(300)),
+    );
+    let next_batch_parsed = url::Url::parse(&next_batch_url).expect("parse next url");
+    let other_origin_parsed = url::Url::parse(other_origin_url).expect("parse other url");
+    assert_eq!(stored, 3);
+    assert!(jar.has_active_session(&next_batch_parsed));
+    assert!(!jar.has_active_session(&other_origin_parsed));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let client = HttpClient::new(HttpOptions::default())
+        .expect("http client")
+        .with_handoff_jar(jar.clone());
+
+    // Subsequent batch URL on same origin automatically replays clearance cookies on Tier 1 HTTP.
+    let resp1 = rt
+        .block_on(client.request(HttpRequest::get(&next_batch_url)))
+        .expect("replayed request");
+    let body1 = String::from_utf8_lossy(&resp1.body);
+    assert!(body1.contains("cf_clearance=tok_cf_12345"), "body1={body1}");
+    assert!(body1.contains("_vercel_jwt=vjwt_67890"), "body1={body1}");
+    assert!(body1.contains("_abck=ak_token_abc"), "body1={body1}");
+
+    // Invalidating the origin clears stale clearance cookies so they are not replayed.
+    assert!(jar.invalidate_origin(&next_batch_url));
+    assert!(!jar.has_active_session(&next_batch_parsed));
+    let resp2 = rt
+        .block_on(client.request(HttpRequest::get(&next_batch_url)))
+        .expect("post-invalidation request");
+    let body2 = String::from_utf8_lossy(&resp2.body);
+    assert!(body2.contains("cookie: <none>"), "body2={body2}");
+
+    // Global jar singleton is initialized and bounded.
+    let unseen_url = url::Url::parse("https://never-seen-l5-07.invalid/").expect("unseen url");
+    assert!(!global_handoff_jar().has_active_session(&unseen_url));
+    let _ = server.join();
+}

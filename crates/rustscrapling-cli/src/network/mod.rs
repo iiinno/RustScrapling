@@ -23,7 +23,9 @@ pub(crate) use options::{archive_header_line, refuse_browser_only_options};
 #[cfg(test)]
 use execute::{
     auto_http_fast_path_eligible, available_backends_for_options, classify_auto_http_response,
-    plan_backend_selection_with_ledger, AutoHttpEscalation,
+    global_handoff_jar, handoff_jar_eligible, harvest_handoff_cookies, has_waf_or_bot_wall_markers,
+    is_clearance_cookie_name, is_post_escalation_bot_wall, plan_backend_selection_with_ledger,
+    select_browser_engine_order, AutoHttpEscalation, BrowserEngineOrder,
 };
 #[cfg(test)]
 use format::*;

@@ -239,10 +239,17 @@ impl BackendArmStats {
         if self.consecutive_failures == 0 {
             return 0.0;
         }
-        let age = now_secs.saturating_sub(self.last_failure_secs) as f64;
-        let hl = half_life_secs.max(1) as f64;
-        let decay = 0.5_f64.powf(age / hl);
-        (self.consecutive_failures as f64) * 0.45 * decay
+        let age = now_secs.saturating_sub(self.last_failure_secs);
+        let base = (self.consecutive_failures as f64) * 0.45;
+        if age == 0 {
+            return base;
+        }
+        let hl = half_life_secs.max(1);
+        if age >= hl.saturating_mul(16) {
+            return 0.0;
+        }
+        let decay = (-(age as f64) / (hl as f64)).exp2();
+        base * decay
     }
 
     #[allow(dead_code)]
@@ -422,6 +429,9 @@ pub struct GraduationConfig {
     pub latency_penalty_weight: f64,
     /// Minimum native observations required before graduating over Obscura (`4` default).
     pub min_graduation_observations: u64,
+    /// Fast graduation threshold for `NativeChrome` on domains where `Http` has
+    /// already regressed and `Obscura` has no baseline (`2` default).
+    pub min_native_browser_graduation_observations: u64,
     /// Minimum native effective yield when Obscura has no baseline yet (`0.80` default).
     pub graduation_yield_floor: f64,
     /// Consecutive bot-wall/soft-404/thin-content regressions triggering immediate demotion (`2` default).
@@ -444,6 +454,7 @@ impl Default for GraduationConfig {
             latency_penalty_scale_ms: 2_000.0,
             latency_penalty_weight: 0.15,
             min_graduation_observations: 4,
+            min_native_browser_graduation_observations: 2,
             graduation_yield_floor: 0.80,
             demotion_consecutive_failures: 2,
             recovery_success_streak: 2,
@@ -800,14 +811,25 @@ pub fn evaluate_obscura_graduation(
     }
 
     // 3. Evaluate native graduation over Obscura:
-    //    Promote Http / Tier15Ssr / NativeChrome once it has >= min_graduation_observations,
+    //    Promote Http / Tier15Ssr / NativeChrome once it has >= min observations,
     //    zero current consecutive failures, effective_yield >= Obscura's effective_yield
     //    (or >= graduation_yield_floor when Obscura has no baseline), and strictly lower
     //    EWMA latency than Obscura (when Obscura has latency observations).
+    //    For NativeChrome on WAF/SPA domains where Http already failed and Obscura has
+    //    no baseline, use the faster `min_native_browser_graduation_observations` (2).
+    let http_regressed = state.arms[FetchBackend::Http.index()].consecutive_failures > 0;
     let mut best_grad: Option<(FetchBackend, f64, f64)> = None;
     for b in FetchBackend::NATIVE_TIERS {
         let arm = state.arms[b.index()];
-        if arm.observations < cfg.min_graduation_observations || arm.consecutive_failures > 0 {
+        let required_obs =
+            if b == FetchBackend::NativeChrome && obscura.observations == 0 && http_regressed {
+                cfg.min_native_browser_graduation_observations
+                    .min(cfg.min_graduation_observations)
+                    .max(1)
+            } else {
+                cfg.min_graduation_observations
+            };
+        if arm.observations < required_obs || arm.consecutive_failures > 0 {
             continue;
         }
         let native_yield = arm.blended_yield();
@@ -911,6 +933,65 @@ pub fn evaluate_obscura_graduation(
     }
 }
 
+/// Deterministic optimistic cold-start UCB prior scores (zero transcendental math).
+#[inline]
+fn cold_start_ucb_scores(cfg: &GraduationConfig) -> [f64; FetchBackend::COUNT] {
+    let base = 1.0 + cfg.ucb_exploration_c;
+    [
+        base - FetchBackend::Http.base_cost_weight() * 0.35,
+        base - FetchBackend::Tier15Ssr.base_cost_weight() * 0.35,
+        base - FetchBackend::NativeChrome.base_cost_weight() * 0.35,
+        base - FetchBackend::Obscura.base_cost_weight() * 0.35,
+    ]
+}
+
+/// Zero-allocation cold-start graduation decision for unseen domains.
+#[inline]
+const fn cold_start_graduation_decision() -> GraduationDecision {
+    GraduationDecision {
+        stage: GraduationStage::Exploring,
+        recommended_backend: FetchBackend::Http,
+        promoted_over_obscura: false,
+        demoted_to_obscura: false,
+        reprobe_due: false,
+        effective_yield: 0.0,
+        ewma_latency_ms: 0.0,
+        obscura_yield: None,
+        obscura_latency_ms: None,
+        reason: "exploring_native_ladder",
+    }
+}
+
+/// Zero-allocation cold-start backend selection for unseen domains.
+#[inline]
+fn cold_start_backend_selection(
+    available: &[FetchBackend],
+    cfg: &GraduationConfig,
+) -> BackendSelection {
+    let candidates = if available.is_empty() {
+        &FetchBackend::ALL[..]
+    } else {
+        available
+    };
+    let ucb_scores = cold_start_ucb_scores(cfg);
+    // Cold-start priors are strictly ordered Http > Tier15Ssr > NativeChrome > Obscura,
+    // so the candidate with the smallest `index()` is always the UCB winner.
+    let mut primary = candidates[0];
+    for &b in &candidates[1..] {
+        if b.index() < primary.index() {
+            primary = b;
+        }
+    }
+    BackendSelection {
+        primary,
+        fallback_chain: build_fallback_chain(primary, candidates, false),
+        ucb_scores,
+        graduation: cold_start_graduation_decision(),
+        is_reprobe: false,
+        reason: "ucb_optimal_selected",
+    }
+}
+
 /// Compute deterministic UCB1 + latency/cost/failure-decayed scores for all 4 backends.
 #[inline]
 pub fn compute_ucb_scores(
@@ -918,20 +999,25 @@ pub fn compute_ucb_scores(
     now_secs: u64,
     cfg: &GraduationConfig,
 ) -> [f64; FetchBackend::COUNT] {
+    if state.total_observations == 0 {
+        return cold_start_ucb_scores(cfg);
+    }
     let mut scores = [0.0f64; FetchBackend::COUNT];
-    let log_total = (state.total_observations.max(1) as f64).ln() + 1.0;
+    let log_total = (state.total_observations as f64).ln() + 1.0;
+    let cold_base = 1.0 + cfg.ucb_exploration_c;
+    let inv_lat_scale = 1.0 / cfg.latency_penalty_scale_ms.max(1.0);
 
     for b in FetchBackend::ALL {
         let idx = b.index();
         let arm = state.arms[idx];
         if arm.observations == 0 {
             // Deterministic optimistic cold-start prior ordered Http > Tier15Ssr > NativeChrome > Obscura.
-            scores[idx] = 1.0 + cfg.ucb_exploration_c - b.base_cost_weight() * 0.35;
+            scores[idx] = cold_base - b.base_cost_weight() * 0.35;
         } else {
             let exploit = arm.blended_yield();
             let explore = cfg.ucb_exploration_c * (log_total / arm.observations as f64).sqrt();
-            let latency_pen = cfg.latency_penalty_weight
-                * (arm.ewma_latency_ms / cfg.latency_penalty_scale_ms.max(1.0)).min(2.0);
+            let latency_pen =
+                cfg.latency_penalty_weight * (arm.ewma_latency_ms * inv_lat_scale).min(2.0);
             let cost_pen = b.base_cost_weight() * 0.15;
             let failure_pen =
                 arm.decayed_failure_penalty(now_secs, cfg.failure_decay_half_life_secs);
@@ -1099,31 +1185,31 @@ pub fn choose_optimal_backend(
 #[inline]
 pub fn normalize_domain(domain_or_url: &str) -> Cow<'_, str> {
     let trimmed = domain_or_url.trim();
-    let without_scheme = if let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-    {
-        rest
-    } else if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let bytes = trimmed.as_bytes();
+    let without_scheme = if bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
         &trimmed[8..]
-    } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
         &trimmed[7..]
     } else {
         trimmed
     };
 
-    let authority_end = without_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(without_scheme.len());
+    let ws_bytes = without_scheme.as_bytes();
+    let authority_end = ws_bytes
+        .iter()
+        .position(|&b| b == b'/' || b == b'?' || b == b'#')
+        .unwrap_or(ws_bytes.len());
     let authority = &without_scheme[..authority_end];
-    let after_userinfo = match authority.rfind('@') {
+    let auth_bytes = authority.as_bytes();
+    let after_userinfo = match auth_bytes.iter().rposition(|&b| b == b'@') {
         Some(pos) => &authority[pos + 1..],
         None => authority,
     };
-    let host = if after_userinfo.starts_with('[') {
+    let ui_bytes = after_userinfo.as_bytes();
+    let host = if ui_bytes.first() == Some(&b'[') {
         after_userinfo
     } else {
-        match after_userinfo.rfind(':') {
+        match ui_bytes.iter().rposition(|&b| b == b':') {
             Some(colon) => &after_userinfo[..colon],
             None => after_userinfo,
         }
@@ -1192,10 +1278,7 @@ impl DomainLedger {
     ) -> GraduationDecision {
         match self.domain_state(domain_or_url) {
             Some(state) => evaluate_obscura_graduation(state, now_secs, &self.config),
-            None => {
-                let empty = DomainBanditState::default();
-                evaluate_obscura_graduation(&empty, now_secs, &self.config)
-            }
+            None => cold_start_graduation_decision(),
         }
     }
 
@@ -1209,10 +1292,7 @@ impl DomainLedger {
     ) -> BackendSelection {
         match self.domain_state(domain_or_url) {
             Some(state) => choose_optimal_backend(state, available, now_secs, &self.config),
-            None => {
-                let empty = DomainBanditState::default();
-                choose_optimal_backend(&empty, available, now_secs, &self.config)
-            }
+            None => cold_start_backend_selection(available, &self.config),
         }
     }
 
@@ -1849,6 +1929,78 @@ mod tests {
             grad_ms,
             grad_elapsed.as_nanos() as f64 / N as f64,
             N as f64 / grad_elapsed.as_secs_f64()
+        );
+    }
+
+    #[test]
+    fn l5_07_native_chrome_fast_graduates_after_http_regression() {
+        let mut ledger = DomainLedger::default();
+        let t0 = 1_700_000_000u64;
+        let domain = "https://waf-fast-grad.example.com/page";
+
+        // 1. HTTP hits a bot-wall.
+        ledger.record_observation(
+            domain,
+            BackendObservation {
+                backend: FetchBackend::Http,
+                outcome: OutcomeKind::BotWallOrSoft404,
+                latency_ms: 90,
+                meaningful_chars: 0,
+                timestamp_secs: t0,
+            },
+        );
+        // 2. First NativeChrome success -> still Exploring.
+        let d1 = ledger.record_observation(
+            domain,
+            BackendObservation {
+                backend: FetchBackend::NativeChrome,
+                outcome: OutcomeKind::EffectiveSuccess,
+                latency_ms: 420,
+                meaningful_chars: 4_500,
+                timestamp_secs: t0 + 1,
+            },
+        );
+        assert_eq!(d1.stage, GraduationStage::Exploring);
+
+        // 3. Second NativeChrome success -> fast-graduates to NativeChrome!
+        let d2 = ledger.record_observation(
+            domain,
+            BackendObservation {
+                backend: FetchBackend::NativeChrome,
+                outcome: OutcomeKind::EffectiveSuccess,
+                latency_ms: 390,
+                meaningful_chars: 4_800,
+                timestamp_secs: t0 + 2,
+            },
+        );
+        assert_eq!(
+            d2.stage,
+            GraduationStage::GraduatedNative(FetchBackend::NativeChrome)
+        );
+        assert!(d2.promoted_over_obscura);
+        let sel = ledger.choose_optimal_backend(domain, &FetchBackend::ALL, t0 + 5);
+        assert_eq!(sel.primary, FetchBackend::NativeChrome);
+    }
+
+    #[test]
+    fn l5_07_cold_start_fast_path_matches_full_evaluation() {
+        let ledger = DomainLedger::default();
+        let empty = DomainBanditState::default();
+        let t0 = 1_700_000_000u64;
+
+        for candidates in [
+            &FetchBackend::ALL[..],
+            &[FetchBackend::NativeChrome, FetchBackend::Obscura][..],
+            &[FetchBackend::Obscura][..],
+            &[][..],
+        ] {
+            let fast = ledger.choose_optimal_backend("unseen.example.net", candidates, t0);
+            let full = choose_optimal_backend(&empty, candidates, t0, &ledger.config);
+            assert_eq!(fast, full);
+        }
+        assert_eq!(
+            ledger.evaluate_obscura_graduation("unseen.example.net", t0),
+            evaluate_obscura_graduation(&empty, t0, &ledger.config)
         );
     }
 }

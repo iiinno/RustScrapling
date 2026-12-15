@@ -9,7 +9,7 @@ use rustscrapling_fetch::{
     DegradedInfo, FetchErrorKind, FetchOptions as FetchPolicy, FetchResponse, FetchTier, Fetcher,
     TierAttemptTrace,
 };
-use rustscrapling_http::{HttpClient, HttpRequest};
+use rustscrapling_http::{CoherentFingerprintProfile, HttpClient, HttpRequest, SessionHandoffJar};
 use serde_json::{json, Value};
 
 use crate::browser_adapter::BrowserLane;
@@ -206,7 +206,7 @@ fn execute_request_inner(
                         ));
                     }
                 }
-                let client = HttpClient::new(transport_options_with_persona(
+                let mut client = HttpClient::new(transport_options_with_persona(
                     options,
                     persona.as_ref().map(|(p, _)| p),
                 ))
@@ -217,6 +217,9 @@ fn execute_request_inner(
                         "Check network/proxy/TLS settings",
                     )
                 })?;
+                if handoff_jar_eligible(options, vault_auth.is_some()) {
+                    client = client.with_handoff_jar(global_handoff_jar().clone());
+                }
                 if method == "GET" && options.llms_txt {
                     if let Some((resp, source)) = rustscrapling_http::fetch_llms_txt(
                         &client,
@@ -858,24 +861,77 @@ fn with_lowercased_prefix<R>(body_prefix: &[u8], f: impl FnOnce(&str) -> R) -> R
 }
 
 /// Grouped SIMD-friendly `str::contains` scanner for standalone WAF / bot-wall markers
-/// in an already-lowercased 32KB prefix of a 404 body.
-fn body_has_soft_404_bot_marker_lc(body_lc: &str) -> bool {
+/// in an already-lowercased 32KB prefix of an HTTP response body (200/403/404/429/503).
+fn body_has_waf_bot_marker_lc(body_lc: &str, body_len: usize, is_akamai_header: bool) -> bool {
     if body_lc.contains("cf-")
         && (body_lc.contains("cf-chl-widget")
             || body_lc.contains("cf-browser-verification")
-            || body_lc.contains("cf-chl-bypass"))
+            || body_lc.contains("cf-chl-bypass")
+            || body_lc.contains("cf-turnstile"))
     {
         return true;
     }
     if body_lc.contains("captcha")
         && (body_lc.contains("complete the captcha")
             || body_lc.contains("captcha-delivery.com")
-            || body_lc.contains("px-captcha"))
+            || body_lc.contains("px-captcha")
+            || body_lc.contains("datadome.co/captcha")
+            || body_lc.contains("automated queries"))
     {
         return true;
     }
     if body_lc.contains("vercel")
-        && (body_lc.contains("_vercel/security") || body_lc.contains("vercel security checkpoint"))
+        && (body_lc.contains("_vercel/security")
+            || body_lc.contains("vercel security checkpoint")
+            || body_lc.contains("vercel-challenge")
+            || body_lc.contains("failed to verify your browser"))
+    {
+        return true;
+    }
+    if body_lc.contains("access denied")
+        && body_lc.contains("reference #")
+        && (is_akamai_header
+            || body_len < 16_384
+            || body_lc.contains("edgesuite")
+            || body_lc.contains("permission to access")
+            || body_lc.contains("<title>access denied"))
+    {
+        return true;
+    }
+    if body_lc.contains("perimeterx")
+        && (body_lc.contains("captcha")
+            || body_lc.contains("blocked")
+            || body_lc.contains("verify")
+            || body_lc.contains("challenge")
+            || body_lc.contains("_pxappid"))
+    {
+        return true;
+    }
+    if body_lc.contains("datadome")
+        && (body_lc.contains("dd.js")
+            || body_lc.contains("captcha-delivery")
+            || body_lc.contains("blocked")
+            || body_lc.contains("interstitial"))
+    {
+        return true;
+    }
+    if (body_lc.contains("antibot") || body_lc.contains("anti-bot"))
+        && (body_lc.contains("challenge")
+            || body_lc.contains("verify")
+            || body_lc.contains("checking")
+            || body_lc.contains("blocked")
+            || body_lc.contains("protection")
+            || body_lc.contains("captcha")
+            || body_lc.contains("enable javascript"))
+    {
+        return true;
+    }
+    if body_lc.contains("bot protection")
+        && (body_lc.contains("verify")
+            || body_lc.contains("challenge")
+            || body_lc.contains("blocked")
+            || body_lc.contains("checking")
+            || body_lc.contains("security"))
     {
         return true;
     }
@@ -897,18 +953,36 @@ fn body_has_soft_404_bot_marker_lc(body_lc: &str) -> bool {
     if body_lc.contains("your browser")
         && (body_lc.contains("checking your browser before accessing")
             || body_lc.contains("we're verifying your browser")
-            || body_lc.contains("we\u{2019}re verifying your browser"))
+            || body_lc.contains("we\u{2019}re verifying your browser")
+            || body_lc.contains("failed to verify your browser"))
     {
         return true;
     }
-    if body_lc.contains("you are human")
-        && (body_lc.contains("verify you are human") || body_lc.contains("verifying you are human"))
+    if (body_lc.contains("you are human") || body_lc.contains("you are a human"))
+        && (body_lc.contains("verify you are human")
+            || body_lc.contains("verifying you are human")
+            || body_lc.contains("please verify you are a human")
+            || body_lc.contains("confirm you are human")
+            || body_lc.contains("confirm you are a human"))
     {
         return true;
     }
     if body_lc.contains("not a bot")
         && (body_lc.contains("making sure you're not a bot")
-            || body_lc.contains("making sure you\u{2019}re not a bot"))
+            || body_lc.contains("making sure you\u{2019}re not a bot")
+            || body_lc.contains("press & hold")
+            || body_lc.contains("press and hold"))
+    {
+        return true;
+    }
+    if body_lc.contains("cloudflare")
+        && (body_lc.contains("attention required! | cloudflare")
+            || body_lc.contains("sorry, you have been blocked"))
+    {
+        return true;
+    }
+    if body_lc.contains("awswaf")
+        && (body_lc.contains("challenge.js") || body_lc.contains("gokuprops"))
     {
         return true;
     }
@@ -918,8 +992,102 @@ fn body_has_soft_404_bot_marker_lc(body_lc: &str) -> bool {
         || body_lc.contains("bot verification required")
         || body_lc.contains("enable javascript and cookies to continue")
         || body_lc.contains("proof-of-work challenge")
+        || body_lc.contains("pardon our interruption")
+        || body_lc.contains("errors.edgesuite.net")
+        || body_lc.contains("_pxappid")
+        || body_lc.contains("unusual traffic from your computer network")
         || (body_lc.contains("just a moment...")
             && (body_lc.contains("<title>") || body_lc.contains("<html")))
+}
+
+/// Check explicit WAF/bot-mitigation response headers.
+///
+/// Always-mitigation headers trigger on any status (including 200 OK);
+/// vendor presence headers like `x-datadome` or generic `x-px-*` only trigger
+/// on non-2xx block/challenge statuses (`403`, `404`, `429`, `503`) so clean
+/// 200 OK pages behind DataDome/PerimeterX stay fast on HTTP.
+fn has_waf_mitigation_headers(status: u16, headers: &[(String, String)]) -> bool {
+    if has_nonempty_header(headers, "cf-mitigated")
+        || has_nonempty_header(headers, "x-vercel-mitigated")
+        || has_nonempty_header(headers, "x-vercel-challenge-token")
+        || has_nonempty_header(headers, "x-dd-b")
+        || has_nonempty_header(headers, "x-dd-type")
+        || has_nonempty_header(headers, "x-px-block")
+        || has_nonempty_header(headers, "x-amzn-waf-action")
+        || has_nonempty_header(headers, "x-sucuri-block")
+    {
+        return true;
+    }
+    if matches!(status, 403 | 404 | 429 | 503)
+        && (has_nonempty_header(headers, "x-datadome") || has_header_prefix(headers, "x-px-"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Detect whether any HTTP 200/403/404/429/503 response carries concrete WAF or
+/// bot-wall challenge markers (Cloudflare, Vercel Security Checkpoint, Akamai
+/// Access Denied/Reference #, Antibot, DataDome, PerimeterX, AWS WAF, Incapsula).
+pub(crate) fn has_waf_or_bot_wall_markers(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    final_url: &str,
+) -> bool {
+    if !matches!(status, 200 | 403 | 404 | 429 | 503) {
+        return false;
+    }
+    if status == 404 {
+        return is_soft_404_bot_wall(headers, body, final_url);
+    }
+    if has_waf_mitigation_headers(status, headers) {
+        return true;
+    }
+    let is_akamai = has_nonempty_header(headers, "akamai-grn")
+        || has_nonempty_header(headers, "x-akamai-transformed")
+        || has_header_containing(headers, "server", "akamai");
+    let body_prefix = &body[..body.len().min(32 * 1024)];
+    with_lowercased_prefix(body_prefix, |body_lc| {
+        if body_has_waf_bot_marker_lc(body_lc, body.len(), is_akamai) {
+            return true;
+        }
+        let is_cloudflare = has_nonempty_header(headers, "cf-ray")
+            || has_header_containing(headers, "server", "cloudflare");
+        if is_cloudflare
+            && (body_lc.contains("just a moment")
+                || body_lc.contains("checking your browser")
+                || body_lc.contains("attention required")
+                || body_lc.contains("cf-error")
+                || body_lc.contains("cf-chl")
+                || body_lc.contains("turnstile")
+                || (status != 200 && body_lc.contains("enable javascript")))
+        {
+            return true;
+        }
+        let is_vercel = has_nonempty_header(headers, "x-vercel-id")
+            || has_nonempty_header(headers, "x-vercel-error")
+            || has_header_containing(headers, "server", "vercel");
+        if is_vercel
+            && (has_header_containing(headers, "x-vercel-error", "mitigated")
+                || has_header_containing(headers, "x-vercel-error", "challenge")
+                || has_header_containing(headers, "x-vercel-error", "blocked")
+                || body_lc.contains("security checkpoint")
+                || body_lc.contains("verifying your browser")
+                || body_lc.contains("checking your browser")
+                || body_lc.contains("bot protection")
+                || body_lc.contains("js challenge"))
+        {
+            return true;
+        }
+        let is_aws_cf = has_nonempty_header(headers, "x-amz-cf-id")
+            || has_nonempty_header(headers, "x-amzn-requestid");
+        is_aws_cf
+            && (body_lc.contains("awswaf")
+                || body_lc.contains("challenge.js")
+                || body_lc.contains("gokuprops")
+                || body_lc.contains("human verification"))
+    })
 }
 
 /// Detect whether an HTTP 404 response is actually a CDN/WAF soft-404 bot wall
@@ -933,24 +1101,18 @@ pub(crate) fn is_soft_404_bot_wall(
     final_url: &str,
 ) -> bool {
     // 1. Explicit WAF / bot-mitigation response headers.
-    if has_nonempty_header(headers, "cf-mitigated")
-        || has_nonempty_header(headers, "x-vercel-mitigated")
-        || has_nonempty_header(headers, "x-vercel-challenge-token")
-        || has_nonempty_header(headers, "x-datadome")
-        || has_nonempty_header(headers, "x-dd-b")
-        || has_nonempty_header(headers, "x-dd-type")
-        || has_header_prefix(headers, "x-px-")
-        || has_nonempty_header(headers, "x-amzn-waf-action")
-        || has_nonempty_header(headers, "x-sucuri-block")
-    {
+    if has_waf_mitigation_headers(404, headers) {
         return true;
     }
 
+    let is_akamai = has_nonempty_header(headers, "akamai-grn")
+        || has_nonempty_header(headers, "x-akamai-transformed")
+        || has_header_containing(headers, "server", "akamai");
     let body_prefix = &body[..body.len().min(32 * 1024)];
 
     with_lowercased_prefix(body_prefix, |body_lc| {
         // 2. Concrete standalone WAF / bot-wall / JS-challenge body markers.
-        if body_has_soft_404_bot_marker_lc(body_lc) {
+        if body_has_waf_bot_marker_lc(body_lc, body.len(), is_akamai) {
             return true;
         }
 
@@ -997,9 +1159,6 @@ pub(crate) fn is_soft_404_bot_wall(
             return true;
         }
 
-        let is_akamai = has_nonempty_header(headers, "akamai-grn")
-            || has_nonempty_header(headers, "x-akamai-transformed")
-            || has_header_containing(headers, "server", "akamai");
         if is_akamai && body_lc.contains("access denied") && body_lc.contains("reference #") {
             return true;
         }
@@ -1036,27 +1195,42 @@ pub(crate) fn is_soft_404_bot_wall(
 }
 
 /// Classify whether a `FetchTier::Auto` HTTP response can return immediately on
-/// the HTTP tier or must escalate to a browser (#386, #377).
+/// the HTTP tier or must escalate to a browser (#386, #377, L5-07).
+///
+/// Guarantees zero bot-wall leakage: any HTTP 200/403/404/429/503 response with
+/// WAF or challenge markers (Cloudflare, Vercel Security Checkpoint, Akamai
+/// Access Denied/Reference #, Antibot, DataDome, PerimeterX, thin JS-only SPA
+/// shell) escalates cleanly to the browser tier.
 pub(crate) fn classify_auto_http_response(
     status: u16,
     headers: &[(String, String)],
     body: &[u8],
     final_url: &str,
 ) -> AutoHttpEscalation {
-    if let Some(err) = content_defect(status, headers, body, FetchTier::Http, final_url) {
-        if status == 404
-            && (err.kind == FetchErrorKind::Blocked
-                || is_soft_404_bot_wall(headers, body, final_url))
+    // 1. Fast zero-alloc WAF / bot-wall check on 404 before scanning full bodies.
+    if status == 404 {
+        if is_soft_404_bot_wall(headers, body, final_url)
+            || rustscrapling_fetch::classify_waf(status, headers, body).is_some()
         {
             return AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall");
         }
+        return AutoHttpEscalation::StayHttp;
+    }
+
+    // 2. Zero-bot-wall guarantee on 200/403/429/503 BEFORE any fast-accept or
+    //    non-2xx short-circuit (closes 200-OK verbose bot-walls, 429 rate-limit
+    //    challenges, and 503 WAF interstitials).
+    if matches!(status, 200 | 403 | 429 | 503)
+        && has_waf_or_bot_wall_markers(status, headers, body, final_url)
+    {
+        return AutoHttpEscalation::EscalateBrowser(FetchErrorKind::Blocked.as_str());
+    }
+
+    if let Some(err) = content_defect(status, headers, body, FetchTier::Http, final_url) {
         if !(200..300).contains(&status) && err.kind != FetchErrorKind::Blocked {
             return AutoHttpEscalation::StayHttp;
         }
         return AutoHttpEscalation::EscalateBrowser(err.kind.as_str());
-    }
-    if status == 404 && is_soft_404_bot_wall(headers, body, final_url) {
-        return AutoHttpEscalation::EscalateBrowser("soft_404_bot_wall");
     }
     if !(200..300).contains(&status) {
         return AutoHttpEscalation::StayHttp;
@@ -1095,6 +1269,22 @@ pub(crate) fn classify_auto_http_response(
     } else {
         AutoHttpEscalation::StayHttp
     }
+}
+
+/// Post-escalation bot-wall verification for browser responses so a failed
+/// Native Chrome attempt triggers Obscura fallback rather than leaking a
+/// challenge page or poisoning the domain ledger.
+pub(crate) fn is_post_escalation_bot_wall(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    final_url: &str,
+) -> bool {
+    if has_waf_or_bot_wall_markers(status, headers, body, final_url) {
+        return true;
+    }
+    content_defect(status, headers, body, FetchTier::Browser, final_url)
+        .is_some_and(|err| err.kind == FetchErrorKind::Blocked)
 }
 
 /// Return the static slice of candidate backends permitted by `tier` and explicit
@@ -1185,22 +1375,140 @@ fn classify_escalation_outcome(reason: &str) -> OutcomeKind {
     }
 }
 
-fn should_prefer_native_chrome_lane(
+/// Process-wide bounded session handoff jar (`256` origins, `64` cookies/origin,
+/// `1800s` TTL) shared across `auto --stdin` batch URLs and sequential requests
+/// so clearance cookies earned during browser escalation (`cf_clearance`,
+/// `_vercel_jwt`, `_abck`, etc.) are automatically replayed on Tier 1 HTTP.
+static GLOBAL_HANDOFF_JAR: std::sync::OnceLock<SessionHandoffJar> = std::sync::OnceLock::new();
+
+#[inline]
+pub(crate) fn global_handoff_jar() -> &'static SessionHandoffJar {
+    GLOBAL_HANDOFF_JAR.get_or_init(SessionHandoffJar::default)
+}
+
+#[inline]
+pub(crate) fn handoff_jar_eligible(options: &RequestOptions, has_vault_auth: bool) -> bool {
+    !has_vault_auth && options.cdp_url.is_none()
+}
+
+/// Returns true if a cookie name is a known WAF / anti-bot clearance or
+/// challenge-verified session token.
+pub(crate) fn is_clearance_cookie_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    trimmed.eq_ignore_ascii_case("cf_clearance")
+        || trimmed.eq_ignore_ascii_case("__cf_bm")
+        || trimmed.eq_ignore_ascii_case("_vercel_jwt")
+        || trimmed.eq_ignore_ascii_case("_vcrcs")
+        || trimmed.eq_ignore_ascii_case("_abck")
+        || trimmed.eq_ignore_ascii_case("bm_sz")
+        || trimmed.eq_ignore_ascii_case("bm_sv")
+        || trimmed.eq_ignore_ascii_case("ak_bmsc")
+        || trimmed.eq_ignore_ascii_case("datadome")
+        || trimmed.eq_ignore_ascii_case("aws-waf-token")
+        || trimmed.eq_ignore_ascii_case("reese84")
+        || trimmed.eq_ignore_ascii_case("pxcts")
+        || starts_with_ascii_ci(bytes, b"cf_chl_")
+        || starts_with_ascii_ci(bytes, b"_px")
+        || starts_with_ascii_ci(bytes, b"incap_ses")
+        || starts_with_ascii_ci(bytes, b"visid_incap")
+        || starts_with_ascii_ci(bytes, b"nlbi_")
+        || starts_with_ascii_ci(bytes, b"__ddg")
+        || starts_with_ascii_ci(bytes, b"anubis")
+}
+
+fn response_has_set_cookie(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && !v.trim().is_empty())
+}
+
+fn response_has_clearance_cookie(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        if !k.eq_ignore_ascii_case("set-cookie") {
+            return false;
+        }
+        let pair = v.split(';').next().unwrap_or("");
+        pair.split_once('=')
+            .is_some_and(|(name, value)| !value.trim().is_empty() && is_clearance_cookie_name(name))
+    })
+}
+
+/// Harvest `Set-Cookie` headers from a clean response into a [`SessionHandoffJar`]
+/// paired with the active coherent browser fingerprint profile.
+pub(crate) fn harvest_handoff_cookies(
+    jar: &SessionHandoffJar,
+    origin_url: &str,
+    headers: &[(String, String)],
+    impersonate: Option<&str>,
+    ttl: Option<Duration>,
+) -> usize {
+    if !response_has_set_cookie(headers) {
+        return 0;
+    }
+    let profile_name = impersonate.unwrap_or("chrome_147");
+    let profile = CoherentFingerprintProfile::from_impersonate(profile_name)
+        .or_else(|_| CoherentFingerprintProfile::from_impersonate("chrome"));
+    let Ok(profile) = profile else {
+        return 0;
+    };
+    jar.store_from_response(origin_url, profile, headers, ttl)
+        .unwrap_or(0)
+}
+
+/// Browser engine selection order when escalating to or running on the browser tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowserEngineOrder {
+    /// Explicit `--chrome-path` pin (no fallback).
+    PinnedChrome,
+    /// Explicit `--obscura-path` pin (no fallback).
+    PinnedObscura,
+    /// Explicit `--cdp-url` remote endpoint (no local launch).
+    RemoteCdp,
+    /// Native Chrome first (fast-exit + stealth + Turnstile solver); fall back
+    /// to Obscura only if Native Chrome is unavailable, fails, or hits a bot-wall.
+    NativeChromeFirst,
+    /// Obscura first (when Native Chrome is unavailable or explicitly demoted
+    /// on this domain by the ledger).
+    ObscuraFirst,
+}
+
+/// Choose browser engine order for escalation or direct browser execution.
+///
+/// Prefers **Native Chrome first** whenever Chrome is installed unless the user
+/// pinned an explicit engine or the domain ledger explicitly demoted Native
+/// Chrome to Obscura on this domain.
+pub(crate) fn select_browser_engine_order(
     options: &RequestOptions,
     selection: &BackendSelection,
-) -> bool {
-    options.chrome_path.is_none()
-        && options.obscura_path.is_none()
-        && options.cdp_url.is_none()
-        && selection.primary == FetchBackend::NativeChrome
+    has_installed_chrome: bool,
+    has_installed_obscura: bool,
+) -> BrowserEngineOrder {
+    if options.cdp_url.is_some() {
+        return BrowserEngineOrder::RemoteCdp;
+    }
+    if options.obscura_path.is_some() {
+        return BrowserEngineOrder::PinnedObscura;
+    }
+    if options.chrome_path.is_some() {
+        return BrowserEngineOrder::PinnedChrome;
+    }
+    if !has_installed_chrome {
+        return BrowserEngineOrder::ObscuraFirst;
+    }
+    if selection.primary == FetchBackend::Obscura
         && matches!(
             selection.graduation.stage,
-            GraduationStage::GraduatedNative(FetchBackend::NativeChrome)
-                | GraduationStage::ReprobingNative {
-                    candidate: FetchBackend::NativeChrome,
-                    ..
-                }
+            GraduationStage::ObscuraFallback { .. }
         )
+        && has_installed_obscura
+    {
+        return BrowserEngineOrder::ObscuraFirst;
+    }
+    BrowserEngineOrder::NativeChromeFirst
 }
 
 /// Whether `execute_tier_inner` may run the zero-browser-setup HTTP fast path
@@ -1358,11 +1666,15 @@ fn execute_tier_inner(
                     None,
                 ));
             }
-            let client = HttpClient::new(transport_options_with_persona(
+            let mut client = HttpClient::new(transport_options_with_persona(
                 options,
                 persona.as_ref().map(|(p, _)| p),
             ))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
+            let handoff_eligible = handoff_jar_eligible(options, vault_auth.is_some());
+            if handoff_eligible {
+                client = client.with_handoff_jar(global_handoff_jar().clone());
+            }
             if options.llms_txt {
                 let llms_probe = tokio::time::timeout_at(
                     deadline,
@@ -1460,10 +1772,15 @@ fn execute_tier_inner(
                 lb.as_deref(),
                 target,
             );
-            let bandit_skips_http = matches!(
-                bandit_plan.primary,
-                FetchBackend::NativeChrome | FetchBackend::Obscura
-            );
+            let has_active_handoff = handoff_eligible
+                && url::Url::parse(target)
+                    .ok()
+                    .is_some_and(|u| global_handoff_jar().has_active_session(&u));
+            let bandit_skips_http = !has_active_handoff
+                && matches!(
+                    bandit_plan.primary,
+                    FetchBackend::NativeChrome | FetchBackend::Obscura
+                );
 
             if http_fast_eligible && bandit_skips_http {
                 escalate_from_browser = true;
@@ -1514,6 +1831,18 @@ fn execute_tier_inner(
                             &http_resp.final_url,
                         ) {
                             AutoHttpEscalation::StayHttp => {
+                                if handoff_eligible
+                                    && (200..300).contains(&http_resp.status)
+                                    && response_has_clearance_cookie(&http_resp.headers)
+                                {
+                                    harvest_handoff_cookies(
+                                        global_handoff_jar(),
+                                        &http_resp.final_url,
+                                        &http_resp.headers,
+                                        options.impersonate.as_deref(),
+                                        None,
+                                    );
+                                }
                                 let outcome = if (200..300).contains(&http_resp.status) {
                                     OutcomeKind::EffectiveSuccess
                                 } else {
@@ -1541,6 +1870,12 @@ fn execute_tier_inner(
                                 return Ok((resp, None));
                             }
                             AutoHttpEscalation::EscalateBrowser(reason) => {
+                                if has_active_handoff
+                                    && matches!(reason, "blocked" | "soft_404_bot_wall")
+                                {
+                                    global_handoff_jar().invalidate_origin(target);
+                                    global_handoff_jar().invalidate_origin(&http_resp.final_url);
+                                }
                                 record_global_observation(
                                     &http_resp.final_url,
                                     BackendObservation {
@@ -1573,7 +1908,17 @@ fn execute_tier_inner(
                                         &http_resp.body,
                                         FetchTier::Http,
                                         &http_resp.final_url,
-                                    );
+                                    )
+                                    .or_else(|| {
+                                        Some(rustscrapling_fetch::FetchError::new(
+                                            FetchErrorKind::Blocked,
+                                            format!(
+                                                "WAF/bot-wall detected on HTTP {} ({reason})",
+                                                http_resp.status
+                                            ),
+                                            "Retry with a browser engine or residential proxy",
+                                        ))
+                                    });
                                     escalate_from_browser = true;
                                 }
                             }
@@ -1647,24 +1992,32 @@ fn execute_tier_inner(
                 }
             }
 
-            let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
-            if let Some(router) = &mirror_router {
-                fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
-            }
-            if let Some(store) = &distill_store {
-                fetcher = fetcher.with_distill_store(std::sync::Arc::clone(store));
-            }
-            if let Some(store) = &adapter_store {
-                fetcher = fetcher.with_adapter_store(std::sync::Arc::clone(store));
-            }
-            if let Some(lb_runtime) = &lb {
-                fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
-            }
-            if let Some(rl) = rate_limiter {
-                fetcher = fetcher.with_rate_limiter(rl.clone());
-            }
-            // Obscura is the default browser and Chrome the fallback; an explicit
-            // engine flag pins the run to that engine alone.
+            let build_fetcher = |http_client: HttpClient,
+                                 fetch_policy: FetchPolicy,
+                                 lane_backend: Option<std::sync::Arc<dyn rustscrapling_fetch::BrowserBackend>>|
+             -> Fetcher {
+                let mut f = Fetcher::new(http_client, fetch_policy)
+                    .with_fingerprint(fingerprint.clone());
+                if let Some(router) = &mirror_router {
+                    f = f.with_mirror_router(std::sync::Arc::clone(router));
+                }
+                if let Some(store) = &distill_store {
+                    f = f.with_distill_store(std::sync::Arc::clone(store));
+                }
+                if let Some(store) = &adapter_store {
+                    f = f.with_adapter_store(std::sync::Arc::clone(store));
+                }
+                if let Some(lb_runtime) = &lb {
+                    f = f.with_limitbreak(std::sync::Arc::clone(lb_runtime));
+                }
+                if let Some(rl) = rate_limiter {
+                    f = f.with_rate_limiter(rl.clone());
+                }
+                if let Some(backend) = lane_backend {
+                    f = f.with_browser(backend);
+                }
+                f
+            };
             let effective_wait_selector = options.wait_selector.clone().or_else(|| {
                 lb.as_deref()
                     .and_then(|runtime| runtime.match_playbook_url(target))
@@ -1682,26 +2035,60 @@ fn execute_tier_inner(
             };
             let effective_init_script =
                 compose_browser_init_script(persona.as_ref().map(|(p, _)| p), init_script);
-            let bandit_chrome_path = if should_prefer_native_chrome_lane(options, &bandit_plan) {
+            let lane_fingerprint = browser_lane_fingerprint_with_persona(
+                options,
+                persona.is_some(),
+                &fingerprint,
+            );
+            let installed_chrome = if options.chrome_path.is_none()
+                && options.obscura_path.is_none()
+                && options.cdp_url.is_none()
+            {
                 rustscrapling_browser::installed::installed_chrome()
             } else {
                 None
             };
+            let installed_obscura = if options.chrome_path.is_none()
+                && options.obscura_path.is_none()
+                && options.cdp_url.is_none()
+            {
+                rustscrapling_browser::installed::obscura_executable()
+            } else {
+                None
+            };
+            let engine_order = select_browser_engine_order(
+                options,
+                &bandit_plan,
+                installed_chrome.is_some(),
+                installed_obscura.is_some(),
+            );
+            let (primary_chrome_path, primary_obscura_path, primary_browser_backend) =
+                match engine_order {
+                    BrowserEngineOrder::PinnedChrome => {
+                        (options.chrome_path.clone(), None, FetchBackend::NativeChrome)
+                    }
+                    BrowserEngineOrder::PinnedObscura => {
+                        (None, options.obscura_path.clone(), FetchBackend::Obscura)
+                    }
+                    BrowserEngineOrder::RemoteCdp => (None, None, FetchBackend::NativeChrome),
+                    BrowserEngineOrder::NativeChromeFirst => {
+                        (installed_chrome.clone(), None, FetchBackend::NativeChrome)
+                    }
+                    BrowserEngineOrder::ObscuraFirst => {
+                        (None, installed_obscura.clone(), FetchBackend::Obscura)
+                    }
+                };
             let lane = BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
-                chrome_path: options.chrome_path.clone().or(bandit_chrome_path),
-                obscura_path: options.obscura_path.clone(),
+                chrome_path: primary_chrome_path,
+                obscura_path: primary_obscura_path,
                 endpoint: options.cdp_url.clone(),
                 proxy: options.proxy.clone(),
-                init_script: effective_init_script,
-                wait: wait_policy,
+                init_script: effective_init_script.clone(),
+                wait: wait_policy.clone(),
                 chrome_no_sandbox,
-                pre_extract,
+                pre_extract: pre_extract.clone(),
                 limitbreak: lb.clone(),
-                fingerprint: browser_lane_fingerprint_with_persona(
-                    options,
-                    persona.is_some(),
-                    &fingerprint,
-                ),
+                fingerprint: lane_fingerprint.clone(),
                 explicit_timezone,
             });
             if lane.is_none() && escalate_from_browser {
@@ -1715,25 +2102,105 @@ fn execute_tier_inner(
                     return Err(map_fetch_err(err));
                 }
             }
-            if let Some(lane) = &lane {
-                fetcher = fetcher.with_browser(lane.backend());
-            }
+            let mut fetcher = build_fetcher(
+                client.clone(),
+                policy.clone(),
+                lane.as_ref().map(|l| l.backend()),
+            );
             if let Some(auth_runtime) = auth_runtime {
                 fetcher = fetcher.with_auth(auth_runtime);
             }
             let tier_exec_started = Instant::now();
-            let outcome = if escalate_from_browser {
-                tokio::time::timeout_at(deadline, fetcher.fetch_from(req, FetchTier::Browser)).await
+            let mut outcome = if escalate_from_browser {
+                tokio::time::timeout_at(deadline, fetcher.fetch_from(req.clone(), FetchTier::Browser))
+                    .await
             } else {
-                tokio::time::timeout_at(deadline, fetcher.fetch(req, effective_tier)).await
+                tokio::time::timeout_at(deadline, fetcher.fetch(req.clone(), effective_tier)).await
             };
-            let tier_exec_ms = tier_exec_started.elapsed().as_millis() as u64;
-            // Close the browsers before the runtime goes away, so their throwaway
-            // profiles are deleted while the child handles are still valid. This
-            // also runs after the deadline, so a timed-out browser is not leaked.
+            let mut tier_exec_ms = tier_exec_started.elapsed().as_millis() as u64;
+            let mut active_browser_backend = primary_browser_backend;
+            // Close the primary browser before any fallback or runtime shutdown,
+            // so throwaway profiles are deleted while child handles are still valid.
             if let Some(lane) = lane {
                 lane.shutdown().await;
             }
+
+            // Native-First -> Obscura fallback: if Native Chrome was selected first
+            // and failed, hit a post-escalation bot-wall, or timed out with budget
+            // remaining, record the NativeChrome failure and fall back to Obscura.
+            let primary_hit_bot_wall = matches!(
+                &outcome,
+                Ok(Ok(resp))
+                    if resp.tier != FetchTier::Http
+                        && is_post_escalation_bot_wall(
+                            resp.status,
+                            &resp.headers,
+                            &resp.body,
+                            &resp.final_url,
+                        )
+            );
+            let should_fallback_to_obscura = engine_order == BrowserEngineOrder::NativeChromeFirst
+                && installed_obscura.is_some()
+                && (primary_hit_bot_wall || !matches!(&outcome, Ok(Ok(_))))
+                && deadline.saturating_duration_since(tokio::time::Instant::now())
+                    >= Duration::from_secs(2);
+            if should_fallback_to_obscura {
+                let fail_outcome = if primary_hit_bot_wall
+                    || matches!(
+                        &outcome,
+                        Ok(Err(err)) if err.kind == FetchErrorKind::Blocked
+                    ) {
+                    OutcomeKind::BotWallOrSoft404
+                } else {
+                    OutcomeKind::TransportError
+                };
+                record_global_observation(
+                    target,
+                    BackendObservation {
+                        backend: FetchBackend::NativeChrome,
+                        outcome: fail_outcome,
+                        latency_ms: tier_exec_ms,
+                        meaningful_chars: 0,
+                        timestamp_secs: bandit_now_secs,
+                    },
+                );
+                let fallback_lane =
+                    BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
+                        chrome_path: None,
+                        obscura_path: installed_obscura,
+                        endpoint: None,
+                        proxy: options.proxy.clone(),
+                        init_script: effective_init_script,
+                        wait: wait_policy,
+                        chrome_no_sandbox,
+                        pre_extract,
+                        limitbreak: lb.clone(),
+                        fingerprint: lane_fingerprint,
+                        explicit_timezone,
+                    });
+                if let Some(fb_lane) = fallback_lane {
+                    let fb_fetcher =
+                        build_fetcher(client, policy, Some(fb_lane.backend()));
+                    let fb_started = Instant::now();
+                    outcome = if escalate_from_browser {
+                        tokio::time::timeout_at(
+                            deadline,
+                            fb_fetcher.fetch_from(req, FetchTier::Browser),
+                        )
+                        .await
+                    } else {
+                        tokio::time::timeout_at(
+                            deadline,
+                            fb_fetcher.fetch(req, effective_tier),
+                        )
+                        .await
+                    };
+                    tier_exec_ms = fb_started.elapsed().as_millis() as u64;
+                    active_browser_backend = FetchBackend::Obscura;
+                    fb_lane.shutdown().await;
+                }
+            }
+
             match outcome {
                 Ok(Ok(mut resp)) => {
                     let served_backend = if resp
@@ -1744,14 +2211,62 @@ fn execute_tier_inner(
                         FetchBackend::Tier15Ssr
                     } else if resp.tier == FetchTier::Http {
                         FetchBackend::Http
-                    } else if options.obscura_path.is_some()
-                        || (options.chrome_path.is_none()
-                            && bandit_plan.primary == FetchBackend::Obscura)
-                    {
-                        FetchBackend::Obscura
                     } else {
-                        FetchBackend::NativeChrome
+                        active_browser_backend
                     };
+                    // Post-escalation Zero-Bot-Wall guarantee: never silently return
+                    // a WAF/challenge interstitial from `auto` as a fake success.
+                    if tier == FetchTier::Auto
+                        && resp.tier != FetchTier::Http
+                        && is_post_escalation_bot_wall(
+                            resp.status,
+                            &resp.headers,
+                            &resp.body,
+                            &resp.final_url,
+                        )
+                    {
+                        record_global_observation(
+                            &resp.final_url,
+                            BackendObservation {
+                                backend: served_backend,
+                                outcome: OutcomeKind::BotWallOrSoft404,
+                                latency_ms: tier_exec_ms,
+                                meaningful_chars: 0,
+                                timestamp_secs: bandit_now_secs,
+                            },
+                        );
+                        let err = content_defect(
+                            resp.status,
+                            &resp.headers,
+                            &resp.body,
+                            FetchTier::Browser,
+                            &resp.final_url,
+                        )
+                        .unwrap_or_else(|| {
+                            rustscrapling_fetch::FetchError::new(
+                                FetchErrorKind::Blocked,
+                                format!(
+                                    "WAF/bot-wall persisted after browser escalation (HTTP {})",
+                                    resp.status
+                                ),
+                                "Retry with --proxy, --headed, or a different browser engine",
+                            )
+                        });
+                        return Err(map_fetch_err(err));
+                    }
+                    if handoff_eligible
+                        && (200..300).contains(&resp.status)
+                        && (resp.tier != FetchTier::Http
+                            || response_has_clearance_cookie(&resp.headers))
+                    {
+                        harvest_handoff_cookies(
+                            global_handoff_jar(),
+                            &resp.final_url,
+                            &resp.headers,
+                            options.impersonate.as_deref(),
+                            None,
+                        );
+                    }
                     let served_outcome = if resp.degraded.is_some() {
                         OutcomeKind::ThinContent
                     } else if (200..300).contains(&resp.status) && !resp.body.is_empty() {
@@ -1783,7 +2298,7 @@ fn execute_tier_inner(
                     record_global_observation(
                         target,
                         BackendObservation {
-                            backend: bandit_plan.primary,
+                            backend: active_browser_backend,
                             outcome: err_outcome,
                             latency_ms: tier_exec_ms,
                             meaningful_chars: 0,

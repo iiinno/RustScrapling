@@ -23,6 +23,51 @@ use rustscrapling_fetch::{AimdConfig, FetchTier, HostRateController, LimitBreakR
 use serde_json::{json, Value};
 use url::{Host, Url};
 
+/// Buffered I/O capacity for high-throughput NDJSON batch streams.
+const NDJSON_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Serialize a successful batch NDJSON record directly into a reusable byte
+/// buffer with zero intermediate `serde_json::Map` or `String` allocations.
+#[inline]
+fn write_batch_ok_ndjson_line(
+    buf: &mut Vec<u8>,
+    index: usize,
+    url: &str,
+    result: &Value,
+) -> serde_json::Result<()> {
+    buf.clear();
+    let _ = std::io::Write::write_fmt(
+        buf,
+        format_args!("{{\"schema_version\":1,\"index\":{index},\"url\":"),
+    );
+    serde_json::to_writer(&mut *buf, url)?;
+    buf.extend_from_slice(b",\"ok\":true,\"result\":");
+    serde_json::to_writer(&mut *buf, result)?;
+    buf.extend_from_slice(b"}\n");
+    Ok(())
+}
+
+/// Serialize a failed batch NDJSON record directly into a reusable byte buffer
+/// with zero intermediate `serde_json::Map` or `String` allocations.
+#[inline]
+fn write_batch_err_ndjson_line(
+    buf: &mut Vec<u8>,
+    index: usize,
+    url: &str,
+    error: &Value,
+) -> serde_json::Result<()> {
+    buf.clear();
+    let _ = std::io::Write::write_fmt(
+        buf,
+        format_args!("{{\"schema_version\":1,\"index\":{index},\"url\":"),
+    );
+    serde_json::to_writer(&mut *buf, url)?;
+    buf.extend_from_slice(b",\"ok\":false,\"error\":");
+    serde_json::to_writer(&mut *buf, error)?;
+    buf.extend_from_slice(b"}\n");
+    Ok(())
+}
+
 use crate::network::{self, OutputFormat, RequestOptions};
 use crate::{daemon, policy};
 
@@ -948,6 +993,7 @@ fn run_batch(
         return Ok(());
     }
 
+    let flush_per_line = options.out.is_none();
     let writer: Mutex<Box<dyn Write + Send>> = if let Some(path) = &options.out {
         let file = if checkpoint.is_some() && skipped > 0 {
             OpenOptions::new().create(true).append(true).open(path)
@@ -961,9 +1007,15 @@ fn run_batch(
                 "Check --out permissions and parent directory",
             )
         })?;
-        Mutex::new(Box::new(BufWriter::new(file)))
+        Mutex::new(Box::new(BufWriter::with_capacity(
+            NDJSON_BUF_CAPACITY,
+            file,
+        )))
     } else {
-        Mutex::new(Box::new(io::stdout()))
+        Mutex::new(Box::new(BufWriter::with_capacity(
+            NDJSON_BUF_CAPACITY,
+            io::stdout(),
+        )))
     };
 
     let batch_started = Instant::now();
@@ -978,93 +1030,87 @@ fn run_batch(
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
-            scope.spawn(|| loop {
-                let item = {
-                    let mut guard = queue.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.pop_front()
-                };
-                let Some((index, url)) = item else { break };
+            scope.spawn(|| {
+                let mut line_buf: Vec<u8> = Vec::with_capacity(4_096);
+                loop {
+                    let item = {
+                        let mut guard = queue.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.pop_front()
+                    };
+                    let Some((index, url)) = item else { break };
 
-                let req_started = Instant::now();
-                let outcome = match validate_http_url(&url) {
-                    Ok(_) => match mode {
-                        BatchMode::Get => network::fetch_request_document_with_rate_limiter(
-                            "GET",
-                            &url,
-                            options,
-                            Some(&rate_limiter),
-                        ),
-                        BatchMode::Auto => network::fetch_tier_document_with_rate_limiter(
-                            &url,
-                            options,
-                            FetchTier::Auto,
-                            Some(&rate_limiter),
-                        ),
-                    },
-                    Err(err) => Err(err),
-                };
-                let elapsed_ms = req_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                {
-                    let mut guard = latencies_ms.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.push(elapsed_ms);
-                }
-
-                let is_ok = outcome.is_ok();
-                let record = match outcome {
-                    Ok(doc) => {
-                        succeeded.fetch_add(1, Ordering::Relaxed);
-                        let compact =
-                            compact_batch_result(doc, &url, options.format, options.max_chars);
-                        json!({
-                            "schema_version": 1,
-                            "index": index,
-                            "url": url,
-                            "ok": true,
-                            "result": compact,
-                        })
+                    let req_started = Instant::now();
+                    let outcome = match validate_http_url(&url) {
+                        Ok(_) => match mode {
+                            BatchMode::Get => network::fetch_request_document_with_rate_limiter(
+                                "GET",
+                                &url,
+                                options,
+                                Some(&rate_limiter),
+                            ),
+                            BatchMode::Auto => network::fetch_tier_document_with_rate_limiter(
+                                &url,
+                                options,
+                                FetchTier::Auto,
+                                Some(&rate_limiter),
+                            ),
+                        },
+                        Err(err) => Err(err),
+                    };
+                    let elapsed_ms =
+                        req_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    {
+                        let mut guard = latencies_ms.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.push(elapsed_ms);
                     }
-                    Err(err) => {
-                        failed.fetch_add(1, Ordering::Relaxed);
-                        let err_obj =
-                            compact_batch_error(extract_error_object(err), &url, options.format);
-                        let err_kind = err_obj
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .unwrap_or("error")
-                            .to_owned();
-                        let err_hint = err_obj
-                            .get("recovery_command")
-                            .and_then(Value::as_str)
-                            .map(|cmd| format!("Try: {cmd}"))
-                            .or_else(|| {
-                                err_obj
-                                    .get("hint")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                            .unwrap_or_else(|| {
-                                "Inspect lines with \"ok\":false in the NDJSON output".to_owned()
-                            });
-                        {
-                            let mut guard = failure_map.lock().unwrap_or_else(|p| p.into_inner());
-                            guard
-                                .entry(err_kind)
-                                .and_modify(|(count, _)| *count += 1)
-                                .or_insert((1, err_hint));
+
+                    let is_ok = outcome.is_ok();
+                    let serialize_res = match outcome {
+                        Ok(doc) => {
+                            succeeded.fetch_add(1, Ordering::Relaxed);
+                            let compact =
+                                compact_batch_result(doc, &url, options.format, options.max_chars);
+                            write_batch_ok_ndjson_line(&mut line_buf, index, &url, &compact)
                         }
-                        json!({
-                            "schema_version": 1,
-                            "index": index,
-                            "url": url,
-                            "ok": false,
-                            "error": err_obj,
-                        })
-                    }
-                };
+                        Err(err) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            let err_obj = compact_batch_error(
+                                extract_error_object(err),
+                                &url,
+                                options.format,
+                            );
+                            let err_kind = err_obj
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("error")
+                                .to_owned();
+                            let err_hint = err_obj
+                                .get("recovery_command")
+                                .and_then(Value::as_str)
+                                .map(|cmd| format!("Try: {cmd}"))
+                                .or_else(|| {
+                                    err_obj
+                                        .get("hint")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| {
+                                    "Inspect lines with \"ok\":false in the NDJSON output"
+                                        .to_owned()
+                                });
+                            {
+                                let mut guard =
+                                    failure_map.lock().unwrap_or_else(|p| p.into_inner());
+                                guard
+                                    .entry(err_kind)
+                                    .and_modify(|(count, _)| *count += 1)
+                                    .or_insert((1, err_hint));
+                            }
+                            write_batch_err_ndjson_line(&mut line_buf, index, &url, &err_obj)
+                        }
+                    };
 
-                let line = match serde_json::to_string(&record) {
-                    Ok(s) => s,
-                    Err(e) => {
+                    if let Err(e) = serialize_res {
                         let mut err_slot = write_error.lock().unwrap_or_else(|p| p.into_inner());
                         if err_slot.is_none() {
                             *err_slot = Some(typed_error(
@@ -1075,38 +1121,55 @@ fn run_batch(
                         }
                         break;
                     }
-                };
 
-                let mut out = writer.lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(e) = writeln!(out, "{line}").and_then(|()| out.flush()) {
-                    let mut err_slot = write_error.lock().unwrap_or_else(|p| p.into_inner());
-                    if err_slot.is_none() {
-                        *err_slot = Some(typed_error(
-                            "io",
-                            &format!("writing NDJSON output: {e}"),
-                            "Check stdout or --out disk space and permissions",
-                        ));
+                    let mut out = writer.lock().unwrap_or_else(|p| p.into_inner());
+                    let write_res = if flush_per_line {
+                        out.write_all(&line_buf).and_then(|()| out.flush())
+                    } else {
+                        out.write_all(&line_buf)
+                    };
+                    if let Err(e) = write_res {
+                        let mut err_slot = write_error.lock().unwrap_or_else(|p| p.into_inner());
+                        if err_slot.is_none() {
+                            *err_slot = Some(typed_error(
+                                "io",
+                                &format!("writing NDJSON output: {e}"),
+                                "Check stdout or --out disk space and permissions",
+                            ));
+                        }
+                        break;
                     }
-                    break;
-                }
-                drop(out);
+                    drop(out);
 
-                if is_ok {
-                    if let Some(cp_mutex) = &checkpoint {
-                        let mut cp = cp_mutex.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Err(err) = cp.mark_completed(url) {
-                            let mut err_slot =
-                                write_error.lock().unwrap_or_else(|p| p.into_inner());
-                            if err_slot.is_none() {
-                                *err_slot = Some(err);
+                    if is_ok {
+                        if let Some(cp_mutex) = &checkpoint {
+                            let mut cp = cp_mutex.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Err(err) = cp.mark_completed(url) {
+                                let mut err_slot =
+                                    write_error.lock().unwrap_or_else(|p| p.into_inner());
+                                if err_slot.is_none() {
+                                    *err_slot = Some(err);
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
                 }
             });
         }
     });
+
+    if let Err(e) = writer
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .flush()
+    {
+        return Err(typed_error(
+            "io",
+            &format!("flushing NDJSON output: {e}"),
+            "Check stdout or --out disk space and permissions",
+        ));
+    }
 
     if let Some(err) = write_error.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(err);
@@ -1722,53 +1785,43 @@ fn run_explain_batch(
                 "Check --out permissions and parent directory",
             )
         })?;
-        Box::new(BufWriter::new(file))
+        Box::new(BufWriter::with_capacity(NDJSON_BUF_CAPACITY, file))
     } else {
-        Box::new(io::stdout())
+        Box::new(BufWriter::with_capacity(NDJSON_BUF_CAPACITY, io::stdout()))
     };
 
     let total = deduped.urls.len();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
-    let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(2_048);
     for (index, url) in deduped.urls.into_iter().enumerate() {
-        let line_val =
-            match build_explain_plan_with_ctx(command, &url, options, lb.as_deref(), &shared) {
-                Ok(plan) => {
-                    succeeded += 1;
-                    json!({
-                        "schema_version": 1,
-                        "index": index,
-                        "url": url,
-                        "ok": true,
-                        "result": plan,
-                    })
-                }
-                Err(err) => {
-                    failed += 1;
-                    json!({
-                        "schema_version": 1,
-                        "index": index,
-                        "url": url,
-                        "ok": false,
-                        "error": extract_error_object(err),
-                    })
-                }
-            };
-        line_buf.clear();
-        serde_json::to_writer(&mut line_buf, &line_val)
-            .map_err(|e| typed_error("io", &format!("serializing explain record: {e}"), "Retry"))?;
-        line_buf.push(b'\n');
-        out.write_all(&line_buf)
-            .and_then(|()| out.flush())
-            .map_err(|e| {
-                typed_error(
-                    "io",
-                    &format!("writing explain NDJSON: {e}"),
-                    "Check stdout or --out permissions",
-                )
-            })?;
+        match build_explain_plan_with_ctx(command, &url, options, lb.as_deref(), &shared) {
+            Ok(plan) => {
+                succeeded += 1;
+                write_batch_ok_ndjson_line(&mut line_buf, index, &url, &plan)
+            }
+            Err(err) => {
+                failed += 1;
+                let err_obj = extract_error_object(err);
+                write_batch_err_ndjson_line(&mut line_buf, index, &url, &err_obj)
+            }
+        }
+        .map_err(|e| typed_error("io", &format!("serializing explain record: {e}"), "Retry"))?;
+        out.write_all(&line_buf).map_err(|e| {
+            typed_error(
+                "io",
+                &format!("writing explain NDJSON: {e}"),
+                "Check stdout or --out permissions",
+            )
+        })?;
     }
+    out.flush().map_err(|e| {
+        typed_error(
+            "io",
+            &format!("flushing explain NDJSON: {e}"),
+            "Check stdout or --out permissions",
+        )
+    })?;
 
     if let Some(path) = &options.out {
         println!(
@@ -2236,9 +2289,54 @@ mod tests {
         }
         let assembly_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-        println!(
-            "BENCH batch_explain: summary_40k={:.2} ms (bytes={}) | assembly={:.2} ms (acc={})",
-            summary_ms, sum_bytes, assembly_ms, assembly_bytes
+        let mut ndjson_buf: Vec<u8> = Vec::with_capacity(4_096);
+        let sample_result = compact_batch_result(
+            template_doc.clone(),
+            "https://example.com/article",
+            OutputFormat::Md,
+            Some(2048),
         );
+        let t2 = Instant::now();
+        let mut ndjson_bytes = 0usize;
+        for i in 0..20_000usize {
+            write_batch_ok_ndjson_line(
+                &mut ndjson_buf,
+                i,
+                "https://example.com/article",
+                black_box(&sample_result),
+            )
+            .unwrap();
+            ndjson_bytes += ndjson_buf.len();
+        }
+        let ndjson_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH batch_explain: summary_40k={:.2} ms (bytes={}) | assembly={:.2} ms (acc={}) | ndjson_20k={:.2} ms (bytes={})",
+            summary_ms, sum_bytes, assembly_ms, assembly_bytes, ndjson_ms, ndjson_bytes
+        );
+    }
+
+    #[test]
+    fn l5_07_zero_alloc_ndjson_record_serializers_match_contract() {
+        let mut buf = Vec::with_capacity(512);
+        let res_val = json!({"status": 200, "markdown": "# Hello"});
+        write_batch_ok_ndjson_line(&mut buf, 0, "https://example.com/a", &res_val).unwrap();
+        assert!(buf.ends_with(b"\n"));
+        let parsed_ok: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(parsed_ok["schema_version"], 1);
+        assert_eq!(parsed_ok["index"], 0);
+        assert_eq!(parsed_ok["url"], "https://example.com/a");
+        assert_eq!(parsed_ok["ok"], true);
+        assert_eq!(parsed_ok["result"]["status"], 200);
+
+        let err_val = json!({"kind": "blocked", "message": "WAF challenge"});
+        write_batch_err_ndjson_line(&mut buf, 1, "https://example.com/b", &err_val).unwrap();
+        assert!(buf.ends_with(b"\n"));
+        let parsed_err: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(parsed_err["schema_version"], 1);
+        assert_eq!(parsed_err["index"], 1);
+        assert_eq!(parsed_err["url"], "https://example.com/b");
+        assert_eq!(parsed_err["ok"], false);
+        assert_eq!(parsed_err["error"]["kind"], "blocked");
     }
 }
