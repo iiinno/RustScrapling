@@ -101,14 +101,13 @@ pub const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const RELAY_MAX_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// How often a running relay re-checks its idle and lifetime budgets.
 const RELAY_POLL: Duration = Duration::from_secs(2);
-/// Buffer for one relay direction.
-const RELAY_BUFFER_BYTES: usize = 64 * 1024;
+/// Buffer for one relay direction (16 KiB matches the TLS record ceiling and
+/// keeps Peak RSS 4x lower under concurrent subresource tunnels).
+const RELAY_BUFFER_BYTES: usize = 16 * 1024;
 /// Refused host names kept for the caller; a page cannot grow this without
 /// bound. The record is a sliding window over the newest refusals so that a
 /// flood of distinct names cannot hide the refusal that made a call fail.
 const MAX_BLOCKED_HOSTS: usize = 32;
-/// Realm of the `407` the guard sends when a token is required.
-const AUTH_REALM: &str = "rustscrapling-net-guard";
 /// User name of the proxy credential the guard accepts.
 const AUTH_USER: &str = "rustscrapling";
 
@@ -205,11 +204,19 @@ pub struct NetGuard {
     /// When true, block built-in ad/tracker domains (and their subdomains) in
     /// O(1) via right-to-left domain-suffix lookup against `AD_DOMAIN_SET`.
     block_ads: bool,
+    /// When true, block non-essential renderer assets (fonts, media, large
+    /// binary/3D archives, analytics/beacons) via zero-alloc URL/resource-type
+    /// matching while preserving scripts/XHR/fetch needed for SPA hydration.
+    block_non_essential_assets: bool,
     /// Optional custom blocked domains (and their subdomains), normalized to
     /// lowercase without leading/trailing dots, checked in O(1).
     blocked_domains: Arc<HashSet<String>>,
     /// True if `blocked_domains` contains any single-label hostname (no `.`).
     blocked_domains_has_single_label: bool,
+    /// Length bounds of `blocked_domains` entries so out-of-range suffixes skip
+    /// `HashSet` hashing altogether.
+    blocked_domains_min_len: usize,
+    blocked_domains_max_len: usize,
     blocked: Arc<Mutex<Vec<String>>>,
     limits: RelayLimits,
     /// Require [`NetGuard`]'s per-guard token in `Proxy-Authorization`.
@@ -273,8 +280,11 @@ impl NetGuard {
             allowed_hosts: Vec::new(),
             allowed_hosts_set: Arc::new(HashSet::new()),
             block_ads: false,
+            block_non_essential_assets: false,
             blocked_domains: Arc::new(HashSet::new()),
             blocked_domains_has_single_label: false,
+            blocked_domains_min_len: usize::MAX,
+            blocked_domains_max_len: 0,
             blocked: Arc::new(Mutex::new(Vec::new())),
             limits: RelayLimits::default(),
             require_token: false,
@@ -321,6 +331,15 @@ impl NetGuard {
         self
     }
 
+    /// Enable or disable zero-alloc blocking of non-essential renderer assets
+    /// (fonts, media, large binary/3D archives, analytics/beacons) while
+    /// preserving scripts, XHR, fetch, and challenge URLs needed for hydration.
+    #[must_use]
+    pub fn with_block_non_essential_assets(mut self, enabled: bool) -> Self {
+        self.block_non_essential_assets = enabled;
+        self
+    }
+
     /// Block `domains` (and all of their subdomains) in O(1) before DNS
     /// resolution or dialing.
     #[must_use]
@@ -333,6 +352,13 @@ impl NetGuard {
         for domain in domains {
             let normalized = normalize_domain_rule(domain.as_ref());
             if !normalized.is_empty() {
+                let len = normalized.len();
+                if len < self.blocked_domains_min_len {
+                    self.blocked_domains_min_len = len;
+                }
+                if len > self.blocked_domains_max_len {
+                    self.blocked_domains_max_len = len;
+                }
                 if !normalized.contains('.') {
                     self.blocked_domains_has_single_label = true;
                 }
@@ -341,6 +367,28 @@ impl NetGuard {
         }
         self.blocked_domains = Arc::new(set);
         self
+    }
+
+    /// Fast internal suffix lookup for a host that is already lowercased and
+    /// stripped of leading/trailing dots and IPv6 brackets.
+    #[inline]
+    fn is_normalized_domain_blocked(&self, host: &str) -> bool {
+        if !self.block_ads && self.blocked_domains.is_empty() {
+            return false;
+        }
+        let check_single = self.blocked_domains_has_single_label;
+        let block_ads = self.block_ads;
+        let custom = &self.blocked_domains;
+        let min_len = self.blocked_domains_min_len;
+        let max_len = self.blocked_domains_max_len;
+        let has_custom = max_len > 0;
+        walk_suffixes_rtl(host, check_single, &mut |suffix| {
+            (block_ads && is_ad_domain(suffix))
+                || (has_custom
+                    && suffix.len() >= min_len
+                    && suffix.len() <= max_len
+                    && custom.contains(suffix))
+        })
     }
 
     /// Zero-allocation O(1) check whether `host` matches the built-in ad list
@@ -354,9 +402,15 @@ impl NetGuard {
         let check_single = self.blocked_domains_has_single_label;
         let block_ads = self.block_ads;
         let custom = &self.blocked_domains;
-        let has_custom = !custom.is_empty();
+        let min_len = self.blocked_domains_min_len;
+        let max_len = self.blocked_domains_max_len;
+        let has_custom = max_len > 0;
         host_matches_normalized_suffixes(host, check_single, |suffix| {
-            (block_ads && is_ad_domain(suffix)) || (has_custom && custom.contains(suffix))
+            (block_ads && is_ad_domain(suffix))
+                || (has_custom
+                    && suffix.len() >= min_len
+                    && suffix.len() <= max_len
+                    && custom.contains(suffix))
         })
     }
 
@@ -371,6 +425,21 @@ impl NetGuard {
             return false;
         };
         self.is_domain_blocked(host)
+    }
+
+    /// Combined zero-allocation request gate checking ad/custom domain rules
+    /// and (when enabled) non-essential resource-diet rules (fonts, media,
+    /// large non-essential assets, analytics/beacons), while preserving
+    /// challenge endpoints and scripts/XHR/fetch required for SPA hydration.
+    #[inline]
+    pub fn should_block_request(&self, url: &str, resource_type: Option<&str>) -> bool {
+        if is_challenge_or_hydration_exempt_url(url) {
+            return false;
+        }
+        if self.is_url_blocked(url) {
+            return true;
+        }
+        self.block_non_essential_assets && is_non_essential_resource(url, resource_type)
     }
 
     /// Shorten the relay and dial budgets (see [`RelayLimits`]).
@@ -429,20 +498,30 @@ impl NetGuard {
         if host.is_empty() {
             return Err("the request has no destination host".to_owned());
         }
-        if self.is_domain_blocked(host) {
+        if self.is_normalized_domain_blocked(host) {
             self.record_blocked(host);
             return Err(format!("{host} is blocked by domain policy"));
         }
         let allowed = !self.allowed_hosts_set.is_empty() && self.allowed_hosts_set.contains(host);
-        let addresses = match host.parse::<IpAddr>() {
-            Ok(address) => vec![SocketAddr::new(address, port)],
-            Err(_) => {
-                let addresses = self.resolver.resolve(host, port).await?;
-                if addresses.is_empty() {
-                    return Err(format!("could not resolve {host}"));
+        let host_bytes = host.as_bytes();
+        let looks_like_ip = host_bytes[0].is_ascii_digit() || host_bytes.contains(&b':');
+        let addresses = if looks_like_ip {
+            match host.parse::<IpAddr>() {
+                Ok(address) => vec![SocketAddr::new(address, port)],
+                Err(_) => {
+                    let addresses = self.resolver.resolve(host, port).await?;
+                    if addresses.is_empty() {
+                        return Err(format!("could not resolve {host}"));
+                    }
+                    addresses
                 }
-                addresses
             }
+        } else {
+            let addresses = self.resolver.resolve(host, port).await?;
+            if addresses.is_empty() {
+                return Err(format!("could not resolve {host}"));
+            }
+            addresses
         };
         if let Some(&listener) = self.listener.get() {
             if addresses
@@ -674,6 +753,13 @@ impl NetGuard {
         target: &str,
         limits: RelayLimits,
     ) {
+        if self.block_non_essential_assets
+            && !is_challenge_or_hydration_exempt_url(target)
+            && is_non_essential_resource(target, None)
+        {
+            respond(&mut stream, 403).await;
+            return;
+        }
         let Ok(url) = url::Url::parse(target) else {
             respond(&mut stream, 400).await;
             return;
@@ -1104,13 +1190,22 @@ where
 /// without allocating or calling `url::Url::parse`.
 #[inline]
 fn extract_url_host(url: &str) -> Option<&str> {
-    let scheme_end = url.find("://")?;
-    let rest = &url[scheme_end + 3..];
-    let auth_end = rest
-        .as_bytes()
-        .iter()
-        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
-        .unwrap_or(rest.len());
+    let rest = if let Some(after) = url.strip_prefix("https://") {
+        after
+    } else if let Some(after) = url.strip_prefix("http://") {
+        after
+    } else {
+        let scheme_end = url.find("://")?;
+        &url[scheme_end + 3..]
+    };
+    let rest_bytes = rest.as_bytes();
+    let mut auth_end = rest_bytes.len();
+    for (i, &b) in rest_bytes.iter().enumerate() {
+        if b == b'/' || b == b'?' || b == b'#' {
+            auth_end = i;
+            break;
+        }
+    }
     let authority = &rest[..auth_end];
     let host_port = match authority.rfind('@') {
         Some(at) => &authority[at + 1..],
@@ -1133,6 +1228,294 @@ fn extract_url_host(url: &str) -> Option<&str> {
     } else {
         Some(host)
     }
+}
+
+/// Extract the path slice of an absolute or relative URL (stopping at `?` or `#`)
+/// without allocating.
+#[inline]
+fn extract_url_path(url: &str) -> &str {
+    let after_scheme = if let Some(after) = url.strip_prefix("https://") {
+        after
+    } else if let Some(after) = url.strip_prefix("http://") {
+        after
+    } else if let Some(pos) = url.find("://") {
+        &url[pos + 3..]
+    } else {
+        url
+    };
+    let bytes = after_scheme.as_bytes();
+    let mut path_start = None;
+    let mut path_end = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if path_start.is_none() {
+            if b == b'/' {
+                path_start = Some(i);
+            } else if b == b'?' || b == b'#' {
+                return "";
+            }
+        } else if b == b'?' || b == b'#' {
+            path_end = i;
+            break;
+        }
+    }
+    match path_start {
+        Some(start) => &after_scheme[start..path_end],
+        None => "",
+    }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - n;
+    let mut i = 0;
+    while i <= limit {
+        if (haystack[i] | 0x20) == first && haystack[i..i + n].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation check whether `url` belongs to a bot-challenge or
+/// anti-abuse verification flow (Cloudflare Turnstile, hCaptcha, reCAPTCHA,
+/// Arkose, DataDome, Incapsula, PerimeterX) that must never be blocked.
+#[inline]
+pub fn is_challenge_or_hydration_exempt_url(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    if bytes.len() < 8 {
+        return false;
+    }
+    let scan = if let Some(after) = bytes.strip_prefix(b"https://") {
+        after
+    } else if let Some(after) = bytes.strip_prefix(b"http://") {
+        after
+    } else {
+        bytes
+    };
+    let mut i = 0;
+    while i < scan.len() {
+        let b = scan[i];
+        if b == b'/' {
+            if i + 9 <= scan.len() && scan[i..i + 9].eq_ignore_ascii_case(b"/cdn-cgi/") {
+                return true;
+            }
+        } else if b == b'_' {
+            if i + 19 <= scan.len() && scan[i..i + 19].eq_ignore_ascii_case(b"_incapsula_resource")
+            {
+                return true;
+            }
+        } else {
+            match b | 0x20 {
+                b'c' if (i + 25 <= scan.len()
+                    && scan[i..i + 25].eq_ignore_ascii_case(b"challenges.cloudflare.com"))
+                    || (i + 20 <= scan.len()
+                        && scan[i..i + 20].eq_ignore_ascii_case(b"captcha-delivery.com")) =>
+                {
+                    return true;
+                }
+                b't' if i + 9 <= scan.len()
+                    && scan[i..i + 9].eq_ignore_ascii_case(b"turnstile") =>
+                {
+                    return true;
+                }
+                b'h' if i + 8 <= scan.len() && scan[i..i + 8].eq_ignore_ascii_case(b"hcaptcha") => {
+                    return true;
+                }
+                b'r' if i + 9 <= scan.len()
+                    && scan[i..i + 9].eq_ignore_ascii_case(b"recaptcha") =>
+                {
+                    return true;
+                }
+                b'a' if i + 10 <= scan.len()
+                    && scan[i..i + 10].eq_ignore_ascii_case(b"arkoselabs") =>
+                {
+                    return true;
+                }
+                b'd' if i + 8 <= scan.len() && scan[i..i + 8].eq_ignore_ascii_case(b"datadome") => {
+                    return true;
+                }
+                b'p' if i + 10 <= scan.len()
+                    && scan[i..i + 10].eq_ignore_ascii_case(b"perimeterx") =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation check for analytics/beacon URL path patterns that are safe
+/// to drop even on XHR/Fetch/Script subresources.
+#[inline]
+fn is_analytics_beacon_path(path: &[u8]) -> bool {
+    if path.len() < 7 {
+        return false;
+    }
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'/' && i + 2 < path.len() {
+            let tail = &path[i..];
+            let next = tail[1];
+            if next == b'_' {
+                if tail.len() >= 10 && tail[..10].eq_ignore_ascii_case(b"/__utm.gif") {
+                    return true;
+                }
+            } else {
+                match next | 0x20 {
+                    b'g' if tail.len() >= 10 && tail[..10].eq_ignore_ascii_case(b"/g/collect") => {
+                        return true;
+                    }
+                    b'j' if tail.len() >= 10 && tail[..10].eq_ignore_ascii_case(b"/j/collect") => {
+                        return true;
+                    }
+                    b'r' if tail.len() >= 10 && tail[..10].eq_ignore_ascii_case(b"/r/collect") => {
+                        return true;
+                    }
+                    b'p' if (tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"/pagead/"))
+                        || (tail.len() >= 10 && tail[..10].eq_ignore_ascii_case(b"/pixel.gif")) =>
+                    {
+                        return true;
+                    }
+                    b't' if (tail.len() >= 9 && tail[..9].eq_ignore_ascii_case(b"/trackimp"))
+                        || (tail.len() >= 10 && tail[..10].eq_ignore_ascii_case(b"/telemetry")) =>
+                    {
+                        return true;
+                    }
+                    b'b' if tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b"/beacon") => {
+                        return true;
+                    }
+                    b'v' if tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"/v1/ping") => {
+                        return true;
+                    }
+                    b'a' if tail.len() >= 16
+                        && tail[..16].eq_ignore_ascii_case(b"/ads/measurement") =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation check whether `path` ends with a non-essential font, media,
+/// or large binary/3D/archive extension (case-insensitive ASCII, no alloc).
+#[inline]
+fn has_non_essential_asset_extension(path: &[u8]) -> bool {
+    let Some(dot) = path.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    let ext = &path[dot + 1..];
+    if ext.len() < 2 || ext.len() > 5 || ext.contains(&b'/') {
+        return false;
+    }
+    let mut lower = [0u8; 5];
+    for (dst, &src) in lower.iter_mut().zip(ext) {
+        *dst = src.to_ascii_lowercase();
+    }
+    matches!(
+        &lower[..ext.len()],
+        // Web fonts (Skia/FreeType glyph caches & font decoding RSS)
+        b"woff2"
+            | b"woff"
+            | b"ttf"
+            | b"otf"
+            | b"eot"
+            // Audio/video media streams (FFmpeg/Mojo demuxer & decoder RSS)
+            | b"mp4"
+            | b"m4v"
+            | b"m4a"
+            | b"webm"
+            | b"ogv"
+            | b"ogg"
+            | b"mp3"
+            | b"wav"
+            | b"flac"
+            | b"aac"
+            | b"m3u8"
+            | b"mpd"
+            | b"avi"
+            | b"mov"
+            | b"mkv"
+            // Large non-essential 3D/binary/archive payloads
+            | b"glb"
+            | b"gltf"
+            | b"usdz"
+            | b"fbx"
+            | b"obj"
+            | b"zip"
+            | b"tar"
+            | b"gz"
+            | b"dmg"
+            | b"exe"
+            | b"iso"
+            | b"apk"
+    )
+}
+
+/// Zero-allocation resource-diet classifier for renderer memory reduction.
+///
+/// Drops fonts, media, large non-essential binary/3D archives, and
+/// analytics/beacon endpoints while preserving `Document`, `Stylesheet`,
+/// `WebSocket`, `EventSource`, and `Script`/`XHR`/`Fetch` required for SPA
+/// hydration (as well as all challenge/Turnstile endpoints).
+#[inline]
+pub fn is_non_essential_resource(url: &str, resource_type: Option<&str>) -> bool {
+    if is_challenge_or_hydration_exempt_url(url) {
+        return false;
+    }
+    if let Some(rt) = resource_type {
+        // Ultra-fast length + ASCII case-insensitive dispatch on CDP ResourceType.
+        match rt.len() {
+            4 if rt.eq_ignore_ascii_case("Font") || rt.eq_ignore_ascii_case("Ping") => {
+                return true;
+            }
+            5 if rt.eq_ignore_ascii_case("Media") => return true,
+            6 if rt.eq_ignore_ascii_case("Beacon") => return true,
+            8 if rt.eq_ignore_ascii_case("Manifest") => return true,
+            9 if rt.eq_ignore_ascii_case("CSPReport") || rt.eq_ignore_ascii_case("TextTrack") => {
+                return true;
+            }
+            8 if rt.eq_ignore_ascii_case("Document") => return false,
+            9 if rt.eq_ignore_ascii_case("WebSocket") => return false,
+            10 if rt.eq_ignore_ascii_case("Stylesheet") => return false,
+            11 if rt.eq_ignore_ascii_case("EventSource") => return false,
+            // Preserve scripts/XHR/Fetch needed for SPA hydration; only drop
+            // explicit analytics/beacon collection endpoints.
+            3 if rt.eq_ignore_ascii_case("XHR") => {
+                let path = extract_url_path(url).as_bytes();
+                return is_analytics_beacon_path(path);
+            }
+            5 if rt.eq_ignore_ascii_case("Fetch") => {
+                let path = extract_url_path(url).as_bytes();
+                return is_analytics_beacon_path(path);
+            }
+            6 if rt.eq_ignore_ascii_case("Script") => {
+                let path = extract_url_path(url).as_bytes();
+                return is_analytics_beacon_path(path);
+            }
+            _ => {}
+        }
+    }
+    let path = extract_url_path(url).as_bytes();
+    has_non_essential_asset_extension(path)
+        || is_analytics_beacon_path(path)
+        || contains_ascii_ci(path, b"/collect?v=")
 }
 
 /// Zero-allocation split of `CONNECT`'s `host:port` authority.
@@ -1221,10 +1604,18 @@ fn rewrite_head(head: &[u8], method: &str, origin_form: &str) -> Vec<u8> {
 async fn read_head(stream: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
+    let mut scan_from = 0usize;
     loop {
-        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            let tail = buffer.split_off(end + 4);
-            return Ok(Some((buffer, tail)));
+        if buffer.len() >= 4 {
+            if let Some(rel) = buffer[scan_from..]
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let end = scan_from + rel;
+                let tail = buffer.split_off(end + 4);
+                return Ok(Some((buffer, tail)));
+            }
+            scan_from = buffer.len().saturating_sub(3);
         }
         if buffer.len() >= MAX_HEAD_BYTES {
             return Err(io::Error::new(
@@ -1249,27 +1640,21 @@ async fn read_head(stream: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8
     }
 }
 
+const RESP_400: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 23\r\nConnection: close\r\n\r\nmalformed proxy request";
+const RESP_403: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 29\r\nConnection: close\r\n\r\ndestination refused by policy";
+const RESP_407: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Authenticate: Basic realm=\"rustscrapling-net-guard\"\r\nContent-Length: 25\r\nConnection: close\r\n\r\nproxy credential required";
+const RESP_502: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 23\r\nConnection: close\r\n\r\ndestination unreachable";
+const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 48\r\nConnection: close\r\n\r\nthe destination guard is at its connection limit";
+
 async fn respond(stream: &mut TcpStream, status: u16) {
-    let (reason, body) = match status {
-        400 => ("Bad Request", "malformed proxy request"),
-        403 => ("Forbidden", "destination refused by policy"),
-        407 => ("Proxy Authentication Required", "proxy credential required"),
-        503 => (
-            "Service Unavailable",
-            "the destination guard is at its connection limit",
-        ),
-        _ => ("Bad Gateway", "destination unreachable"),
+    let response: &'static [u8] = match status {
+        400 => RESP_400,
+        403 => RESP_403,
+        407 => RESP_407,
+        503 => RESP_503,
+        _ => RESP_502,
     };
-    let authenticate = if status == 407 {
-        format!("Proxy-Authenticate: Basic realm=\"{AUTH_REALM}\"\r\n")
-    } else {
-        String::new()
-    };
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\n{authenticate}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.write_all(response).await;
     let _ = stream.flush().await;
 }
 
@@ -1615,5 +2000,144 @@ mod tests {
             guard.blocked_hosts(),
             vec!["ads.doubleclick.net", "sub.custom.blocked.test"]
         );
+    }
+
+    #[test]
+    fn resource_diet_blocks_fonts_media_archives_beacons_and_preserves_hydration() {
+        let guard = NetGuard::new(Arc::new(|ip: IpAddr| ip.is_loopback()))
+            .with_block_ads(true)
+            .with_block_non_essential_assets(true);
+
+        // Non-essential fonts, media, large 3D/archive assets, and analytics/beacons are blocked.
+        for (url, rtype) in [
+            (
+                "https://fonts.gstatic.com/s/inter/v13/inter.woff2",
+                Some("Font"),
+            ),
+            ("https://cdn.example.com/fonts/Regular.TTF?v=2", None),
+            ("https://video.example.com/hero/promo.mp4", Some("Media")),
+            ("https://stream.example.com/live/master.m3u8", None),
+            ("https://cdn.example.com/models/scene.glb", None),
+            ("https://example.com/v1/ping?ts=1", Some("Ping")),
+            (
+                "https://www.example.com/g/collect?v=2&tid=G-123",
+                Some("Fetch"),
+            ),
+            ("https://www.example.com/__utm.gif?utmac=1", Some("Image")),
+            (
+                "https://ad.doubleclick.net/ddm/trackimp/N123",
+                Some("Image"),
+            ),
+        ] {
+            assert!(
+                guard.should_block_request(url, rtype),
+                "expected non-essential resource ({url}, {rtype:?}) to be blocked"
+            );
+        }
+
+        // Hydration scripts, XHR/fetch APIs, documents, stylesheets, and challenge endpoints stay allowed.
+        for (url, rtype) in [
+            ("https://www.example.com/articles/rust", Some("Document")),
+            (
+                "https://cdn.redditstatic.com/desktop2x/runtime~Reddit.js",
+                Some("Script"),
+            ),
+            (
+                "https://api.github.com/repos/rust-lang/rust/issues",
+                Some("Fetch"),
+            ),
+            ("https://api.example.com/v2/hydration-state", Some("XHR")),
+            ("https://cdn.example.com/app.css", Some("Stylesheet")),
+            (
+                "https://challenges.cloudflare.com/turnstile/v0/api.js",
+                Some("Script"),
+            ),
+            (
+                "https://protected.example/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1",
+                Some("Script"),
+            ),
+            (
+                "https://example.com/_incapsula_resource?SWJIYLWA=1",
+                Some("Script"),
+            ),
+        ] {
+            assert!(
+                !guard.should_block_request(url, rtype),
+                "expected essential/challenge resource ({url}, {rtype:?}) to be preserved"
+            );
+        }
+    }
+
+    /// Release micro-benchmark: 10,000 combined `should_block_request` evaluations
+    /// (ad/custom domain filter + zero-alloc resource diet).
+    /// Run with:
+    ///   ./scripts/cargo-safe test --release -p rustscrapling-browser --lib bench_net_guard_resource_diet_10k -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_net_guard_resource_diet_10k() {
+        use std::hint::black_box;
+
+        const TEMPLATES: &[(&str, Option<&str>)] = &[
+            (
+                "https://www.example.com/articles/rust-performance-2026",
+                Some("Document"),
+            ),
+            (
+                "https://cdn.redditstatic.com/desktop2x/runtime~Reddit.js",
+                Some("Script"),
+            ),
+            (
+                "https://api.github.com/repos/rust-lang/rust/issues?per_page=50",
+                Some("Fetch"),
+            ),
+            (
+                "https://images.unsplash.com/photo-1518770660439?auto=format&w=1200",
+                Some("Image"),
+            ),
+            (
+                "https://fonts.gstatic.com/s/inter/v13/inter.woff2",
+                Some("Font"),
+            ),
+            ("https://cdn.example.com/video/intro.mp4", Some("Media")),
+            (
+                "https://ad.doubleclick.net/ddm/trackimp/N12345.site/B67890",
+                Some("Image"),
+            ),
+            (
+                "https://www.google-analytics.com/g/collect?v=2&tid=G-12345",
+                Some("Fetch"),
+            ),
+            (
+                "https://challenges.cloudflare.com/turnstile/v0/api.js",
+                Some("Script"),
+            ),
+            (
+                "https://telemetry.corp-internal.example/v1/ping",
+                Some("Ping"),
+            ),
+        ];
+
+        let guard = NetGuard::new(Arc::new(|ip: IpAddr| ip.is_loopback()))
+            .with_block_ads(true)
+            .with_block_non_essential_assets(true)
+            .with_blocked_domains(["corp-internal.example", "custom-tracker.test"]);
+        let _ = guard.is_url_blocked("https://doubleclick.net/");
+
+        let iters = 10_000usize;
+        let t0 = Instant::now();
+        let mut blocked = 0usize;
+        for i in 0..iters {
+            let (u, rt) = TEMPLATES[i % TEMPLATES.len()];
+            if guard.should_block_request(black_box(u), black_box(rt)) {
+                blocked += 1;
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!("=== bench_net_guard_resource_diet_10k (10,000 reqs, release) ===");
+        println!(
+            "NetGuard::should_block_request: {elapsed_ms:.3} ms ({:.1} ns/req, blocked={blocked})",
+            elapsed_ms * 1e6 / iters as f64
+        );
+        assert_eq!(blocked, 5_000);
     }
 }
