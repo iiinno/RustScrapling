@@ -271,6 +271,7 @@ impl Exclusions {
         // cards with buttons, a landing page that is one signup box) has no
         // other body to keep, so nothing is removed there.
         let mut candidates: Vec<(NodeId, String)> = Vec::new();
+        let mut reasons: Vec<&'static str> = Vec::with_capacity(8);
         let mut candidate_chars = 0usize;
         let mut covered_until: Option<usize> = None;
         for (offset, &id) in sub_order.iter().enumerate() {
@@ -346,7 +347,7 @@ impl Exclusions {
             let is_after_prose = last_prose_idx.is_some_and(|last| global_idx > last);
 
             let mut score: i32 = 0;
-            let mut reasons: Vec<&'static str> = Vec::new();
+            reasons.clear();
 
             if bp_flags != 0 {
                 score += 2;
@@ -482,6 +483,7 @@ const BP_DONATION: u8 = 1 << 0;
 const BP_NEWSLETTER: u8 = 1 << 1;
 const BP_RELATED: u8 = 1 << 2;
 const BP_SHARE: u8 = 1 << 3;
+const BP_COOKIE: u8 = 1 << 4;
 
 #[inline]
 fn match_ascii_word_at(bytes: &[u8], i: usize, needle_lower: &[u8]) -> bool {
@@ -492,7 +494,7 @@ fn match_ascii_word_at(bytes: &[u8], i: usize, needle_lower: &[u8]) -> bool {
 }
 
 fn boilerplate_flags(text: &str) -> u8 {
-    const ALL_FLAGS: u8 = BP_DONATION | BP_NEWSLETTER | BP_RELATED | BP_SHARE;
+    const ALL_FLAGS: u8 = BP_DONATION | BP_NEWSLETTER | BP_RELATED | BP_SHARE | BP_COOKIE;
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut flags = 0u8;
@@ -504,11 +506,67 @@ fn boilerplate_flags(text: &str) -> u8 {
         if b < 0x80 {
             if !prev_alnum {
                 match b | 0x20 {
+                    b'a' if flags & BP_COOKIE == 0 => {
+                        if match_ascii_word_at(bytes, i, b"accept all cookies")
+                            || match_ascii_word_at(bytes, i, b"accept cookies")
+                        {
+                            flags |= BP_COOKIE;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                    }
+                    b'c' => {
+                        if flags & BP_COOKIE == 0
+                            && (match_ascii_word_at(bytes, i, b"cookie preferences")
+                                || match_ascii_word_at(bytes, i, b"cookie settings")
+                                || match_ascii_word_at(bytes, i, b"cookie policy"))
+                        {
+                            flags |= BP_COOKIE;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                        if flags & BP_SHARE == 0 && match_ascii_word_at(bytes, i, b"copy link") {
+                            flags |= BP_SHARE;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                        if flags & BP_COOKIE == 0
+                            && (match_ascii_word_at(
+                                bytes,
+                                i,
+                                b"cookie\xe3\x82\x92\xe4\xbd\xbf\xe7\x94\xa8",
+                            ) || match_ascii_word_at(
+                                bytes,
+                                i,
+                                b"cookie\xe3\x81\xae\xe4\xbd\xbf\xe7\x94\xa8",
+                            ) || match_ascii_word_at(
+                                bytes,
+                                i,
+                                b"cookie\xe3\x81\xae\xe8\xa8\xad\xe5\xae\x9a",
+                            ))
+                        {
+                            flags |= BP_COOKIE;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                    }
                     b'd' if flags & BP_DONATION == 0 => {
                         if match_ascii_word_at(bytes, i, b"donate")
                             || match_ascii_word_at(bytes, i, b"donation")
                         {
                             flags |= BP_DONATION;
+                            if flags == ALL_FLAGS {
+                                return flags;
+                            }
+                        }
+                    }
+                    b'm' if flags & BP_COOKIE == 0 => {
+                        if match_ascii_word_at(bytes, i, b"manage cookies") {
+                            flags |= BP_COOKIE;
                             if flags == ALL_FLAGS {
                                 return flags;
                             }
@@ -524,7 +582,11 @@ fn boilerplate_flags(text: &str) -> u8 {
                                 return flags;
                             }
                         }
-                        if flags & BP_SHARE == 0 && match_ascii_word_at(bytes, i, b"share this") {
+                        if flags & BP_SHARE == 0
+                            && (match_ascii_word_at(bytes, i, b"share this")
+                                || match_ascii_word_at(bytes, i, b"share on")
+                                || match_ascii_word_at(bytes, i, b"share via"))
+                        {
                             flags |= BP_SHARE;
                             if flags == ALL_FLAGS {
                                 return flags;
@@ -543,6 +605,22 @@ fn boilerplate_flags(text: &str) -> u8 {
                         && match_ascii_word_at(bytes, i, b"related articles") =>
                     {
                         flags |= BP_RELATED;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    }
+                    b'u' if flags & BP_COOKIE == 0
+                        && match_ascii_word_at(bytes, i, b"uses cookies") =>
+                    {
+                        flags |= BP_COOKIE;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    }
+                    b'w' if flags & BP_COOKIE == 0
+                        && match_ascii_word_at(bytes, i, b"we use cookies") =>
+                    {
+                        flags |= BP_COOKIE;
                         if flags == ALL_FLAGS {
                             return flags;
                         }
@@ -573,6 +651,22 @@ fn boilerplate_flags(text: &str) -> u8 {
                     if flags & BP_NEWSLETTER == 0 && rest.starts_with("ニュースレター".as_bytes())
                     {
                         flags |= BP_NEWSLETTER;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    } else if flags & BP_COOKIE == 0
+                        && (rest.starts_with("クッキーを使用".as_bytes())
+                            || rest.starts_with("クッキーの設定".as_bytes()))
+                    {
+                        flags |= BP_COOKIE;
+                        if flags == ALL_FLAGS {
+                            return flags;
+                        }
+                    } else if flags & BP_SHARE == 0
+                        && (rest.starts_with("この記事をシェア".as_bytes())
+                            || rest.starts_with("リンクをコピー".as_bytes()))
+                    {
+                        flags |= BP_SHARE;
                         if flags == ALL_FLAGS {
                             return flags;
                         }
@@ -619,6 +713,9 @@ fn push_boilerplate_reasons(flags: u8, reasons: &mut Vec<&'static str>) {
     }
     if flags & BP_SHARE != 0 {
         reasons.push("share_prompt");
+    }
+    if flags & BP_COOKIE != 0 {
+        reasons.push("cookie_banner");
     }
 }
 
@@ -681,10 +778,19 @@ fn has_cta_keyword(text: &str) -> bool {
         if b < 0x80 {
             if !prev_alnum {
                 let matched = match b | 0x20 {
+                    b'a' => {
+                        match_ascii_word_at(bytes, i, b"accept")
+                            || match_ascii_word_at(bytes, i, b"accept all")
+                    }
+                    b'c' => {
+                        match_ascii_word_at(bytes, i, b"cookie settings")
+                            || match_ascii_word_at(bytes, i, b"cookie preferences")
+                    }
                     b'd' => {
                         match_ascii_word_at(bytes, i, b"donate")
                             || match_ascii_word_at(bytes, i, b"donation")
                     }
+                    b'm' => match_ascii_word_at(bytes, i, b"manage cookies"),
                     b's' => {
                         match_ascii_word_at(bytes, i, b"subscribe")
                             || match_ascii_word_at(bytes, i, b"sign up")
@@ -693,7 +799,10 @@ fn has_cta_keyword(text: &str) -> bool {
                             || match_ascii_word_at(bytes, i, b"sharer")
                     }
                     b'n' => match_ascii_word_at(bytes, i, b"newsletter"),
-                    b'r' => match_ascii_word_at(bytes, i, b"register"),
+                    b'r' => {
+                        match_ascii_word_at(bytes, i, b"register")
+                            || match_ascii_word_at(bytes, i, b"reject")
+                    }
                     b't' => match_ascii_word_at(bytes, i, b"tweet"),
                     _ => false,
                 };
@@ -707,7 +816,9 @@ fn has_cta_keyword(text: &str) -> bool {
             let rest = &bytes[i..];
             match b {
                 0xE5 => {
-                    if rest.starts_with("寄付".as_bytes()) || rest.starts_with("共有".as_bytes())
+                    if rest.starts_with("寄付".as_bytes())
+                        || rest.starts_with("共有".as_bytes())
+                        || rest.starts_with("同意".as_bytes())
                     {
                         return true;
                     }
@@ -718,6 +829,9 @@ fn has_cta_keyword(text: &str) -> bool {
                     {
                         return true;
                     }
+                }
+                0xE6 if rest.starts_with("拒否".as_bytes()) => {
+                    return true;
                 }
                 0xE7 if rest.starts_with("登録".as_bytes()) => {
                     return true;
@@ -907,36 +1021,104 @@ fn is_chrome_word(token: &[u8], exclude_toc: bool) -> bool {
         (3, b'a') => token.eq_ignore_ascii_case(b"ads"),
         (3, b't') => exclude_toc && token.eq_ignore_ascii_case(b"toc"),
         (4, b's') => token.eq_ignore_ascii_case(b"skip"),
+        (4, b'g') => token.eq_ignore_ascii_case(b"gdpr"),
+        (4, b'c') => token.eq_ignore_ascii_case(b"ccpa"),
         (5, b'm') => token.eq_ignore_ascii_case(b"modal"),
         (6, b'a') => token.eq_ignore_ascii_case(b"adslot"),
         (6, b'c') => token.eq_ignore_ascii_case(b"cookie"),
-        (6, b's') => token.eq_ignore_ascii_case(b"social"),
+        (6, b'n') => token.eq_ignore_ascii_case(b"navbar"),
+        (6, b's') => token.eq_ignore_ascii_case(b"social") || token.eq_ignore_ascii_case(b"subnav"),
+        (6, b't') => token.eq_ignore_ascii_case(b"topbar"),
         (7, b's') => {
-            token.eq_ignore_ascii_case(b"sidebar") || token.eq_ignore_ascii_case(b"sharing")
+            token.eq_ignore_ascii_case(b"sidebar")
+                || token.eq_ignore_ascii_case(b"sharing")
+                || token.eq_ignore_ascii_case(b"sidenav")
         }
         (7, b'p') => {
             token.eq_ignore_ascii_case(b"popover") || token.eq_ignore_ascii_case(b"paywall")
         }
         (7, b't') => token.eq_ignore_ascii_case(b"toolbar"),
-        (7, b'c') => token.eq_ignore_ascii_case(b"comment"),
+        (7, b'c') => {
+            token.eq_ignore_ascii_case(b"comment") || token.eq_ignore_ascii_case(b"consent")
+        }
+        (7, b'm') => token.eq_ignore_ascii_case(b"menubar"),
+        (8, b'a') => token.eq_ignore_ascii_case(b"addtoany"),
+        (8, b'm') => {
+            token.eq_ignore_ascii_case(b"masthead") || token.eq_ignore_ascii_case(b"megamenu")
+        }
+        (8, b'o') => token.eq_ignore_ascii_case(b"onetrust"),
         (8, b'p') => token.eq_ignore_ascii_case(b"promoted"),
         (8, b's') => token.eq_ignore_ascii_case(b"sharebar"),
         (8, b'c') => token.eq_ignore_ascii_case(b"comments"),
         (8, b'v') => token.eq_ignore_ascii_case(b"visually"),
-        (8, b'm') => token.eq_ignore_ascii_case(b"masthead"),
+        (9, b'c') => {
+            token.eq_ignore_ascii_case(b"cookiebar") || token.eq_ignore_ascii_case(b"cookiebot")
+        }
+        (9, b'o') => token.eq_ignore_ascii_case(b"offcanvas"),
         (9, b's') => {
-            token.eq_ignore_ascii_case(b"sponsored") || token.eq_ignore_ascii_case(b"subscribe")
+            token.eq_ignore_ascii_case(b"sponsored")
+                || token.eq_ignore_ascii_case(b"subscribe")
+                || token.eq_ignore_ascii_case(b"sharethis")
+                || token.eq_ignore_ascii_case(b"socialbar")
+                || token.eq_ignore_ascii_case(b"stickynav")
         }
         (10, b'n') => {
             token.eq_ignore_ascii_case(b"navigation") || token.eq_ignore_ascii_case(b"newsletter")
         }
         (10, b'b') => token.eq_ignore_ascii_case(b"breadcrumb"),
         (10, b'p') => token.eq_ignore_ascii_case(b"pagination"),
+        (10, b's') => token.eq_ignore_ascii_case(b"sharelinks"),
         (11, b'a') => token.eq_ignore_ascii_case(b"advertising"),
         (11, b'b') => token.eq_ignore_ascii_case(b"breadcrumbs"),
-        (12, b's') => token.eq_ignore_ascii_case(b"subscription"),
+        (11, b's') => {
+            token.eq_ignore_ascii_case(b"sharewidget") || token.eq_ignore_ascii_case(b"socialshare")
+        }
+        (12, b'c') => {
+            token.eq_ignore_ascii_case(b"cookiebanner")
+                || token.eq_ignore_ascii_case(b"cookienotice")
+        }
+        (12, b's') => {
+            token.eq_ignore_ascii_case(b"subscription")
+                || token.eq_ignore_ascii_case(b"sharebuttons")
+        }
         (13, b'a') => token.eq_ignore_ascii_case(b"advertisement"),
         (15, b'r') => token.eq_ignore_ascii_case(b"recommendations"),
+        _ => false,
+    }
+}
+
+/// Check compound hyphen/underscore chrome pairs (e.g. `sticky-nav`, `share-widget`,
+/// `right-rail`, `privacy-banner`) without risking false positives on single words
+/// like `share` ("market-share") or `rail` ("railway").
+#[inline]
+fn is_compound_chrome_pair(prev: &[u8], cur: &[u8]) -> bool {
+    if prev.is_empty() || cur.is_empty() {
+        return false;
+    }
+    match (prev.len(), prev[0] | 0x20) {
+        (5, b's') if prev.eq_ignore_ascii_case(b"share") => {
+            cur.eq_ignore_ascii_case(b"widget")
+                || cur.eq_ignore_ascii_case(b"buttons")
+                || cur.eq_ignore_ascii_case(b"button")
+                || cur.eq_ignore_ascii_case(b"links")
+                || cur.eq_ignore_ascii_case(b"bar")
+                || cur.eq_ignore_ascii_case(b"box")
+                || cur.eq_ignore_ascii_case(b"tools")
+        }
+        (6, b's') if prev.eq_ignore_ascii_case(b"sticky") => {
+            cur.eq_ignore_ascii_case(b"nav")
+                || cur.eq_ignore_ascii_case(b"header")
+                || cur.eq_ignore_ascii_case(b"bar")
+                || cur.eq_ignore_ascii_case(b"footer")
+        }
+        (7, b'p') if prev.eq_ignore_ascii_case(b"privacy") => {
+            cur.eq_ignore_ascii_case(b"banner")
+                || cur.eq_ignore_ascii_case(b"notice")
+                || cur.eq_ignore_ascii_case(b"modal")
+        }
+        (5, b'r') if prev.eq_ignore_ascii_case(b"right") => cur.eq_ignore_ascii_case(b"rail"),
+        (4, b'l') if prev.eq_ignore_ascii_case(b"left") => cur.eq_ignore_ascii_case(b"rail"),
+        (4, b'p') if prev.eq_ignore_ascii_case(b"post") => cur.eq_ignore_ascii_case(b"share"),
         _ => false,
     }
 }
@@ -944,6 +1126,7 @@ fn is_chrome_word(token: &[u8], exclude_toc: bool) -> bool {
 fn has_chrome_word(value: &str, exclude_toc: bool) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0;
+    let mut prev_tok: &[u8] = &[];
     while i < bytes.len() {
         while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
             i += 1;
@@ -955,9 +1138,11 @@ fn has_chrome_word(value: &str, exclude_toc: bool) -> bool {
         while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
             i += 1;
         }
-        if is_chrome_word(&bytes[start..i], exclude_toc) {
+        let tok = &bytes[start..i];
+        if is_chrome_word(tok, exclude_toc) || is_compound_chrome_pair(prev_tok, tok) {
             return true;
         }
+        prev_tok = tok;
     }
     false
 }
@@ -1014,13 +1199,104 @@ pub(crate) enum TextFrame {
     Space,
 }
 
+/// Returns the UTF-8 byte length of a Unicode `White_Space` character starting
+/// at `bytes[i]`, or `0` if `bytes[i]` does not start a whitespace character.
+///
+/// Covers the complete Unicode `White_Space` property at raw byte speed without
+/// UTF-8 decoding non-whitespace multibyte sequences (such as CJK text).
+#[inline(always)]
+fn unicode_ws_len_at(bytes: &[u8], i: usize) -> usize {
+    let b = bytes[i];
+    if b < 0x80 {
+        return usize::from(b == b' ' || (0x09..=0x0d).contains(&b));
+    }
+    match b {
+        0xC2 => usize::from(bytes.get(i + 1).is_some_and(|&b1| b1 == 0xA0 || b1 == 0x85)) * 2,
+        0xE1 => usize::from(bytes.get(i + 1..i + 3) == Some(&[0x9A, 0x80])) * 3,
+        0xE2 => {
+            if let Some(&[b1, b2]) = bytes.get(i + 1..i + 3) {
+                if (b1 == 0x80 && ((0x80..=0x8A).contains(&b2) || matches!(b2, 0xA8 | 0xA9 | 0xAF)))
+                    || (b1 == 0x81 && b2 == 0x9F)
+                {
+                    return 3;
+                }
+            }
+            0
+        }
+        0xE3 => usize::from(bytes.get(i + 1..i + 3) == Some(&[0x80, 0x80])) * 3,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn ends_with_unicode_ws(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len == 0 {
+        return false;
+    }
+    let last = bytes[len - 1];
+    if last < 0x80 {
+        return last == b' ' || (0x09..=0x0d).contains(&last);
+    }
+    if len >= 2 && bytes[len - 2] == 0xC2 && (last == 0xA0 || last == 0x85) {
+        return true;
+    }
+    if len >= 3 {
+        let lead = bytes[len - 3];
+        if matches!(lead, 0xE1..=0xE3) {
+            return unicode_ws_len_at(bytes, len - 3) == 3;
+        }
+    }
+    false
+}
+
+/// Fast byte-level check matching `s.chars().any(|c| !c.is_whitespace())`.
+#[inline]
+fn has_non_unicode_ws(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ws = unicode_ws_len_at(bytes, i);
+        if ws == 0 {
+            return true;
+        }
+        i += ws;
+    }
+    false
+}
+
 #[inline]
 fn push_normalized_ws(chunk: &str, out: &mut String) {
-    for word in chunk.split_whitespace() {
+    let bytes = chunk.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        while i < len {
+            let ws = unicode_ws_len_at(bytes, i);
+            if ws == 0 {
+                break;
+            }
+            i += ws;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        while i < len {
+            let ws = unicode_ws_len_at(bytes, i);
+            if ws != 0 {
+                if bytes[i] == b' ' && i + 1 < len && unicode_ws_len_at(bytes, i + 1) == 0 {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            i += 1;
+        }
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(word);
+        out.push_str(&chunk[start..i]);
     }
 }
 
@@ -1049,69 +1325,53 @@ pub(crate) fn visible_text_into(
                 let node = dom.node(cur);
                 if node.kind == NodeKind::Text {
                     let s = node.data.as_str();
-                    if s.is_ascii() {
-                        let bytes = s.as_bytes();
-                        if bytes.is_empty() {
-                            continue;
-                        }
-                        let starts_ws = bytes[0].is_ascii_whitespace();
-                        let ends_ws = bytes[bytes.len() - 1].is_ascii_whitespace();
-                        if starts_ws && !out.is_empty() {
-                            need_space = true;
-                        }
-                        let mut i = 0;
-                        let mut pushed_any = false;
-                        while i < bytes.len() {
-                            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                                i += 1;
-                            }
-                            if i >= bytes.len() {
+                    let bytes = s.as_bytes();
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let starts_ws = unicode_ws_len_at(bytes, 0) != 0;
+                    let ends_ws = ends_with_unicode_ws(bytes);
+                    if starts_ws && !out.is_empty() {
+                        need_space = true;
+                    }
+                    let len = bytes.len();
+                    let mut i = 0;
+                    let mut pushed_any = false;
+                    while i < len {
+                        while i < len {
+                            let ws = unicode_ws_len_at(bytes, i);
+                            if ws == 0 {
                                 break;
                             }
-                            let start = i;
-                            while i < bytes.len() {
-                                let b = bytes[i];
-                                if b.is_ascii_whitespace() {
-                                    if b == b' '
-                                        && i + 1 < bytes.len()
-                                        && !bytes[i + 1].is_ascii_whitespace()
-                                    {
-                                        i += 2;
-                                        continue;
-                                    }
-                                    break;
+                            i += ws;
+                        }
+                        if i >= len {
+                            break;
+                        }
+                        let start = i;
+                        while i < len {
+                            let ws = unicode_ws_len_at(bytes, i);
+                            if ws != 0 {
+                                if bytes[i] == b' '
+                                    && i + 1 < len
+                                    && unicode_ws_len_at(bytes, i + 1) == 0
+                                {
+                                    i += 2;
+                                    continue;
                                 }
-                                i += 1;
+                                break;
                             }
-                            if need_space || pushed_any {
-                                out.push(' ');
-                            }
-                            out.push_str(&s[start..i]);
-                            need_space = false;
-                            pushed_any = true;
+                            i += 1;
                         }
-                        if ends_ws && !out.is_empty() {
-                            need_space = true;
+                        if need_space || pushed_any {
+                            out.push(' ');
                         }
-                    } else {
-                        let mut chars = s.chars();
-                        let starts_ws = chars.next().is_some_and(char::is_whitespace);
-                        let ends_ws = s.chars().next_back().is_some_and(char::is_whitespace);
-                        if starts_ws && !out.is_empty() {
-                            need_space = true;
-                        }
-                        let mut pushed_any = false;
-                        for word in s.split_whitespace() {
-                            if need_space || pushed_any {
-                                out.push(' ');
-                            }
-                            out.push_str(word);
-                            need_space = false;
-                            pushed_any = true;
-                        }
-                        if ends_ws && !out.is_empty() {
-                            need_space = true;
-                        }
+                        out.push_str(&s[start..i]);
+                        need_space = false;
+                        pushed_any = true;
+                    }
+                    if ends_ws && !out.is_empty() {
+                        need_space = true;
                     }
                     continue;
                 }
@@ -1160,60 +1420,41 @@ fn push_plain_segment(
     need_space: &mut bool,
     track_edge_ws: bool,
 ) {
-    if seg.is_ascii() {
-        let bytes = seg.as_bytes();
-        if bytes.is_empty() {
-            return;
-        }
-        let starts_ws = track_edge_ws && bytes[0].is_ascii_whitespace();
-        let ends_ws = track_edge_ws && bytes[bytes.len() - 1].is_ascii_whitespace();
-        if starts_ws && !out.is_empty() && !*need_newline {
-            *need_space = true;
-        }
-        let mut i = 0;
-        let mut pushed_any = false;
-        while i < bytes.len() {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let start = i;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b.is_ascii_whitespace() {
-                    if b == b' ' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
-                        i += 2;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            if *need_newline {
-                out.push('\n');
-                *need_newline = false;
-            } else if *need_space || pushed_any {
-                out.push(' ');
-                *need_space = false;
-            }
-            out.push_str(&seg[start..i]);
-            pushed_any = true;
-        }
-        if (ends_ws && !out.is_empty() && !*need_newline) || (!track_edge_ws && pushed_any) {
-            *need_space = true;
-        }
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
         return;
     }
-
-    let starts_ws = track_edge_ws && seg.chars().next().is_some_and(char::is_whitespace);
-    let ends_ws = track_edge_ws && seg.chars().next_back().is_some_and(char::is_whitespace);
+    let starts_ws = track_edge_ws && unicode_ws_len_at(bytes, 0) != 0;
+    let ends_ws = track_edge_ws && ends_with_unicode_ws(bytes);
     if starts_ws && !out.is_empty() && !*need_newline {
         *need_space = true;
     }
+    let mut i = 0;
     let mut pushed_any = false;
-    for word in seg.split_whitespace() {
+    while i < len {
+        while i < len {
+            let ws = unicode_ws_len_at(bytes, i);
+            if ws == 0 {
+                break;
+            }
+            i += ws;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        while i < len {
+            let ws = unicode_ws_len_at(bytes, i);
+            if ws != 0 {
+                if bytes[i] == b' ' && i + 1 < len && unicode_ws_len_at(bytes, i + 1) == 0 {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            i += 1;
+        }
         if *need_newline {
             out.push('\n');
             *need_newline = false;
@@ -1221,7 +1462,7 @@ fn push_plain_segment(
             out.push(' ');
             *need_space = false;
         }
-        out.push_str(word);
+        out.push_str(&seg[start..i]);
         pushed_any = true;
     }
     if (ends_ws && !out.is_empty() && !*need_newline) || (!track_edge_ws && pushed_any) {
@@ -1318,22 +1559,66 @@ pub(crate) fn plain_text_with_capacity(
     out
 }
 
+const ESCAPE_HTML_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'&' as usize] = 1;
+    t[b'<' as usize] = 2;
+    t[b'>' as usize] = 3;
+    t[b'"' as usize] = 4;
+    t[b'\'' as usize] = 5;
+    t
+};
+
+#[inline(always)]
+fn swar_has_zero(v: u64) -> bool {
+    v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080 != 0
+}
+
+#[inline(always)]
+fn swar_has_html_escape(w: u64) -> bool {
+    swar_has_zero(w ^ 0x2626_2626_2626_2626) // '&'
+        | swar_has_zero(w ^ 0x3C3C_3C3C_3C3C_3C3C) // '<'
+        | swar_has_zero(w ^ 0x3E3E_3E3E_3E3E_3E3E) // '>'
+        | swar_has_zero(w ^ 0x2222_2222_2222_2222) // '"'
+        | swar_has_zero(w ^ 0x2727_2727_2727_2727) // '\''
+}
+
 fn push_escaped_html(text: &str, out: &mut String) {
-    let mut last = 0;
-    for (i, b) in text.bytes().enumerate() {
-        let esc = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#39;",
-            _ => continue,
-        };
-        out.push_str(&text[last..i]);
-        out.push_str(esc);
-        last = i + 1;
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if swar_has_html_escape(w) {
+                break;
+            }
+            i += 8;
+        }
+        let end = (i + 8).min(len);
+        while i < end {
+            let kind = ESCAPE_HTML_LUT[bytes[i] as usize];
+            if kind != 0 {
+                if last < i {
+                    out.push_str(&text[last..i]);
+                }
+                let esc = match kind {
+                    1 => "&amp;",
+                    2 => "&lt;",
+                    3 => "&gt;",
+                    4 => "&quot;",
+                    _ => "&#39;",
+                };
+                out.push_str(esc);
+                last = i + 1;
+            }
+            i += 1;
+        }
     }
-    out.push_str(&text[last..]);
+    if last < len {
+        out.push_str(&text[last..]);
+    }
 }
 
 #[inline]
@@ -1588,14 +1873,51 @@ fn is_clean_root_relative_ascii(raw: &str) -> bool {
     true
 }
 
-fn safe_url_with_base<'a>(raw: &'a str, base: Option<&ParsedBaseUrl>) -> Option<Cow<'a, str>> {
+/// Zero-allocation resolved URL representation for clean absolute and
+/// clean root-relative URLs (avoiding per-link `String` allocations).
+enum SafeUrl<'a> {
+    Borrowed(&'a str),
+    OriginRelative(&'a str, &'a str),
+    Owned(String),
+}
+
+impl SafeUrl<'_> {
+    #[inline]
+    fn push_into(&self, out: &mut String) {
+        match self {
+            Self::Borrowed(s) => out.push_str(s),
+            Self::OriginRelative(origin, path) => {
+                out.push_str(origin);
+                out.push_str(path);
+            }
+            Self::Owned(s) => out.push_str(s),
+        }
+    }
+
+    #[inline]
+    fn push_escaped_html_into(&self, out: &mut String) {
+        match self {
+            Self::Borrowed(s) => push_escaped_html(s, out),
+            Self::OriginRelative(origin, path) => {
+                push_escaped_html(origin, out);
+                push_escaped_html(path, out);
+            }
+            Self::Owned(s) => push_escaped_html(s, out),
+        }
+    }
+}
+
+fn safe_url_ref_with_base<'a>(
+    raw: &'a str,
+    base: Option<&'a ParsedBaseUrl>,
+) -> Option<SafeUrl<'a>> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
     // Zero-alloc fast path for clean canonical `http(s)://host/path` ASCII URLs.
     if is_clean_absolute_http_ascii(raw) {
-        return Some(Cow::Borrowed(raw));
+        return Some(SafeUrl::Borrowed(raw));
     }
     // Browsers normalize backslashes into separators for special schemes.
     // Do not let a seemingly relative URL turn into an authority-bearing URL.
@@ -1615,7 +1937,7 @@ fn safe_url_with_base<'a>(raw: &'a str, base: Option<&ParsedBaseUrl>) -> Option<
             return (matches!(parsed.scheme(), "http" | "https")
                 && parsed.username().is_empty()
                 && parsed.password().is_none())
-            .then(|| Cow::Owned(parsed.to_string()));
+            .then(|| SafeUrl::Owned(parsed.to_string()));
         }
     }
     // A protocol-relative reference is an absolute authority URL in a browser.
@@ -1636,11 +1958,7 @@ fn safe_url_with_base<'a>(raw: &'a str, base: Option<&ParsedBaseUrl>) -> Option<
     }
     if let Some(base) = base {
         if is_clean_root_relative_ascii(raw) {
-            let origin = base.origin_prefix();
-            let mut out = String::with_capacity(origin.len() + raw.len());
-            out.push_str(origin);
-            out.push_str(raw);
-            return Some(Cow::Owned(out));
+            return Some(SafeUrl::OriginRelative(base.origin_prefix(), raw));
         }
         return base
             .url
@@ -1651,9 +1969,22 @@ fn safe_url_with_base<'a>(raw: &'a str, base: Option<&ParsedBaseUrl>) -> Option<
                     && u.username().is_empty()
                     && u.password().is_none()
             })
-            .map(|u| Cow::Owned(u.to_string()));
+            .map(|u| SafeUrl::Owned(u.to_string()));
     }
-    Some(Cow::Borrowed(raw))
+    Some(SafeUrl::Borrowed(raw))
+}
+
+fn safe_url_with_base<'a>(raw: &'a str, base: Option<&'a ParsedBaseUrl>) -> Option<Cow<'a, str>> {
+    match safe_url_ref_with_base(raw, base)? {
+        SafeUrl::Borrowed(s) => Some(Cow::Borrowed(s)),
+        SafeUrl::OriginRelative(origin, path) => {
+            let mut out = String::with_capacity(origin.len() + path.len());
+            out.push_str(origin);
+            out.push_str(path);
+            Some(Cow::Owned(out))
+        }
+        SafeUrl::Owned(s) => Some(Cow::Owned(s)),
+    }
 }
 
 #[inline]
@@ -1740,6 +2071,7 @@ fn is_badge_only_link(
     excluded: &Exclusions,
     id: NodeId,
     base_url: Option<&ParsedBaseUrl>,
+    stack: &mut Vec<NodeId>,
 ) -> bool {
     let children = dom.children(id);
     if children.len() == 1 {
@@ -1755,7 +2087,8 @@ fn is_badge_only_link(
         }
     }
     let mut saw_badge_img = false;
-    let mut stack: Vec<NodeId> = children.iter().rev().copied().collect();
+    stack.clear();
+    stack.extend(children.iter().rev().copied());
     while let Some(child) = stack.pop() {
         if excluded.contains(child) {
             continue;
@@ -1763,7 +2096,7 @@ fn is_badge_only_link(
         let node = dom.node(child);
         match node.kind {
             NodeKind::Text => {
-                if node.data.chars().any(|c| !c.is_whitespace()) {
+                if has_non_unicode_ws(&node.data) {
                     return false;
                 }
             }
@@ -1788,7 +2121,13 @@ fn is_badge_only_link(
 /// True when an `<a>` element is a decorative permalink/anchor glyph
 /// (e.g. RFC `[¶](#section-...)`, docs.rs `[§](#about)`, Wikipedia `[↑](#cite_ref-...)`)
 /// whose href points to an in-page fragment (`#...`).
-fn is_permalink_anchor_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> bool {
+fn is_permalink_anchor_link(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    text: &mut String,
+    stack: &mut Vec<NodeId>,
+) -> bool {
     let Some(href) = dom.attr(id, "href") else {
         return false;
     };
@@ -1807,8 +2146,9 @@ fn is_permalink_anchor_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> boo
             }
         }
     }
-    let mut text = String::new();
-    let mut stack: Vec<NodeId> = children.iter().rev().copied().collect();
+    text.clear();
+    stack.clear();
+    stack.extend(children.iter().rev().copied());
     while let Some(child) = stack.pop() {
         if excluded.contains(child) {
             continue;
@@ -2031,6 +2371,8 @@ pub(crate) fn sanitized_html_with_base(
     let mut output = String::with_capacity(4096.max(dom.nodes.len() * 16));
     let mut pre_buf = String::new();
     let mut pre_stack = Vec::new();
+    let mut link_stack = Vec::new();
+    let mut link_text = String::new();
     enum Frame<'a> {
         Enter(NodeId, usize),
         Close(&'a str),
@@ -2083,10 +2425,12 @@ pub(crate) fn sanitized_html_with_base(
                 if tag == "img" && is_badge_or_tracking_img(dom, cur, base_url) {
                     continue;
                 }
-                if tag == "a" && is_badge_only_link(dom, excluded, cur, base_url) {
+                if tag == "a" && is_badge_only_link(dom, excluded, cur, base_url, &mut link_stack) {
                     continue;
                 }
-                if tag == "a" && is_permalink_anchor_link(dom, excluded, cur) {
+                if tag == "a"
+                    && is_permalink_anchor_link(dom, excluded, cur, &mut link_text, &mut link_stack)
+                {
                     continue;
                 }
                 let allowed = matches!(
@@ -2154,19 +2498,24 @@ pub(crate) fn sanitized_html_with_base(
                     output.push('<');
                     output.push_str(tag);
                     for (name, value) in &node.attrs {
-                        let safe_value: Option<Cow<'_, str>> = match (tag, name.as_ref()) {
-                            ("a", "href") | ("img", "src") => safe_url_with_base(value, base_url),
-                            ("img", "alt") | (_, "title") | (_, "lang") => {
-                                Some(Cow::Borrowed(value.as_str()))
+                        match (tag, name.as_ref()) {
+                            ("a", "href") | ("img", "src") => {
+                                if let Some(url) = safe_url_ref_with_base(value, base_url) {
+                                    output.push(' ');
+                                    output.push_str(name);
+                                    output.push_str("=\"");
+                                    url.push_escaped_html_into(&mut output);
+                                    output.push('"');
+                                }
                             }
-                            _ => None,
-                        };
-                        if let Some(value) = safe_value {
-                            output.push(' ');
-                            output.push_str(name);
-                            output.push_str("=\"");
-                            push_escaped_html(&value, &mut output);
-                            output.push('"');
+                            ("img", "alt") | (_, "title") | (_, "lang") => {
+                                output.push(' ');
+                                output.push_str(name);
+                                output.push_str("=\"");
+                                push_escaped_html(value.as_str(), &mut output);
+                                output.push('"');
+                            }
+                            _ => {}
                         }
                     }
                     output.push('>');
@@ -2208,6 +2557,10 @@ pub(crate) fn dom_to_markdown_with_base(
         emitted_header_sep: bool,
         row_cols: usize,
         row_is_th_only: bool,
+        table_start: usize,
+        has_non_empty_cell: bool,
+        row_start: usize,
+        row_had_content: bool,
     }
 
     struct MdWriter {
@@ -2266,66 +2619,47 @@ pub(crate) fn dom_to_markdown_with_base(
                 self.out.push_str(raw);
                 return;
             }
-            if raw.is_ascii() {
-                let bytes = raw.as_bytes();
-                if bytes.is_empty() {
-                    return;
-                }
-                let starts_ws = bytes[0].is_ascii_whitespace();
-                let ends_ws = bytes[bytes.len() - 1].is_ascii_whitespace();
-                if starts_ws && self.pending_newlines == 0 && !self.out.is_empty() {
-                    self.pending_space = true;
-                }
-                let mut i = 0;
-                let mut wrote_any = false;
-                while i < bytes.len() {
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    if i >= bytes.len() {
-                        break;
-                    }
-                    let start = i;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        if b.is_ascii_whitespace() {
-                            if b == b' '
-                                && i + 1 < bytes.len()
-                                && !bytes[i + 1].is_ascii_whitespace()
-                            {
-                                i += 2;
-                                continue;
-                            }
-                            break;
-                        }
-                        i += 1;
-                    }
-                    if !wrote_any {
-                        self.flush_breaks();
-                    } else {
-                        self.out.push(' ');
-                    }
-                    self.out.push_str(&raw[start..i]);
-                    wrote_any = true;
-                }
-                if ends_ws && self.pending_newlines == 0 && !self.out.is_empty() {
-                    self.pending_space = true;
-                }
+            let bytes = raw.as_bytes();
+            let len = bytes.len();
+            if len == 0 {
                 return;
             }
-            let starts_ws = raw.chars().next().is_some_and(char::is_whitespace);
-            let ends_ws = raw.chars().next_back().is_some_and(char::is_whitespace);
+            let starts_ws = unicode_ws_len_at(bytes, 0) != 0;
+            let ends_ws = ends_with_unicode_ws(bytes);
             if starts_ws && self.pending_newlines == 0 && !self.out.is_empty() {
                 self.pending_space = true;
             }
+            let mut i = 0;
             let mut wrote_any = false;
-            for word in raw.split_whitespace() {
+            while i < len {
+                while i < len {
+                    let ws = unicode_ws_len_at(bytes, i);
+                    if ws == 0 {
+                        break;
+                    }
+                    i += ws;
+                }
+                if i >= len {
+                    break;
+                }
+                let start = i;
+                while i < len {
+                    let ws = unicode_ws_len_at(bytes, i);
+                    if ws != 0 {
+                        if bytes[i] == b' ' && i + 1 < len && unicode_ws_len_at(bytes, i + 1) == 0 {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
                 if !wrote_any {
                     self.flush_breaks();
                 } else {
                     self.out.push(' ');
                 }
-                self.out.push_str(word);
+                self.out.push_str(&raw[start..i]);
                 wrote_any = true;
             }
             if ends_ws && self.pending_newlines == 0 && !self.out.is_empty() {
@@ -2340,7 +2674,7 @@ pub(crate) fn dom_to_markdown_with_base(
         CloseHeading,
         CloseWrap(&'static str, usize, usize), // (close_marker, start_len_before_open, open_len)
         CloseCode(usize, usize),
-        CloseLink(Option<Cow<'a, str>>, Option<&'a str>, usize, usize),
+        CloseLink(Option<SafeUrl<'a>>, Option<&'a str>, usize, usize),
         CloseQ,
         CloseBlockquote,
         CloseList,
@@ -2358,12 +2692,14 @@ pub(crate) fn dom_to_markdown_with_base(
         blockquote_depth: 0,
         inline_depth: 0,
         code_depth: 0,
-        list_stack: Vec::new(),
+        list_stack: Vec::with_capacity(8),
         table: None,
     };
 
     let mut pre_buf = String::new();
     let mut pre_stack = Vec::new();
+    let mut link_stack = Vec::new();
+    let mut link_text = String::new();
     let mut stack = Vec::with_capacity(64);
     stack.push(Frame::Enter(id, 0));
 
@@ -2399,7 +2735,7 @@ pub(crate) fn dom_to_markdown_with_base(
                 } else if let Some(url) = href {
                     w.pending_space = false;
                     w.out.push_str("](");
-                    w.out.push_str(&url);
+                    url.push_into(&mut w.out);
                     if let Some(t) = title {
                         w.out.push_str(" \"");
                         for c in t.chars() {
@@ -2433,8 +2769,19 @@ pub(crate) fn dom_to_markdown_with_base(
                 w.push_block_break(1);
             }
             Frame::CloseTable => {
-                w.table = None;
-                w.push_block_break(2);
+                let had_content = if let Some(t) = w.table.take() {
+                    if !t.has_non_empty_cell {
+                        w.out.truncate(t.table_start);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if had_content {
+                    w.push_block_break(2);
+                }
             }
             Frame::CloseThead => {
                 if let Some(t) = w.table.as_mut() {
@@ -2444,7 +2791,9 @@ pub(crate) fn dom_to_markdown_with_base(
             Frame::CloseTr => {
                 w.inline_depth = w.inline_depth.saturating_sub(1);
                 if let Some(t) = w.table.as_mut() {
-                    if t.row_cols > 0 {
+                    if !t.row_had_content {
+                        w.out.truncate(t.row_start);
+                    } else if t.row_cols > 0 {
                         w.out.push('\n');
                         if !t.emitted_header_sep && (t.in_thead || t.row_is_th_only) {
                             w.out.push('|');
@@ -2461,6 +2810,7 @@ pub(crate) fn dom_to_markdown_with_base(
                     }
                     t.row_cols = 0;
                     t.row_is_th_only = true;
+                    t.row_had_content = false;
                 }
                 w.pending_newlines = 0;
                 w.pending_space = false;
@@ -2487,6 +2837,12 @@ pub(crate) fn dom_to_markdown_with_base(
                         if trimmed_start > 0 {
                             w.out.drain(start_len..start_len + trimmed_start);
                         }
+                    }
+                }
+                if w.out.len() > start_len && has_non_unicode_ws(&w.out[start_len..]) {
+                    if let Some(t) = w.table.as_mut() {
+                        t.row_had_content = true;
+                        t.has_non_empty_cell = true;
                     }
                 }
                 w.out.push_str(" |");
@@ -2547,14 +2903,14 @@ pub(crate) fn dom_to_markdown_with_base(
                     }
                     if let Some(src) = dom
                         .attr(cur, "src")
-                        .and_then(|s| safe_url_with_base(s, base_url))
+                        .and_then(|s| safe_url_ref_with_base(s, base_url))
                     {
                         let alt = dom.attr(cur, "alt").unwrap_or("");
                         w.flush_breaks();
                         w.out.push_str("![");
                         w.out.push_str(alt);
                         w.out.push_str("](");
-                        w.out.push_str(&src);
+                        src.push_into(&mut w.out);
                         if let Some(title) = dom.attr(cur, "title").filter(|t| !t.is_empty()) {
                             w.out.push_str(" \"");
                             w.out.push_str(title);
@@ -2565,8 +2921,14 @@ pub(crate) fn dom_to_markdown_with_base(
                     continue;
                 }
                 if tag == "a" {
-                    if is_badge_only_link(dom, excluded, cur, base_url)
-                        || is_permalink_anchor_link(dom, excluded, cur)
+                    if is_badge_only_link(dom, excluded, cur, base_url, &mut link_stack)
+                        || is_permalink_anchor_link(
+                            dom,
+                            excluded,
+                            cur,
+                            &mut link_text,
+                            &mut link_stack,
+                        )
                     {
                         continue;
                     }
@@ -2578,7 +2940,7 @@ pub(crate) fn dom_to_markdown_with_base(
                     }
                     let safe_href = dom
                         .attr(cur, "href")
-                        .and_then(|h| safe_url_with_base(h, base_url));
+                        .and_then(|h| safe_url_ref_with_base(h, base_url));
                     if let Some(href) = safe_href {
                         w.flush_breaks();
                         let before = w.out.len();
@@ -2716,12 +3078,17 @@ pub(crate) fn dom_to_markdown_with_base(
                         stack.push(Frame::CloseQ);
                     }
                     "table" => {
+                        let table_start = w.out.len();
                         w.push_block_break(2);
                         w.table = Some(TableState {
                             in_thead: false,
                             emitted_header_sep: false,
                             row_cols: 0,
                             row_is_th_only: true,
+                            table_start,
+                            has_non_empty_cell: false,
+                            row_start: table_start,
+                            row_had_content: false,
                         });
                         stack.push(Frame::CloseTable);
                     }
@@ -2732,11 +3099,14 @@ pub(crate) fn dom_to_markdown_with_base(
                         stack.push(Frame::CloseThead);
                     }
                     "tr" => {
+                        let row_start = w.out.len();
                         w.flush_breaks();
                         w.inline_depth += 1;
                         if let Some(t) = w.table.as_mut() {
                             t.row_cols = 0;
                             t.row_is_th_only = true;
+                            t.row_start = row_start;
+                            t.row_had_content = false;
                         }
                         w.out.push('|');
                         stack.push(Frame::CloseTr);
@@ -3156,5 +3526,130 @@ mod markdown_cleanup_tests {
             "visibility: hidden ! important"
         ));
         assert!(!super::inline_style_excludes("display: 朝日 !important"));
+    }
+
+    #[test]
+    fn strips_cookie_banners_sticky_nav_share_widgets_and_empty_wrapper_tables_preserving_signal() {
+        let html = r#"<!doctype html>
+        <html><body>
+          <div class="sticky-nav"><a href="/home">Home</a> <a href="/pricing">Pricing</a> <a href="/docs">Docs</a></div>
+          <div class="cookie-banner">We use cookies to improve your experience. <button>Accept all cookies</button> <button>Manage cookies</button></div>
+          <div class="right-rail">
+            <div class="share-widget"><a href="https://x.com/share">Share on X</a> <a href="https://facebook.com/sharer">Share on Facebook</a></div>
+          </div>
+          <article>
+            <h1>Zero-Allocation HTML to Markdown Pipeline</h1>
+            <div>We use cookies to personalize ads and measure traffic. <a href="/cookies">Cookie preferences</a> <button>Accept all</button></div>
+            <div>当サイトではクッキーを使用しています。利便性向上のため同意をお願いします。<button>すべて同意</button></div>
+            <p>Primary prose explains how buffer-reusing serializers eliminate per-node heap churn while preserving inline citations such as <a href="/docs/rfc-9110">RFC 9110 HTTP Semantics</a> and <a href="https://example.org/spec">the specification</a>.</p>
+            <table>
+              <tbody>
+                <tr><td>   </td><td>&nbsp;</td></tr>
+                <tr><td></td><td></td></tr>
+              </tbody>
+            </table>
+            <table>
+              <thead>
+                <tr><th>Metric</th><th>Before</th><th>After</th></tr>
+              </thead>
+              <tbody>
+                <tr><td></td><td>   </td><td></td></tr>
+                <tr><td>Throughput</td><td>15.5 MB/s</td><td>21.0 MB/s</td></tr>
+                <tr><td>Allocations</td><td>420/doc</td><td>12/doc</td></tr>
+              </tbody>
+            </table>
+            <pre><code class="language-rust">fn fast_escape(s: &amp;str) -&gt; usize {
+    s.len()
+}</code></pre>
+            <p>日本語の本文でも全角スペース　や改行が適切に正規化され、<a href="/jp/guide">日本語ガイド</a>へのリンクが保持されます。</p>
+            <div class="post-share">Share this article: <a href="https://example.com/share">Copy link</a></div>
+          </article>
+        </body></html>"#;
+
+        let page = extract(
+            html,
+            ExtractOptions {
+                page_url: Some("https://docs.example.com/articles/perf"),
+                ..Default::default()
+            },
+        )
+        .expect("extract");
+
+        let md = &page.markdown;
+
+        // Boilerplate and UI chrome must be stripped.
+        assert!(
+            !md.contains("Accept all cookies"),
+            "cookie banner leaked:\n{md}"
+        );
+        assert!(
+            !md.contains("Manage cookies"),
+            "cookie banner leaked:\n{md}"
+        );
+        assert!(
+            !md.contains("We use cookies to personalize ads"),
+            "unmarked EN cookie banner leaked:\n{md}"
+        );
+        assert!(
+            !md.contains("当サイトではクッキーを使用しています"),
+            "unmarked JP cookie banner leaked:\n{md}"
+        );
+        assert!(!md.contains("Share on X"), "share widget leaked:\n{md}");
+        assert!(
+            !md.contains("Share this article"),
+            "post-share widget leaked:\n{md}"
+        );
+        assert!(!md.contains("Pricing"), "sticky nav leaked:\n{md}");
+        assert!(
+            !md.contains("|  |  |"),
+            "empty wrapper table or spacer row leaked:\n{md}"
+        );
+
+        // Primary prose, inline citations, data table, and code block must be preserved cleanly.
+        assert!(
+            md.contains("# Zero-Allocation HTML to Markdown Pipeline"),
+            "missing heading:\n{md}"
+        );
+        assert!(
+            md.contains("[RFC 9110 HTTP Semantics](https://docs.example.com/docs/rfc-9110)"),
+            "root-relative citation link not resolved cleanly:\n{md}"
+        );
+        assert!(
+            md.contains("[the specification](https://example.org/spec)"),
+            "absolute citation link missing:\n{md}"
+        );
+        assert!(
+            md.contains("[日本語ガイド](https://docs.example.com/jp/guide)"),
+            "Japanese citation link missing:\n{md}"
+        );
+        assert!(
+            md.contains("| Metric | Before | After |"),
+            "table header missing:\n{md}"
+        );
+        assert!(
+            md.contains("| Throughput | 15.5 MB/s | 21.0 MB/s |"),
+            "table row missing:\n{md}"
+        );
+        assert!(
+            md.contains("| Allocations | 420/doc | 12/doc |"),
+            "table row missing:\n{md}"
+        );
+        assert!(
+            md.contains("```rust\nfn fast_escape(s: &str) -> usize {"),
+            "code block missing:\n{md}"
+        );
+        assert!(
+            md.contains("日本語の本文でも全角スペース や改行が適切に正規化され"),
+            "fullwidth space normalization failed:\n{md}"
+        );
+
+        // Verify high LLM information density: output markdown is significantly more compact
+        // than raw noisy HTML while retaining 100% of primary signal.
+        assert!(
+            md.len() * 2 < html.len(),
+            "expected high compression / info density (md={} bytes vs html={} bytes)",
+            md.len(),
+            html.len()
+        );
     }
 }

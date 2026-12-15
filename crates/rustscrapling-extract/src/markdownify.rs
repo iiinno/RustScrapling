@@ -321,8 +321,11 @@ impl<'a> Converter<'a> {
     ) -> String {
         let parent_tag = parent.map(|id| self.tag(id));
         let inside = remove_inside(parent_tag);
-        let mut strings: Vec<String> = Vec::with_capacity(items.len());
-        let mut total_len = 0usize;
+        let mut first: Option<String> = None;
+        let mut out = String::new();
+        let mut prev_trail = 0usize;
+        let mut streaming = false;
+
         for (index, item) in items.iter().enumerate() {
             let previous = index.checked_sub(1).and_then(|i| items.get(i));
             let next = items.get(index + 1);
@@ -342,46 +345,66 @@ impl<'a> Converter<'a> {
                     self.process_text(text, previous, next, parent_tag, parent_flags)
                 }
             };
-            if !string.is_empty() {
-                total_len += string.len();
-                strings.push(string);
+            if string.is_empty() {
+                continue;
             }
-        }
-        if strings.is_empty() {
-            return String::new();
-        }
-        if in_pre {
-            if strings.len() == 1 {
-                return strings.into_iter().next().unwrap();
-            }
-            let mut out = String::with_capacity(total_len);
-            for s in strings {
-                out.push_str(&s);
-            }
-            return out;
-        }
-        if strings.len() == 1 {
-            return strings.into_iter().next().unwrap();
-        }
-        let mut out = String::with_capacity(total_len);
-        let mut prev_trail = 0usize;
-        for string in &strings {
-            let (mut lead, content, trail) = extract_newlines(string);
-            if prev_trail > 0 && lead > 0 {
-                lead = 2.min(prev_trail.max(lead));
-            } else if prev_trail > 0 {
-                for _ in 0..prev_trail {
+            if !streaming {
+                if let Some(prev_s) = first.take() {
+                    streaming = true;
+                    out.reserve(prev_s.len() + string.len());
+                    if in_pre {
+                        out.push_str(&prev_s);
+                        out.push_str(&string);
+                    } else {
+                        let (lead0, content0, trail0) = extract_newlines(&prev_s);
+                        for _ in 0..lead0 {
+                            out.push('\n');
+                        }
+                        out.push_str(content0);
+                        prev_trail = trail0;
+
+                        let (mut lead, content, trail) = extract_newlines(&string);
+                        if prev_trail > 0 && lead > 0 {
+                            lead = 2.min(prev_trail.max(lead));
+                        } else if prev_trail > 0 {
+                            for _ in 0..prev_trail {
+                                out.push('\n');
+                            }
+                        }
+                        for _ in 0..lead {
+                            out.push('\n');
+                        }
+                        out.push_str(content);
+                        prev_trail = trail;
+                    }
+                } else {
+                    first = Some(string);
+                }
+            } else if in_pre {
+                out.push_str(&string);
+            } else {
+                let (mut lead, content, trail) = extract_newlines(&string);
+                if prev_trail > 0 && lead > 0 {
+                    lead = 2.min(prev_trail.max(lead));
+                } else if prev_trail > 0 {
+                    for _ in 0..prev_trail {
+                        out.push('\n');
+                    }
+                }
+                for _ in 0..lead {
                     out.push('\n');
                 }
+                out.push_str(content);
+                prev_trail = trail;
             }
-            for _ in 0..lead {
+        }
+        if !streaming {
+            return first.unwrap_or_default();
+        }
+        if !in_pre {
+            for _ in 0..prev_trail {
                 out.push('\n');
             }
-            out.push_str(content);
-            prev_trail = trail;
-        }
-        for _ in 0..prev_trail {
-            out.push('\n');
         }
         out
     }
@@ -398,32 +421,54 @@ impl<'a> Converter<'a> {
         let escape_md = !parent_flags.noformat();
         let mut out = String::with_capacity(text.len() + 8);
         if collapse_ws {
-            let mut chars = text.chars().peekable();
-            while let Some(c) = chars.next() {
-                if matches!(c, '\t' | ' ' | '\r' | '\n') {
-                    let mut has_newline = matches!(c, '\r' | '\n');
-                    while let Some(&nc) = chars.peek() {
-                        if matches!(nc, '\t' | ' ' | '\r' | '\n') {
-                            has_newline |= matches!(nc, '\r' | '\n');
-                            chars.next();
-                        } else {
-                            break;
-                        }
+            let bytes = text.as_bytes();
+            let len = bytes.len();
+            let mut i = 0;
+            while i < len {
+                let b = bytes[i];
+                if matches!(b, b'\t' | b' ' | b'\r' | b'\n') {
+                    let mut has_newline = matches!(b, b'\r' | b'\n');
+                    i += 1;
+                    while i < len && matches!(bytes[i], b'\t' | b' ' | b'\r' | b'\n') {
+                        has_newline |= matches!(bytes[i], b'\r' | b'\n');
+                        i += 1;
                     }
                     out.push(if has_newline { '\n' } else { ' ' });
-                } else if escape_md && (c == '*' || c == '_') {
+                } else if escape_md && (b == b'*' || b == b'_') {
                     out.push('\\');
-                    out.push(c);
+                    out.push(b as char);
+                    i += 1;
                 } else {
-                    out.push(c);
+                    let start = i;
+                    i += 1;
+                    while i < len {
+                        let nb = bytes[i];
+                        if matches!(nb, b'\t' | b' ' | b'\r' | b'\n')
+                            || (escape_md && (nb == b'*' || nb == b'_'))
+                        {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    out.push_str(&text[start..i]);
                 }
             }
         } else if escape_md {
-            for c in text.chars() {
-                if c == '*' || c == '_' {
+            let bytes = text.as_bytes();
+            let len = bytes.len();
+            let mut start = 0;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'*' || b == b'_' {
+                    if start < i {
+                        out.push_str(&text[start..i]);
+                    }
                     out.push('\\');
+                    out.push(b as char);
+                    start = i + 1;
                 }
-                out.push(c);
+            }
+            if start < len {
+                out.push_str(&text[start..]);
             }
         } else {
             out.push_str(text);
@@ -433,22 +478,25 @@ impl<'a> Converter<'a> {
         let trim_start = remove_outside(self.item_tag(previous)) || (inside && previous.is_none());
         let trim_end = remove_outside(self.item_tag(next)) || (inside && next.is_none());
         if trim_start || trim_end {
-            let mut slice = out.as_str();
-            if trim_start {
-                slice = slice.trim_start_matches(WS);
-            }
-            if trim_end {
-                slice = slice.trim_end_matches(py_space);
-            }
-            if slice.len() == out.len() {
+            let lead_trim = if trim_start {
+                out.len() - out.trim_start_matches(WS).len()
+            } else {
+                0
+            };
+            let rest = &out[lead_trim..];
+            let new_len = if trim_end {
+                rest.trim_end_matches(py_space).len()
+            } else {
+                rest.len()
+            };
+            if lead_trim == 0 && new_len == out.len() {
                 return out;
             }
-            if slice.as_ptr() == out.as_ptr() {
-                let new_len = slice.len();
-                out.truncate(new_len);
-                return out;
+            out.truncate(lead_trim + new_len);
+            if lead_trim > 0 {
+                out.drain(..lead_trim);
             }
-            return slice.to_owned();
+            return out;
         }
         out
     }
@@ -899,16 +947,33 @@ impl<'a> Converter<'a> {
         out
     }
 
+    fn tr_cell_stats(&self, id: NodeId) -> (bool, usize) {
+        let mut all_th = true;
+        let mut total_colspan = 0usize;
+        for child in self.element_children_iter(id) {
+            let tag = self.tag(child);
+            if tag == "td" || tag == "th" {
+                if tag != "th" {
+                    all_th = false;
+                }
+                total_colspan += self.colspan(child);
+            }
+            let (child_all_th, child_colspan) = self.tr_cell_stats(child);
+            all_th &= child_all_th;
+            total_colspan += child_colspan;
+        }
+        (all_th, total_colspan)
+    }
+
     fn convert_tr(&self, id: NodeId, text: String) -> String {
-        let mut cells = Vec::new();
-        self.descendant_tags(id, &["td", "th"], &mut cells);
+        let (all_th, full_colspan) = self.tr_cell_stats(id);
         let parent = self.parent(id);
         let parent_tag = parent.map(|p| self.tag(p)).unwrap_or("");
         let is_first_row = match parent {
             Some(parent) => self.element_children_iter(parent).next() == Some(id),
             None => true,
         };
-        let is_headrow = cells.iter().all(|cell| self.tag(*cell) == "th")
+        let is_headrow = all_th
             || (parent_tag == "thead"
                 && parent.is_some_and(|p| self.descendants_named(p, &["tr"]) == 1));
         let grandparent = parent.and_then(|p| self.parent(p));
@@ -916,7 +981,6 @@ impl<'a> Converter<'a> {
             || (is_first_row
                 && parent_tag == "tbody"
                 && grandparent.is_none_or(|g| self.descendants_named(g, &["thead"]) < 1));
-        let full_colspan: usize = cells.iter().map(|cell| self.colspan(*cell)).sum();
         let mut out = String::with_capacity(text.len() + full_colspan * 12 + 8);
         if is_headrow && is_first_row {
             out.push('|');
