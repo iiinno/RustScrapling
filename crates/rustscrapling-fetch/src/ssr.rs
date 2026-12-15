@@ -8,10 +8,13 @@
 
 use crate::content::{effective_text_score, useful_text_threshold};
 use crate::util::{contains_ascii_ci, escape_html, find_ascii_ci, starts_with_ascii_ci};
+use base64::Engine as _;
+use regex::bytes::Regex as BytesRegex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 /// Maximum size of a single `<script>` payload inspected for SSR hydration (4 MiB).
 pub const MAX_SSR_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
@@ -43,6 +46,7 @@ pub enum SsrPayloadKind {
     NuxtData,
     RemixContext,
     SvelteKitData,
+    VitePressData,
     InitialState,
     JsonLd,
 }
@@ -55,6 +59,7 @@ impl SsrPayloadKind {
             Self::NuxtData => "nuxt_data",
             Self::RemixContext => "remix_context",
             Self::SvelteKitData => "sveltekit_data",
+            Self::VitePressData => "vitepress_data",
             Self::InitialState => "initial_state",
             Self::JsonLd => "json_ld",
         }
@@ -66,11 +71,37 @@ impl SsrPayloadKind {
             Self::NextFlight => 5,
             Self::RemixContext => 4,
             Self::SvelteKitData => 4,
+            Self::VitePressData => 4,
             Self::NuxtData => 3,
             Self::InitialState => 2,
             Self::JsonLd => 1,
         }
     }
+}
+
+/// Structured editorial / scholarly article metadata and primary body extracted
+/// directly from `<script type="application/ld+json">` (`Article`, `NewsArticle`,
+/// `ScholarlyArticle`, `BlogPosting`, `TechArticle`) without building a DOM.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonLdArticle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_published: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doi: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citation_links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub article_body: Option<String>,
 }
 
 /// Alternate machine-readable link discovered in the HTML `<head>`
@@ -160,47 +191,37 @@ pub struct SsrHydrationResult {
     pub blocks: usize,
 }
 
-/// Fast zero-allocation single-pass pre-filter checking whether `bytes`
+/// Fast zero-allocation single-pass SIMD pre-filter checking whether `bytes`
 /// contains any known SSR hydration marker (`__NEXT_DATA__`, `__next_f`,
-/// `__NUXT*`, `__remixContext`, `__sveltekit_`, `__INITIAL_STATE__`,
-/// `__PRELOADED_STATE__`, `__APOLLO_STATE__`, `ld+json`).
+/// `__NUXT*`, `__remixContext`, `__sveltekit_`, `data-sveltekit-fetched`,
+/// `__VP_*` / `__VITEPRESS*` / `__VUEPRESS*`, `__DOCUSAURUS*`,
+/// `__INITIAL_STATE__`, `__PRELOADED_STATE__`, `__APOLLO_STATE__`,
+/// `<astro-island`, `ld+json`).
 ///
-/// Anchors on rare delimiter bytes (`_` and `+`) so clean HTML prose skips at
-/// multi-GB/s without scanning common letters.
+/// Backed by a compiled ASCII-only (`(?i-u)`) multi-literal `regex::bytes::Regex`
+/// (Teddy/memmem SIMD) so non-matching HTML skips in tens of microseconds with
+/// zero per-call allocations.
 #[inline]
 pub fn has_ssr_markers(bytes: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'_' || b == b'+') else {
-            break;
-        };
-        let i = pos + rel;
-        let b = bytes[i];
-        if b == b'_' {
-            if bytes.get(i + 1) == Some(&b'_') {
-                let rest = &bytes[i..];
-                if starts_with_ascii_ci(rest, b"__next_data__")
-                    || starts_with_ascii_ci(rest, b"__next_f")
-                    || starts_with_ascii_ci(rest, b"__nuxt")
-                    || starts_with_ascii_ci(rest, b"__remixcontext")
-                    || starts_with_ascii_ci(rest, b"__sveltekit_")
-                    || starts_with_ascii_ci(rest, b"__docusaurus")
-                    || starts_with_ascii_ci(rest, b"__initial_state__")
-                    || starts_with_ascii_ci(rest, b"__preloaded_state__")
-                    || starts_with_ascii_ci(rest, b"__apollo_state__")
-                {
-                    return true;
-                }
-            }
-        } else if i >= 2
-            && i + 5 <= bytes.len()
-            && bytes[i - 2..i + 5].eq_ignore_ascii_case(b"ld+json")
-        {
-            return true;
-        }
-        pos = i + 1;
-    }
-    contains_ascii_ci(bytes, b"<astro-island")
+    static SSR_MARKER_RE: OnceLock<BytesRegex> = OnceLock::new();
+    SSR_MARKER_RE
+        .get_or_init(|| {
+            BytesRegex::new(
+                r"(?i-u)__next_data__|__next_f|__nuxt|__remixcontext|__sveltekit_|__vp_|__vitepress|__vuepress|__docusaurus|__initial_state__|__preloaded_state__|__apollo_state__|ld\+json|<astro-island|data-sveltekit-fetched",
+            )
+            .expect("valid static SSR marker regex")
+        })
+        .is_match(bytes)
+}
+
+/// Fast zero-allocation SIMD pre-filter specifically for Schema.org
+/// `<script type="application/ld+json">` blocks (`ld+json`).
+#[inline]
+pub fn has_json_ld_markers(bytes: &[u8]) -> bool {
+    static JSON_LD_RE: OnceLock<BytesRegex> = OnceLock::new();
+    JSON_LD_RE
+        .get_or_init(|| BytesRegex::new(r"(?i-u)ld\+json").expect("valid static JSON-LD regex"))
+        .is_match(bytes)
 }
 
 /// Fast zero-allocation rare-byte pre-filter specifically for Next.js App Router
@@ -257,7 +278,9 @@ pub fn extract_rsc_flight(html: &str, page_url: &str) -> Option<SsrHydrationResu
 /// Extract substantive page content from embedded SSR hydration payloads
 /// (`__NEXT_DATA__`, Next.js App Router `self.__next_f.push([1,"..."])`,
 /// `__NUXT__` / `__NUXT_DATA__`, Remix `window.__remixContext`, SvelteKit
-/// `__sveltekit_`, `window.__INITIAL_STATE__`, `window.__PRELOADED_STATE__`,
+/// `__sveltekit_*` / `data-sveltekit-fetched`, VitePress / VuePress
+/// (`__VP_PAGE_DATA__`, `__VP_SITE_DATA__`, `__VUEPRESS*`),
+/// `window.__INITIAL_STATE__`, `window.__PRELOADED_STATE__`,
 /// `window.__APOLLO_STATE__`, and `application/ld+json`).
 ///
 /// Returns `None` when no SSR marker is present, JSON parsing fails, or the
@@ -271,6 +294,7 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
 
     let mut best: Option<SsrHydrationResult> = None;
     let mut json_ld_values: Vec<(Value, &str)> = Vec::new();
+    let mut sveltekit_fetched_values: Vec<(Value, String)> = Vec::new();
     let mut rsc_stream = String::new();
     let mut rsc_push_count = 0usize;
 
@@ -320,18 +344,42 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
             continue;
         }
 
+        // 2c. VitePress / VuePress JSON `<script id="__VP_PAGE_DATA__" ...>` etc.
+        if is_vitepress_or_vuepress_script_id(id) {
+            let trimmed = script.body.trim();
+            if let Ok(value) = parse_json_lenient_js(trimmed) {
+                if let Some(candidate) =
+                    build_hydration_result(SsrPayloadKind::VitePressData, &value, trimmed, page_url)
+                {
+                    maybe_replace_best(&mut best, candidate);
+                }
+            }
+            continue;
+        }
+
+        // 2d. SvelteKit `<script type="application/json" data-sveltekit-fetched data-url="...">`
+        if script.is_sveltekit_fetched && sveltekit_fetched_values.len() < 32 {
+            let trimmed = script.body.trim();
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                let unwrapped = unwrap_sveltekit_fetched_envelope(value);
+                sveltekit_fetched_values.push((unwrapped, trimmed.to_owned()));
+            }
+            continue;
+        }
+
         // 3. Schema.org `<script type="application/ld+json">`
         if contains_ascii_ci(ty.as_bytes(), b"ld+json") {
             let trimmed = script.body.trim();
-            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if let Ok(value) = parse_json_ld_block(trimmed) {
                 json_ld_values.push((value, trimmed));
             }
             continue;
         }
 
         // 4. Inline JS state assignments (`self.__next_f.push`, `window.__remixContext`,
-        //    `__sveltekit_`, `window.__NUXT__`, `window.__INITIAL_STATE__`,
-        //    `window.__PRELOADED_STATE__`, `window.__APOLLO_STATE__`)
+        //    `__sveltekit_*`, `window.__VP_*`, `window.__VUEPRESS*`, `window.__NUXT__`,
+        //    `window.__INITIAL_STATE__`, `window.__PRELOADED_STATE__`,
+        //    `window.__APOLLO_STATE__`)
         if !script.has_src && is_js_script_type(ty) {
             if rsc_push_count < MAX_RSC_PUSH_CALLS
                 && rsc_stream.len() < MAX_RSC_FLIGHT_BYTES
@@ -340,10 +388,40 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
                 collect_rsc_flight_chunks(script.body, &mut rsc_stream, &mut rsc_push_count);
             }
             if let Some((kind, raw_json, value)) = extract_inline_state_json(script.body) {
+                if kind == SsrPayloadKind::SvelteKitData && sveltekit_fetched_values.len() < 32 {
+                    sveltekit_fetched_values.push((value.clone(), raw_json.clone()));
+                }
                 if let Some(candidate) = build_hydration_result(kind, &value, &raw_json, page_url) {
                     maybe_replace_best(&mut best, candidate);
                 }
             }
+        }
+    }
+
+    // Evaluate accumulated SvelteKit `data-sveltekit-fetched` script payloads.
+    if !sveltekit_fetched_values.is_empty() {
+        let combined_value = if sveltekit_fetched_values.len() == 1 {
+            sveltekit_fetched_values[0].0.clone()
+        } else {
+            Value::Array(
+                sveltekit_fetched_values
+                    .iter()
+                    .map(|(v, _)| v.clone())
+                    .collect(),
+            )
+        };
+        let raw_json = if sveltekit_fetched_values.len() == 1 {
+            sveltekit_fetched_values[0].1.clone()
+        } else {
+            serde_json::to_string(&combined_value).unwrap_or_default()
+        };
+        if let Some(candidate) = build_hydration_result(
+            SsrPayloadKind::SvelteKitData,
+            &combined_value,
+            &raw_json,
+            page_url,
+        ) {
+            maybe_replace_best(&mut best, candidate);
         }
     }
 
@@ -367,21 +445,33 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
     }
 
     // Evaluate combined JSON-LD blocks when no richer framework payload already won.
-    if !json_ld_values.is_empty() {
-        let combined_value = if json_ld_values.len() == 1 {
-            json_ld_values[0].0.clone()
-        } else {
-            Value::Array(json_ld_values.iter().map(|(v, _)| v.clone()).collect())
-        };
+    if !json_ld_values.is_empty()
+        && best
+            .as_ref()
+            .is_none_or(|b| b.kind.priority() <= SsrPayloadKind::JsonLd.priority())
+    {
+        let value_refs: Vec<&Value> = json_ld_values.iter().map(|(v, _)| v).collect();
         let raw_json = if json_ld_values.len() == 1 {
             json_ld_values[0].1.to_owned()
         } else {
-            serde_json::to_string(&combined_value).unwrap_or_default()
+            serde_json::to_string(&value_refs).unwrap_or_default()
         };
-        if let Some(candidate) =
-            build_hydration_result(SsrPayloadKind::JsonLd, &combined_value, &raw_json, page_url)
-        {
-            maybe_replace_best(&mut best, candidate);
+        if let Some(article) = extract_json_ld_article_from_values(&value_refs, page_url) {
+            if let Some(candidate) = build_json_ld_hydration_result(&article, &raw_json, page_url) {
+                maybe_replace_best(&mut best, candidate);
+            }
+        }
+        if best.is_none() {
+            let combined_value = if json_ld_values.len() == 1 {
+                json_ld_values[0].0.clone()
+            } else {
+                Value::Array(json_ld_values.iter().map(|(v, _)| v.clone()).collect())
+            };
+            if let Some(candidate) =
+                build_hydration_result(SsrPayloadKind::JsonLd, &combined_value, &raw_json, page_url)
+            {
+                maybe_replace_best(&mut best, candidate);
+            }
         }
     }
 
@@ -406,6 +496,7 @@ struct ScriptElement<'a> {
     id: Option<&'a str>,
     script_type: Option<&'a str>,
     has_src: bool,
+    is_sveltekit_fetched: bool,
     body: &'a str,
 }
 
@@ -451,11 +542,12 @@ fn iter_script_elements(html: &str) -> Vec<ScriptElement<'_>> {
                 break;
             };
             let body = &html[content_start..content_start + close_rel];
-            let (id, script_type, has_src) = parse_script_attrs(attrs_str);
+            let (id, script_type, has_src, is_sveltekit_fetched) = parse_script_attrs(attrs_str);
             out.push(ScriptElement {
                 id,
                 script_type,
                 has_src,
+                is_sveltekit_fetched,
                 body,
             });
             let after_close = content_start + close_rel + 8;
@@ -498,13 +590,15 @@ fn find_tag_close(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Extract `id`, `type`, and presence of non-empty `src` from `<script ...>` attributes.
-fn parse_script_attrs(attrs: &str) -> (Option<&str>, Option<&str>, bool) {
+/// Extract `id`, `type`, presence of non-empty `src`, and `data-sveltekit-fetched`
+/// from `<script ...>` attributes.
+fn parse_script_attrs(attrs: &str) -> (Option<&str>, Option<&str>, bool, bool) {
     let bytes = attrs.as_bytes();
     let mut i = 0usize;
     let mut id = None;
     let mut script_type = None;
     let mut has_src = false;
+    let mut is_sveltekit_fetched = false;
 
     while i < bytes.len() {
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
@@ -560,10 +654,40 @@ fn parse_script_attrs(attrs: &str) -> (Option<&str>, Option<&str>, bool) {
             script_type = value;
         } else if name.eq_ignore_ascii_case("src") && value.is_some_and(|v| !v.trim().is_empty()) {
             has_src = true;
+        } else if name.eq_ignore_ascii_case("data-sveltekit-fetched") {
+            is_sveltekit_fetched = true;
         }
     }
 
-    (id, script_type, has_src)
+    (id, script_type, has_src, is_sveltekit_fetched)
+}
+
+fn is_vitepress_or_vuepress_script_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case("__VP_PAGE_DATA__")
+        || id.eq_ignore_ascii_case("__VP_SITE_DATA__")
+        || id.eq_ignore_ascii_case("__VP_DATA__")
+        || id.eq_ignore_ascii_case("__VITEPRESS_DATA__")
+        || id.eq_ignore_ascii_case("__VUEPRESS_DATA__")
+        || id.eq_ignore_ascii_case("__VUEPRESS_SSR_CONTEXT__")
+}
+
+/// Unwrap SvelteKit `data-sveltekit-fetched` envelopes of the form
+/// `{"status":200,"headers":{},"body":"{\"title\":...}"}` so nested JSON
+/// API responses are walked directly as structured values.
+fn unwrap_sveltekit_fetched_envelope(value: Value) -> Value {
+    if let Value::Object(ref map) = value {
+        if let Some(Value::String(body)) = map.get("body") {
+            let trimmed = body.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && trimmed.len() <= MAX_SSR_SCRIPT_BYTES
+            {
+                if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
+                    return inner;
+                }
+            }
+        }
+    }
+    value
 }
 
 fn is_js_script_type(ty: &str) -> bool {
@@ -573,12 +697,64 @@ fn is_js_script_type(ty: &str) -> bool {
         || ty.eq_ignore_ascii_case("module")
 }
 
+/// Decode a `JSON.parse(...)` RHS expression, supporting direct JS string
+/// literals (`JSON.parse("...")`, `JSON.parse('...')`) as well as base64
+/// wrappers (`JSON.parse(atob("..."))` and
+/// `JSON.parse(decodeURIComponent(escape(atob("..."))))`).
+fn extract_json_parse_rhs(rhs: &str) -> Option<(String, Value)> {
+    let after_parse = rhs.strip_prefix("JSON.parse")?.trim_start();
+    let inner = after_parse.strip_prefix('(')?.trim_start();
+
+    // Check `atob("...")` or `decodeURIComponent(escape(atob("...")))`
+    let b64_arg = if let Some(after_atob) = inner.strip_prefix("atob") {
+        after_atob
+            .trim_start()
+            .strip_prefix('(')
+            .map(str::trim_start)
+    } else if let Some(after_dec) = inner.strip_prefix("decodeURIComponent") {
+        let s = after_dec.trim_start().strip_prefix('(')?.trim_start();
+        let s = s
+            .strip_prefix("escape")
+            .and_then(|r| r.trim_start().strip_prefix('('))
+            .map(str::trim_start)
+            .unwrap_or(s);
+        s.strip_prefix("atob")
+            .and_then(|r| r.trim_start().strip_prefix('('))
+            .map(str::trim_start)
+    } else {
+        None
+    };
+
+    if let Some(arg) = b64_arg {
+        let (encoded, _) = extract_js_string_literal_bounded(arg, MAX_SSR_SCRIPT_BYTES)?;
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()?;
+        let decoded_str = String::from_utf8(decoded_bytes).ok()?;
+        let value = serde_json::from_str::<Value>(&decoded_str).ok()?;
+        return Some((decoded_str, value));
+    }
+
+    let (unescaped, _) = extract_js_string_literal_bounded(inner, MAX_SSR_SCRIPT_BYTES)?;
+    let value = parse_json_lenient_js(&unescaped).ok()?;
+    Some((unescaped, value))
+}
+
 /// Extract a JSON object/array assigned to `window.__remixContext`,
-/// `__sveltekit_*`, `window.__NUXT__`, `window.__INITIAL_STATE__`,
+/// `__sveltekit_*`, VitePress/VuePress globals (`window.__VP_PAGE_DATA__`,
+/// `window.__VP_SITE_DATA__`, `window.__VUEPRESS_SSR_CONTEXT__`, etc.),
+/// `window.__NUXT__`, `window.__INITIAL_STATE__`,
 /// `window.__PRELOADED_STATE__`, or `window.__APOLLO_STATE__`.
 fn extract_inline_state_json(script: &str) -> Option<(SsrPayloadKind, String, Value)> {
     const MARKERS: &[(&[u8], SsrPayloadKind)] = &[
         (b"__remixcontext", SsrPayloadKind::RemixContext),
+        (b"__vp_page_data__", SsrPayloadKind::VitePressData),
+        (b"__vp_site_data__", SsrPayloadKind::VitePressData),
+        (b"__vp_data__", SsrPayloadKind::VitePressData),
+        (b"__vitepress__", SsrPayloadKind::VitePressData),
+        (b"__vuepress_ssr_context__", SsrPayloadKind::VitePressData),
+        (b"__vuepress_data__", SsrPayloadKind::VitePressData),
+        (b"__vuepress__", SsrPayloadKind::VitePressData),
         (b"__nuxt__", SsrPayloadKind::NuxtData),
         (b"__docusaurus__", SsrPayloadKind::InitialState),
         (b"__initial_state__", SsrPayloadKind::InitialState),
@@ -588,37 +764,34 @@ fn extract_inline_state_json(script: &str) -> Option<(SsrPayloadKind, String, Va
 
     let bytes = script.as_bytes();
     for &(marker, kind) in MARKERS {
-        let Some(idx) = find_ascii_ci(bytes, marker) else {
-            continue;
-        };
-        let after_marker = &script[idx + marker.len()..];
-        let trimmed = after_marker.trim_start();
-        let Some(after_eq) = trimmed.strip_prefix('=') else {
-            continue;
-        };
-        let rhs = after_eq.trim_start();
+        let mut search_pos = 0usize;
+        while search_pos < bytes.len() {
+            let Some(rel) = find_ascii_ci(&bytes[search_pos..], marker) else {
+                break;
+            };
+            let idx = search_pos + rel;
+            search_pos = idx + marker.len();
+            let after_marker = &script[search_pos..];
+            let trimmed = after_marker.trim_start();
+            let Some(after_eq) = trimmed.strip_prefix('=').filter(|r| !r.starts_with('=')) else {
+                continue;
+            };
+            let rhs = after_eq.trim_start();
 
-        // Support `JSON.parse("...")` or `JSON.parse('...')` wrappers.
-        if let Some(after_parse) = rhs.strip_prefix("JSON.parse") {
-            let after_parse = after_parse.trim_start();
-            if let Some(after_lparen) = after_parse.strip_prefix('(') {
-                if let Some((unescaped, _)) = extract_js_string_literal_bounded(
-                    after_lparen.trim_start(),
-                    MAX_SSR_SCRIPT_BYTES,
-                ) {
-                    if let Ok(value) = serde_json::from_str::<Value>(&unescaped) {
-                        return Some((kind, unescaped, value));
-                    }
+            // Support `JSON.parse("...")`, `JSON.parse('...')`, and `JSON.parse(atob("..."))`.
+            if rhs.starts_with("JSON.parse") {
+                if let Some((unescaped, value)) = extract_json_parse_rhs(rhs) {
+                    return Some((kind, unescaped, value));
                 }
+                continue;
             }
-            continue;
-        }
 
-        // Direct JSON object or array literal: `{...}` or `[...]`.
-        if rhs.starts_with('{') || rhs.starts_with('[') {
-            if let Some(slice) = slice_balanced_json(rhs) {
-                if let Ok(value) = serde_json::from_str::<Value>(slice) {
-                    return Some((kind, slice.to_owned(), value));
+            // Direct JSON / JS object or array literal: `{...}` or `[...]`.
+            if rhs.starts_with('{') || rhs.starts_with('[') {
+                if let Some(slice) = slice_balanced_json(rhs) {
+                    if let Ok(value) = parse_json_lenient_js(slice) {
+                        return Some((kind, slice.to_owned(), value));
+                    }
                 }
             }
         }
@@ -659,7 +832,11 @@ fn extract_sveltekit_json(script: &str) -> Option<(String, Value)> {
                 .or_else(|| trimmed.strip_prefix(':'));
             if let Some(rhs_raw) = rhs_opt {
                 let rhs = rhs_raw.trim_start();
-                if rhs.starts_with('[') || rhs.starts_with('{') {
+                if rhs.starts_with("JSON.parse") {
+                    if let Some((unescaped, value)) = extract_json_parse_rhs(rhs) {
+                        return Some((unescaped, value));
+                    }
+                } else if rhs.starts_with('[') || rhs.starts_with('{') {
                     if let Some(slice) = slice_balanced_json(rhs) {
                         if let Ok(value) = parse_json_lenient_js(slice) {
                             return Some((slice.to_owned(), value));
@@ -677,18 +854,15 @@ fn extract_sveltekit_json(script: &str) -> Option<(String, Value)> {
         while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
             i += 1;
         }
-        if let Some(after_eq) = script[i..].trim_start().strip_prefix('=') {
+        if let Some(after_eq) = script[i..]
+            .trim_start()
+            .strip_prefix('=')
+            .filter(|r| !r.starts_with('='))
+        {
             let rhs = after_eq.trim_start();
-            if let Some(after_parse) = rhs.strip_prefix("JSON.parse") {
-                if let Some(after_lparen) = after_parse.trim_start().strip_prefix('(') {
-                    if let Some((unescaped, _)) = extract_js_string_literal_bounded(
-                        after_lparen.trim_start(),
-                        MAX_SSR_SCRIPT_BYTES,
-                    ) {
-                        if let Ok(value) = serde_json::from_str::<Value>(&unescaped) {
-                            return Some((unescaped, value));
-                        }
-                    }
+            if rhs.starts_with("JSON.parse") {
+                if let Some((unescaped, value)) = extract_json_parse_rhs(rhs) {
+                    return Some((unescaped, value));
                 }
             } else if rhs.starts_with('{') || rhs.starts_with('[') {
                 if let Some(slice) = slice_balanced_json(rhs) {
@@ -703,64 +877,221 @@ fn extract_sveltekit_json(script: &str) -> Option<(String, Value)> {
     None
 }
 
-/// Parse JSON, tolerating JS `void 0` / `undefined` values commonly emitted by
-/// SvelteKit serializers outside string literals.
+/// Parse JSON, tolerating JS object literal syntax emitted by SvelteKit
+/// (`devalue.uneval`), Remix, and VitePress serializers: unquoted object keys,
+/// single-quoted strings, `void 0` / `undefined` / `NaN` / `Infinity`,
+/// `new Date("...")` / `new URL("...")`, and trailing commas outside strings.
 fn parse_json_lenient_js(slice: &str) -> Result<Value, serde_json::Error> {
     match serde_json::from_str::<Value>(slice) {
         Ok(v) => Ok(v),
-        Err(first_err) => {
-            if !slice.contains("void 0") && !slice.contains("undefined") {
-                return Err(first_err);
-            }
-            let normalized = replace_js_undefined_outside_strings(slice);
+        Err(_) => {
+            let normalized = normalize_js_object_literal_to_json(slice);
             serde_json::from_str::<Value>(&normalized)
         }
     }
 }
 
-fn replace_js_undefined_outside_strings(input: &str) -> String {
+/// Single-pass normalizer converting JS object/array literals (as emitted by
+/// SvelteKit `devalue.uneval` and inline hydration blocks) into strict JSON.
+fn normalize_js_object_literal_to_json(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + len / 8);
     let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
+    let mut expect_key_or_close = false;
+
+    while i < len {
         let b = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
+
+        // Preserve double-quoted strings verbatim (including escapes & UTF-8).
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            let mut escaped = false;
+            while i < len {
+                let ch = input[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    break;
+                }
             }
-            let ch = input[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            expect_key_or_close = false;
             continue;
         }
-        if b == b'"' {
-            in_string = true;
+
+        // Convert single-quoted JS string literals into valid JSON double-quoted strings.
+        if b == b'\'' {
             out.push('"');
+            i += 1;
+            while i < len {
+                let ch = input[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+                if ch == '\\' {
+                    if i < len {
+                        let next_ch = input[i..].chars().next().unwrap();
+                        i += next_ch.len_utf8();
+                        match next_ch {
+                            '\'' => out.push('\''),
+                            '"' => out.push_str("\\\""),
+                            'n' | 'r' | 't' | 'b' | 'f' | '\\' | '/' | 'u' => {
+                                out.push('\\');
+                                out.push(next_ch);
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                } else if ch == '\'' {
+                    break;
+                } else if ch == '"' {
+                    out.push_str("\\\"");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('"');
+            expect_key_or_close = false;
+            continue;
+        }
+
+        // Track object key position and strip trailing commas before `}` or `]`.
+        if b == b'{' {
+            out.push('{');
+            i += 1;
+            expect_key_or_close = true;
+            continue;
+        }
+        if b == b',' {
+            // Look ahead past whitespace for a trailing comma before `}` or `]`.
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'}' || bytes[j] == b']') {
+                i += 1;
+                continue;
+            }
+            out.push(',');
+            i += 1;
+            expect_key_or_close = true;
+            continue;
+        }
+        if b == b'}' || b == b']' || b == b'[' || b == b':' {
+            out.push(b as char);
+            i += 1;
+            expect_key_or_close = false;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
             i += 1;
             continue;
         }
-        if bytes[i..].starts_with(b"void 0")
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && bytes.get(i + 6).is_none_or(|c| !c.is_ascii_alphanumeric())
-        {
-            out.push_str("null");
-            i += 6;
-            continue;
+
+        // Quote unquoted JS identifier keys when followed by `:`.
+        if expect_key_or_close && (b.is_ascii_alphabetic() || b == b'_' || b == b'$') {
+            let start = i;
+            let mut j = i + 1;
+            while j < len
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
+            {
+                j += 1;
+            }
+            let mut k = j;
+            while k < len && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < len && bytes[k] == b':' {
+                out.push('"');
+                out.push_str(&input[start..j]);
+                out.push('"');
+                i = j;
+                expect_key_or_close = false;
+                continue;
+            }
         }
-        if bytes[i..].starts_with(b"undefined")
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && bytes.get(i + 9).is_none_or(|c| !c.is_ascii_alphanumeric())
-        {
-            out.push_str("null");
-            i += 9;
-            continue;
+        expect_key_or_close = false;
+
+        // Normalize JS non-JSON keywords/constructors outside strings.
+        let prev_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'$');
+        if !prev_ident {
+            if bytes[i..].starts_with(b"void 0")
+                && bytes
+                    .get(i + 6)
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+            {
+                out.push_str("null");
+                i += 6;
+                continue;
+            }
+            if bytes[i..].starts_with(b"undefined")
+                && bytes
+                    .get(i + 9)
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+            {
+                out.push_str("null");
+                i += 9;
+                continue;
+            }
+            if bytes[i..].starts_with(b"NaN")
+                && bytes
+                    .get(i + 3)
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+            {
+                out.push_str("null");
+                i += 3;
+                continue;
+            }
+            if bytes[i..].starts_with(b"-Infinity")
+                && bytes
+                    .get(i + 9)
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+            {
+                out.push_str("null");
+                i += 9;
+                continue;
+            }
+            if bytes[i..].starts_with(b"Infinity")
+                && bytes
+                    .get(i + 8)
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+            {
+                out.push_str("null");
+                i += 8;
+                continue;
+            }
+            // `new Date("...")` / `new URL("...")` -> JSON string or `null`.
+            if bytes[i..].starts_with(b"new Date(") || bytes[i..].starts_with(b"new URL(") {
+                let open_len = if bytes[i..].starts_with(b"new Date(") {
+                    9
+                } else {
+                    8
+                };
+                let arg_start = i + open_len;
+                if let Some(close_rel) = bytes[arg_start..].iter().position(|&c| c == b')') {
+                    let arg = input[arg_start..arg_start + close_rel].trim();
+                    if let Some((decoded, _)) = extract_js_string_literal_bounded(arg, 1024) {
+                        if let Ok(quoted) = serde_json::to_string(&decoded) {
+                            out.push_str(&quoted);
+                        } else {
+                            out.push_str("null");
+                        }
+                    } else {
+                        out.push_str("null");
+                    }
+                    i = arg_start + close_rel + 1;
+                    continue;
+                }
+            }
         }
+
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -768,8 +1099,9 @@ fn replace_js_undefined_outside_strings(input: &str) -> String {
     out
 }
 
-/// Slice a balanced JSON object `{...}` or array `[...]` starting at byte 0 of `input`,
-/// respecting JSON string literals and backslash escapes.
+/// Slice a balanced JSON / JS object `{...}` or array `[...]` starting at byte
+/// 0 of `input`, respecting single/double-quoted string literals and backslash
+/// escapes.
 fn slice_balanced_json(input: &str) -> Option<&str> {
     let bytes = input.as_bytes();
     let first = *bytes.first()?;
@@ -777,22 +1109,22 @@ fn slice_balanced_json(input: &str) -> Option<&str> {
         return None;
     }
     let mut depth = 0usize;
-    let mut in_string = false;
+    let mut quote: Option<u8> = None;
     let mut escaped = false;
 
     for (i, &b) in bytes.iter().enumerate() {
-        if in_string {
+        if let Some(q) = quote {
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
                 escaped = true;
-            } else if b == b'"' {
-                in_string = false;
+            } else if b == q {
+                quote = None;
             }
             continue;
         }
         match b {
-            b'"' => in_string = true,
+            b'"' | b'\'' => quote = Some(b),
             b'{' | b'[' => {
                 depth += 1;
                 if depth > MAX_SSR_JSON_DEPTH * 2 {
@@ -1350,11 +1682,40 @@ fn build_hydration_result(
             walk_value(value, None, 0, &mut acc);
         }
     } else if kind == SsrPayloadKind::RemixContext {
-        if let Some(loader_data) = value.get("state").and_then(|s| s.get("loaderData")) {
-            walk_value(loader_data, None, 0, &mut acc);
+        if let Some(state) = value.get("state") {
+            let mut walked_state = false;
+            if let Some(Value::Object(loader_map)) = state.get("loaderData") {
+                walked_state = true;
+                // Walk leaf/page routes before `"root"` layout so the page
+                // title & body win over global navigation/footer metadata.
+                for (route_id, route_val) in loader_map {
+                    if !route_id.eq_ignore_ascii_case("root") {
+                        walk_value(route_val, None, 0, &mut acc);
+                    }
+                }
+                if let Some(root_val) = loader_map.get("root") {
+                    walk_value(root_val, None, 0, &mut acc);
+                }
+            } else if let Some(loader_data) = state.get("loaderData") {
+                walked_state = true;
+                walk_value(loader_data, None, 0, &mut acc);
+            }
+            if let Some(action_data) = state.get("actionData") {
+                if !action_data.is_null() {
+                    walked_state = true;
+                    walk_value(action_data, None, 0, &mut acc);
+                }
+            }
+            if !walked_state {
+                walk_value(value, None, 0, &mut acc);
+            }
         } else {
             walk_value(value, None, 0, &mut acc);
         }
+    } else if kind == SsrPayloadKind::SvelteKitData {
+        walk_sveltekit_value(value, &mut acc);
+    } else if kind == SsrPayloadKind::VitePressData {
+        walk_vitepress_value(value, 0, &mut acc);
     } else if kind == SsrPayloadKind::NuxtData {
         if let Value::Array(table) = value {
             if looks_like_nuxt3_devalue_table(table) {
@@ -1370,6 +1731,744 @@ fn build_hydration_result(
     }
 
     finalize_hydration_result(kind, acc, raw_json, page_url)
+}
+
+/// Walk SvelteKit bootstrap route node arrays (`[{"type":"data","data":{...}}, ...]`)
+/// and `data-sveltekit-fetched` payloads, prioritizing leaf route nodes ahead of
+/// root layouts so the page title and body take precedence.
+fn walk_sveltekit_value(value: &Value, acc: &mut ExtractedBlocks) {
+    if let Value::Array(items) = value {
+        let looks_like_route_nodes = items.iter().any(|item| {
+            item.as_object().is_some_and(|m| {
+                m.get("type").and_then(Value::as_str) == Some("data") && m.contains_key("data")
+            })
+        });
+        if looks_like_route_nodes {
+            for item in items.iter().rev() {
+                if let Some(data_val) = item.as_object().and_then(|m| m.get("data")) {
+                    walk_value(data_val, None, 0, acc);
+                }
+            }
+            return;
+        }
+    }
+    walk_value(value, None, 0, acc);
+}
+
+/// Walk VitePress / VuePress hydration payloads (`__VP_PAGE_DATA__`,
+/// `__VP_SITE_DATA__`, `__VUEPRESS_SSR_CONTEXT__`, etc.), extracting
+/// `frontmatter`, `headers` (as semantic headings), and primary prose while
+/// skipping navigation/sidebar config noise.
+fn walk_vitepress_value(value: &Value, depth: usize, acc: &mut ExtractedBlocks) {
+    if depth > MAX_SSR_JSON_DEPTH || acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+        return;
+    }
+    let Value::Object(map) = value else {
+        walk_value(value, None, depth, acc);
+        return;
+    };
+
+    // Unwrap nested `pageData` / `page` containers first when present.
+    for container_key in ["pageData", "page", "siteData"] {
+        if let Some(nested) = map.get(container_key) {
+            if nested.is_object() {
+                walk_vitepress_value(nested, depth + 1, acc);
+            }
+        }
+    }
+
+    // 1. Page title & frontmatter title/description.
+    if let Some(Value::String(t)) = map.get("title") {
+        acc.consider_title(t);
+    }
+    if let Some(Value::Object(fm)) = map.get("frontmatter") {
+        for k in ["title", "headline", "name"] {
+            if let Some(Value::String(s)) = fm.get(k) {
+                acc.consider_title(s);
+            }
+        }
+        for k in ["description", "abstract", "summary", "excerpt", "lead"] {
+            if let Some(Value::String(s)) = fm.get(k) {
+                acc.push_block(s, true);
+            }
+        }
+    }
+    if let Some(Value::String(desc)) = map.get("description") {
+        acc.push_block(desc, true);
+    }
+
+    // 2. Primary content fields before headers/auxiliary metadata.
+    for content_key in [
+        "content",
+        "html",
+        "body",
+        "markdown",
+        "excerpt",
+        "articleBody",
+    ] {
+        if let Some(v) = map.get(content_key) {
+            walk_value(v, Some(content_key), depth + 1, acc);
+        }
+    }
+
+    // 3. Structured VitePress/VuePress `headers: [{ level, title, children }]`.
+    if let Some(Value::Array(headers)) = map.get("headers") {
+        walk_vitepress_headers(headers, 0, acc);
+    }
+
+    // 4. Remaining non-noise keys (skipping themeConfig/sidebar/nav/locales).
+    for (k, v) in map {
+        if matches!(
+            k.as_str(),
+            "pageData"
+                | "page"
+                | "siteData"
+                | "title"
+                | "frontmatter"
+                | "description"
+                | "content"
+                | "html"
+                | "body"
+                | "markdown"
+                | "excerpt"
+                | "articleBody"
+                | "headers"
+                | "themeConfig"
+                | "sidebar"
+                | "nav"
+                | "head"
+                | "relativePath"
+                | "filePath"
+                | "lastUpdated"
+                | "base"
+                | "appearance"
+                | "cleanUrls"
+        ) || is_noise_key(k)
+        {
+            continue;
+        }
+        walk_value(v, Some(k), depth + 1, acc);
+    }
+}
+
+fn walk_vitepress_headers(headers: &[Value], depth: usize, acc: &mut ExtractedBlocks) {
+    if depth > 6 || acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+        return;
+    }
+    for h in headers {
+        let Some(obj) = h.as_object() else {
+            continue;
+        };
+        let level = obj
+            .get("level")
+            .and_then(Value::as_u64)
+            .map_or(2u8, |l| (l as u8).clamp(2, 6));
+        if let Some(title) = obj.get("title").and_then(Value::as_str) {
+            acc.push_heading(title, level);
+        }
+        if let Some(Value::Array(children)) = obj.get("children") {
+            walk_vitepress_headers(children, depth + 1, acc);
+        }
+    }
+}
+
+/// Parse a `<script type="application/ld+json">` body, tolerating leading/trailing
+/// CDATA or JS comment wrappers (`/* ... */`, `// ...`) and raw newlines inside
+/// JSON string literals occasionally emitted by CMS templates.
+fn parse_json_ld_block(trimmed: &str) -> Result<Value, serde_json::Error> {
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(v);
+    }
+    let cleaned = trimmed
+        .trim_start_matches("/*<![CDATA[*/")
+        .trim_start_matches("//<![CDATA[")
+        .trim_start_matches("<![CDATA[")
+        .trim_end_matches("/*]]>*/")
+        .trim_end_matches("//]]>")
+        .trim_end_matches("]]>")
+        .trim();
+    if let Ok(v) = serde_json::from_str::<Value>(cleaned) {
+        return Ok(v);
+    }
+    // Escape unescaped literal control chars (`\n`, `\r`, `\t`) inside strings.
+    let mut escaped = String::with_capacity(cleaned.len() + 32);
+    let mut in_string = false;
+    let mut prev_bs = false;
+    for ch in cleaned.chars() {
+        if in_string {
+            if prev_bs {
+                escaped.push(ch);
+                prev_bs = false;
+            } else if ch == '\\' {
+                escaped.push(ch);
+                prev_bs = true;
+            } else if ch == '"' {
+                escaped.push(ch);
+                in_string = false;
+            } else if ch == '\n' {
+                escaped.push_str("\\n");
+            } else if ch == '\r' {
+                escaped.push_str("\\r");
+            } else if ch == '\t' {
+                escaped.push_str("\\t");
+            } else if (ch as u32) < 0x20 {
+                escaped.push(' ');
+            } else {
+                escaped.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            escaped.push(ch);
+        }
+    }
+    serde_json::from_str::<Value>(&escaped)
+}
+
+/// Fast zero-DOM extractor for Schema.org JSON-LD editorial & scholarly articles
+/// (`Article`, `NewsArticle`, `ScholarlyArticle`, `BlogPosting`, `TechArticle`).
+///
+/// Extracts structured `title`, `authors`, `date_published`, `date_modified`,
+/// `doi`, `citation_links`, `description`, and `article_body` in a single pass
+/// over `<script type="application/ld+json">` tags, returning `None` immediately
+/// via rare-byte `+` pre-filtering when no `ld+json` marker is present.
+pub fn extract_json_ld_article(html: &str, page_url: &str) -> Option<JsonLdArticle> {
+    if !has_json_ld_markers(html.as_bytes()) {
+        return None;
+    }
+    let mut parsed: Vec<Value> = Vec::new();
+    for script in iter_script_elements(html) {
+        if script.body.is_empty() || script.body.len() > MAX_SSR_SCRIPT_BYTES {
+            continue;
+        }
+        let ty = script.script_type.unwrap_or("").trim();
+        if !contains_ascii_ci(ty.as_bytes(), b"ld+json") {
+            continue;
+        }
+        if let Ok(value) = parse_json_ld_block(script.body.trim()) {
+            parsed.push(value);
+        }
+    }
+    if parsed.is_empty() {
+        return None;
+    }
+    let refs: Vec<&Value> = parsed.iter().collect();
+    extract_json_ld_article_from_values(&refs, page_url)
+}
+
+fn extract_json_ld_article_from_values(values: &[&Value], page_url: &str) -> Option<JsonLdArticle> {
+    let mut best: Option<(usize, JsonLdArticle)> = None;
+    let mut base_url_cache: Option<Option<url::Url>> = None;
+    for value in values {
+        collect_json_ld_article_candidates(value, 0, page_url, &mut base_url_cache, &mut best);
+    }
+    best.map(|(_, article)| article)
+}
+
+fn normalize_schema_type(raw: &str) -> &str {
+    let s = raw.trim();
+    for prefix in [
+        "https://schema.org/",
+        "http://schema.org/",
+        "https://www.schema.org/",
+        "http://www.schema.org/",
+        "schema:",
+    ] {
+        if starts_with_ascii_ci(s.as_bytes(), prefix.as_bytes()) {
+            return &s[prefix.len()..];
+        }
+    }
+    s
+}
+
+fn match_json_ld_article_type(value: &Value) -> Option<&'static str> {
+    let check_one = |s: &str| -> Option<&'static str> {
+        match normalize_schema_type(s).to_ascii_lowercase().as_str() {
+            "scholarlyarticle" | "medicalscholarlyarticle" => Some("ScholarlyArticle"),
+            "newsarticle" | "analysisnewsarticle" | "opinionnewsarticle" | "reviewnewsarticle" => {
+                Some("NewsArticle")
+            }
+            "techarticle" => Some("TechArticle"),
+            "blogposting" | "liveblogposting" => Some("BlogPosting"),
+            "article" | "report" => Some("Article"),
+            _ => None,
+        }
+    };
+    match value {
+        Value::String(s) => check_one(s),
+        Value::Array(items) => items.iter().filter_map(Value::as_str).find_map(check_one),
+        _ => None,
+    }
+}
+
+fn collect_json_ld_article_candidates(
+    value: &Value,
+    depth: usize,
+    page_url: &str,
+    base_url_cache: &mut Option<Option<url::Url>>,
+    best: &mut Option<(usize, JsonLdArticle)>,
+) {
+    if depth > 8 {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items.iter().take(128) {
+                collect_json_ld_article_candidates(item, depth + 1, page_url, base_url_cache, best);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(schema_type) = map.get("@type").and_then(match_json_ld_article_type) {
+                let candidate =
+                    parse_json_ld_article_node(map, schema_type, page_url, base_url_cache);
+                let body_score = candidate
+                    .article_body
+                    .as_deref()
+                    .map(effective_text_score)
+                    .unwrap_or(0);
+                let desc_score = candidate
+                    .description
+                    .as_deref()
+                    .map(effective_text_score)
+                    .unwrap_or(0);
+                let score = body_score.saturating_mul(2).saturating_add(desc_score)
+                    + usize::from(candidate.title.is_some()) * 10
+                    + usize::from(candidate.doi.is_some()) * 20;
+                if score > 0
+                    && best
+                        .as_ref()
+                        .is_none_or(|(best_score, _)| score > *best_score)
+                {
+                    *best = Some((score, candidate));
+                }
+            }
+            if let Some(graph) = map.get("@graph") {
+                collect_json_ld_article_candidates(
+                    graph,
+                    depth + 1,
+                    page_url,
+                    base_url_cache,
+                    best,
+                );
+            }
+            if let Some(main_entity) = map.get("mainEntity") {
+                collect_json_ld_article_candidates(
+                    main_entity,
+                    depth + 1,
+                    page_url,
+                    base_url_cache,
+                    best,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_json_ld_article_node(
+    map: &serde_json::Map<String, Value>,
+    schema_type: &str,
+    page_url: &str,
+    base_url_cache: &mut Option<Option<url::Url>>,
+) -> JsonLdArticle {
+    let title = ["headline", "name", "alternativeHeadline"]
+        .into_iter()
+        .find_map(|k| map.get(k).and_then(Value::as_str))
+        .map(|s| normalize_prose(&decode_html_entities_basic(s)))
+        .filter(|s| !s.is_empty());
+
+    let mut authors = Vec::new();
+    for key in ["author", "creator"] {
+        if let Some(v) = map.get(key) {
+            extract_json_ld_authors(v, &mut authors);
+        }
+    }
+
+    let date_published = map
+        .get("datePublished")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let date_modified = map
+        .get("dateModified")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut doi: Option<String> = None;
+    let mut citation_links: Vec<String> = Vec::new();
+    for key in ["identifier", "sameAs", "@id", "url"] {
+        if let Some(v) = map.get(key) {
+            extract_json_ld_doi(v, &mut doi);
+        }
+    }
+    if let Some(ref d) = doi {
+        let doi_url = format!("https://doi.org/{d}");
+        if !citation_links.contains(&doi_url) {
+            citation_links.push(doi_url);
+        }
+    }
+    for key in ["citation", "sameAs", "isBasedOn", "mainEntityOfPage"] {
+        if let Some(v) = map.get(key) {
+            extract_json_ld_links(v, page_url, base_url_cache, &mut citation_links);
+        }
+    }
+
+    let description = ["abstract", "description"]
+        .into_iter()
+        .find_map(|k| map.get(k).and_then(Value::as_str))
+        .map(|s| normalize_prose(&decode_html_entities_basic(s)))
+        .filter(|s| !s.is_empty());
+
+    let article_body = ["articleBody", "text"]
+        .into_iter()
+        .find_map(|k| map.get(k).and_then(Value::as_str))
+        .map(|s| decode_html_entities_basic(s.trim()))
+        .filter(|s| !s.is_empty());
+
+    JsonLdArticle {
+        schema_type: Some(schema_type.to_owned()),
+        title,
+        authors,
+        date_published,
+        date_modified,
+        doi,
+        citation_links,
+        description,
+        article_body,
+    }
+}
+
+fn extract_json_ld_authors(value: &Value, out: &mut Vec<String>) {
+    if out.len() >= 64 {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            let cleaned = normalize_prose(&decode_html_entities_basic(s));
+            if !cleaned.is_empty() && !out.contains(&cleaned) {
+                out.push(cleaned);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                extract_json_ld_authors(item, out);
+                if out.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(name) = map.get("name").and_then(Value::as_str) {
+                let cleaned = normalize_prose(&decode_html_entities_basic(name));
+                if !cleaned.is_empty() && !out.contains(&cleaned) {
+                    out.push(cleaned);
+                }
+            } else {
+                let given = map
+                    .get("givenName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let family = map
+                    .get("familyName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !given.is_empty() || !family.is_empty() {
+                    let full = format!("{given} {family}").trim().to_owned();
+                    let cleaned = normalize_prose(&decode_html_entities_basic(&full));
+                    if !cleaned.is_empty() && !out.contains(&cleaned) {
+                        out.push(cleaned);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn looks_like_doi_value(raw: &str) -> bool {
+    let s = raw.trim();
+    starts_with_ascii_ci(s.as_bytes(), b"10.")
+        || starts_with_ascii_ci(s.as_bytes(), b"doi:")
+        || starts_with_ascii_ci(s.as_bytes(), b"https://doi.org/")
+        || starts_with_ascii_ci(s.as_bytes(), b"http://doi.org/")
+        || starts_with_ascii_ci(s.as_bytes(), b"https://dx.doi.org/")
+        || starts_with_ascii_ci(s.as_bytes(), b"http://dx.doi.org/")
+}
+
+fn extract_json_ld_doi(value: &Value, doi: &mut Option<String>) {
+    if doi.is_some() {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if looks_like_doi_value(s) {
+                let normalized = normalize_doi(s);
+                if !normalized.is_empty() {
+                    *doi = Some(normalized);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                extract_json_ld_doi(item, doi);
+                if doi.is_some() {
+                    break;
+                }
+            }
+        }
+        Value::Object(map) => {
+            let is_doi_prop = map
+                .get("propertyID")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("doi"));
+            if let Some(val) = map.get("value").and_then(Value::as_str) {
+                if is_doi_prop || looks_like_doi_value(val) {
+                    let normalized = normalize_doi(val);
+                    if !normalized.is_empty() {
+                        *doi = Some(normalized);
+                        return;
+                    }
+                }
+            }
+            for k in ["@id", "url", "sameAs"] {
+                if let Some(v) = map.get(k) {
+                    extract_json_ld_doi(v, doi);
+                    if doi.is_some() {
+                        return;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_json_ld_links(
+    value: &Value,
+    page_url: &str,
+    base_url_cache: &mut Option<Option<url::Url>>,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= 32 {
+        return;
+    }
+    let mut push_link = |raw: &str| {
+        if out.len() >= 32 {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let resolved = if looks_like_doi_value(trimmed)
+            && !starts_with_ascii_ci(trimmed.as_bytes(), b"http")
+        {
+            format!("https://doi.org/{}", normalize_doi(trimmed))
+        } else if starts_with_ascii_ci(trimmed.as_bytes(), b"http://")
+            || starts_with_ascii_ci(trimmed.as_bytes(), b"https://")
+        {
+            trimmed.to_owned()
+        } else if trimmed.starts_with('/') && !page_url.is_empty() {
+            resolve_head_url(trimmed, page_url, base_url_cache)
+        } else {
+            return;
+        };
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    };
+
+    match value {
+        Value::String(s) => push_link(s),
+        Value::Array(items) => {
+            for item in items {
+                extract_json_ld_links(item, page_url, base_url_cache, out);
+                if out.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for k in ["url", "@id", "sameAs", "identifier"] {
+                if let Some(v) = map.get(k) {
+                    extract_json_ld_links(v, page_url, base_url_cache, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_json_ld_hydration_result(
+    article: &JsonLdArticle,
+    raw_json: &str,
+    page_url: &str,
+) -> Option<SsrHydrationResult> {
+    let mut acc = ExtractedBlocks::new();
+    if let Some(ref title) = article.title {
+        acc.consider_title(title);
+    }
+    if let Some(ref desc) = article.description {
+        let redundant = article
+            .article_body
+            .as_deref()
+            .is_some_and(|b| b.contains(desc.as_str()));
+        if !redundant {
+            acc.push_block(desc, true);
+        }
+    }
+    if let Some(ref body) = article.article_body {
+        let mut pushed_any = false;
+        for para in body.split("\n\n") {
+            let trimmed = para.trim();
+            if !trimmed.is_empty() {
+                let before = acc.blocks.len();
+                acc.push_block(trimmed, true);
+                if acc.blocks.len() > before {
+                    pushed_any = true;
+                }
+            }
+        }
+        if !pushed_any {
+            acc.push_block(body, true);
+        }
+    }
+
+    if acc.blocks.is_empty() {
+        return None;
+    }
+
+    let mut combined_text = String::new();
+    if let Some(title) = &acc.title {
+        combined_text.push_str(title);
+        combined_text.push('\n');
+    }
+    for block in &acc.blocks {
+        combined_text.push_str(&block.text);
+        combined_text.push('\n');
+    }
+
+    let text_score = effective_text_score(&combined_text);
+    let threshold = useful_text_threshold(&combined_text);
+    if text_score < threshold {
+        return None;
+    }
+
+    let mut html = String::with_capacity(combined_text.len() + 768);
+    html.push_str("<!doctype html><html><head><meta charset=\"utf-8\">");
+    if let Some(title) = &acc.title {
+        let _ = write!(html, "<title>{}</title>", escape_html(title));
+    }
+    for author in &article.authors {
+        let _ = write!(
+            html,
+            "<meta name=\"author\" content=\"{}\">",
+            escape_html(author)
+        );
+    }
+    if let Some(ref date) = article.date_published {
+        let _ = write!(
+            html,
+            "<meta property=\"article:published_time\" content=\"{}\">",
+            escape_html(date)
+        );
+    }
+    if let Some(ref doi) = article.doi {
+        let _ = write!(
+            html,
+            "<meta name=\"citation_doi\" content=\"{}\">",
+            escape_html(doi)
+        );
+    }
+    if !page_url.is_empty() {
+        let _ = write!(
+            html,
+            "<link rel=\"canonical\" href=\"{}\">",
+            escape_html(page_url)
+        );
+    }
+    let schema_attr = article.schema_type.as_deref().unwrap_or("Article");
+    let _ = write!(
+        html,
+        "</head><body><main><article data-ssr-source=\"json_ld\" data-schema-type=\"{}\">",
+        escape_html(schema_attr)
+    );
+    if let Some(title) = &acc.title {
+        let _ = write!(html, "<h1>{}</h1>", escape_html(title));
+    }
+    if !article.authors.is_empty() || article.date_published.is_some() || article.doi.is_some() {
+        html.push_str("<header class=\"ssr-meta\">");
+        if !article.authors.is_empty() {
+            let joined = article.authors.join(", ");
+            let _ = write!(
+                html,
+                "<span class=\"author\">{}</span>",
+                escape_html(&joined)
+            );
+        }
+        if let Some(ref date) = article.date_published {
+            let _ = write!(
+                html,
+                " <time datetime=\"{}\">{}</time>",
+                escape_html(date),
+                escape_html(date)
+            );
+        }
+        if let Some(ref doi) = article.doi {
+            let _ = write!(
+                html,
+                " <a class=\"doi\" href=\"https://doi.org/{}\">DOI: {}</a>",
+                escape_html(doi),
+                escape_html(doi)
+            );
+        }
+        html.push_str("</header>");
+    }
+    for block in &acc.blocks {
+        match block.kind {
+            BlockKind::Heading(level) => {
+                let _ = write!(html, "<h{level}>{}</h{level}>", escape_html(&block.text));
+            }
+            BlockKind::Paragraph => {
+                let _ = write!(html, "<p>{}</p>", escape_html(&block.text));
+            }
+        }
+    }
+    if !article.citation_links.is_empty() {
+        html.push_str("<section data-ssr-citations=\"true\"><ul>");
+        for link in &article.citation_links {
+            let escaped = escape_html(link);
+            let _ = write!(html, "<li><a href=\"{escaped}\">{escaped}</a></li>");
+        }
+        html.push_str("</ul></section>");
+    }
+    html.push_str("</article></main></body></html>");
+
+    let bounded_json = if raw_json.len() <= MAX_SSR_CAPTURED_JSON_BYTES {
+        raw_json.to_owned()
+    } else {
+        let mut end = MAX_SSR_CAPTURED_JSON_BYTES;
+        while end > 0 && !raw_json.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw_json[..end].to_owned()
+    };
+
+    Some(SsrHydrationResult {
+        kind: SsrPayloadKind::JsonLd,
+        title: acc.title,
+        html,
+        raw_json: bounded_json,
+        text_score,
+        blocks: acc.blocks.len(),
+    })
 }
 
 /// Returns `true` when `table` resembles a Nuxt 3 `devalue`-serialized flat
@@ -2906,5 +4005,391 @@ mod tests {
             .expect("should extract CJK SSR payload");
         assert_eq!(res.kind, SsrPayloadKind::NextData);
         assert!(res.html.contains("日本語SSRハイドレーション検証"));
+    }
+
+    #[test]
+    fn extracts_sveltekit_unquoted_devalue_and_fetched_scripts() {
+        // 1. SvelteKit 2.x `devalue.uneval` with unquoted keys, `void 0`, `new Date`,
+        //    single-quoted strings with braces, and root vs leaf route priority.
+        let uneval_html = r#"<!doctype html><html><head><title>App</title></head><body>
+            <script>
+            {
+                __sveltekit_9f8e7d = { base: "" };
+                const data = [
+                    {type:"data",data:{siteTitle:"Global Layout Shell",meta:void 0},uses:{}},
+                    {type:"data",data:{published:new Date("2026-12-15T00:00:00Z"),article:{title:'SvelteKit Devalue Zero-DOM {Fast} Extraction',body:"SvelteKit frequently serializes route data using unquoted JS object keys, single-quoted strings, and void 0 sentinels. Normalizing JS literals cleanly without a DOM parser recovers the full article on Tier 1.5 HTTP."}},uses:{params:["slug"]},}
+                ];
+            }
+            </script>
+        </body></html>"#;
+
+        let res = extract_ssr_hydration(uneval_html, "https://example.test/svelte-uneval")
+            .expect("should extract SvelteKit devalue.uneval payload");
+        assert_eq!(res.kind, SsrPayloadKind::SvelteKitData);
+        assert_eq!(
+            res.title.as_deref(),
+            Some("SvelteKit Devalue Zero-DOM {Fast} Extraction")
+        );
+        assert!(res.html.contains("Normalizing JS literals cleanly"));
+
+        // 2. Standalone `<script type="application/json" data-sveltekit-fetched>`
+        //    with double-encoded JSON `body` and no `__sveltekit_` marker.
+        let fetched_html = r#"<!doctype html><html><body>
+            <script type="application/json" data-sveltekit-fetched data-url="/api/posts/42">{"status":200,"statusText":"OK","headers":{"content-type":"application/json"},"body":"{\"title\":\"SvelteKit Fetched API Hydration\",\"articleBody\":\"Server-side load functions in SvelteKit serialize fetch() responses directly into data-sveltekit-fetched script tags. Unwrapping the nested JSON body string yields the primary article content in microseconds without launching a browser.\"}"}</script>
+        </body></html>"#;
+
+        assert!(has_ssr_markers(fetched_html.as_bytes()));
+        let fetched = extract_ssr_hydration(fetched_html, "https://example.test/posts/42")
+            .expect("should extract data-sveltekit-fetched payload");
+        assert_eq!(fetched.kind, SsrPayloadKind::SvelteKitData);
+        assert_eq!(
+            fetched.title.as_deref(),
+            Some("SvelteKit Fetched API Hydration")
+        );
+        assert!(fetched
+            .html
+            .contains("Unwrapping the nested JSON body string"));
+    }
+
+    #[test]
+    fn extracts_remix_context_with_guard_and_leaf_route_priority() {
+        let html = r#"<!doctype html><html><body>
+            <script>
+            if (!window.__remixContext) {
+                window.__remixContext = {
+                    "url": "/blog/remix-perf",
+                    "state": {
+                        "loaderData": {
+                            "root": {
+                                "title": "Global Site Brand Header",
+                                "nav": ["Home", "Docs"]
+                            },
+                            "routes/blog.$slug": {
+                                "title": "Remix Zero-DOM Leaf Route Extraction",
+                                "content": "Remix applications embed both root layout loaderData and leaf route loaderData inside window.__remixContext. Prioritizing non-root routes ensures the actual article headline and prose win over global site chrome.",
+                                "error": undefined
+                            }
+                        }
+                    }
+                };
+            }
+            </script>
+        </body></html>"#;
+
+        let res = extract_ssr_hydration(html, "https://example.test/blog/remix-perf")
+            .expect("should extract guarded Remix context");
+        assert_eq!(res.kind, SsrPayloadKind::RemixContext);
+        assert_eq!(
+            res.title.as_deref(),
+            Some("Remix Zero-DOM Leaf Route Extraction")
+        );
+        assert!(res.html.contains("Prioritizing non-root routes"));
+    }
+
+    #[test]
+    fn extracts_vitepress_and_vuepress_hydration_payloads() {
+        // 1. VitePress `window.__VP_PAGE_DATA__ = JSON.parse("...")` with headers & themeConfig noise.
+        let vp_html = r#"<!doctype html><html><body>
+            <script>window.__VP_PAGE_DATA__ = JSON.parse("{\"title\":\"VitePress Zero-DOM Guide\",\"description\":\"Fast static documentation generator powered by Vite and Vue 3.\",\"frontmatter\":{\"title\":\"VitePress Zero-DOM Guide\"},\"headers\":[{\"level\":2,\"title\":\"Architecture Overview\",\"slug\":\"architecture-overview\"}],\"content\":\"VitePress embeds structured page data, frontmatter, and section headings in hydration scripts. Extracting pageData directly recovers clean documentation prose and headings without rendering the Vue SPA in Chrome.\",\"themeConfig\":{\"nav\":[{\"text\":\"Home\",\"link\":\"/\"}]}}");</script>
+        </body></html>"#;
+
+        let vp = extract_ssr_hydration(vp_html, "https://docs.example.test/guide")
+            .expect("should extract VitePress __VP_PAGE_DATA__");
+        assert_eq!(vp.kind, SsrPayloadKind::VitePressData);
+        assert_eq!(vp.title.as_deref(), Some("VitePress Zero-DOM Guide"));
+        assert!(vp.html.contains("<h2>Architecture Overview</h2>"));
+        assert!(vp
+            .html
+            .contains("Extracting pageData directly recovers clean documentation prose"));
+
+        // 2. VitePress base64 `JSON.parse(atob("..."))`
+        let payload = r#"{"title":"VitePress Base64 Hydration","content":"Some VitePress and VuePress deployments encode site or page hydration payloads via base64 atob wrappers to avoid HTML script-tag escaping pitfalls during server-side rendering."}"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+        let vp_b64_html = format!(
+            r#"<!doctype html><html><body><script>window.__VP_SITE_DATA__ = JSON.parse(atob("{b64}"));</script></body></html>"#
+        );
+        let vp_b64 = extract_ssr_hydration(&vp_b64_html, "https://docs.example.test/b64")
+            .expect("should extract base64 VitePress payload");
+        assert_eq!(vp_b64.kind, SsrPayloadKind::VitePressData);
+        assert_eq!(vp_b64.title.as_deref(), Some("VitePress Base64 Hydration"));
+
+        // 3. VuePress `window.__VUEPRESS_SSR_CONTEXT__` with CJK content.
+        let vuepress_html = r#"<!doctype html><html><body>
+            <script>window.__VUEPRESS_SSR_CONTEXT__ = {"page":{"title":"VuePress日本語ドキュメント抽出","frontmatter":{"description":"VuePressのSSRコンテキストから本文とメタデータを高速に抽出する検証テストです。"},"content":"VuePressやVitePressで構築された技術ドキュメントサイトは、ハイドレーション用のページデータをインラインスクリプトに埋め込むため、ゼロDOM抽出で高速に本文を取得できます。"}};</script>
+        </body></html>"#;
+
+        let vuepress = extract_ssr_hydration(vuepress_html, "https://vuepress.example.jp/guide")
+            .expect("should extract VuePress CJK payload");
+        assert_eq!(vuepress.kind, SsrPayloadKind::VitePressData);
+        assert_eq!(
+            vuepress.title.as_deref(),
+            Some("VuePress日本語ドキュメント抽出")
+        );
+        assert!(vuepress.html.contains("ゼロDOM抽出で高速に本文を取得"));
+    }
+
+    #[test]
+    fn extracts_json_ld_scholarly_and_editorial_articles_with_metadata() {
+        let scholarly_html = r#"<!doctype html><html><head>
+            <script type="application/ld+json">
+            /*<![CDATA[*/
+            {
+                "@context": "https://schema.org",
+                "@graph": [
+                    {"@type": "WebSite", "name": "Academic Press"},
+                    {
+                        "@type": ["ScholarlyArticle", "Article"],
+                        "headline": "Zero-DOM Structured Extraction for Web Agents",
+                        "author": [
+                            {"@type": "Person", "name": "Dr. Kenji Sato"},
+                            {"@type": "Person", "givenName": "Elena", "familyName": "Vance"}
+                        ],
+                        "datePublished": "2026-11-20",
+                        "dateModified": "2026-12-01",
+                        "identifier": [
+                            {"@type": "PropertyValue", "propertyID": "DOI", "value": "https://doi.org/10.1145/3600000.3600123"}
+                        ],
+                        "citation": [
+                            "https://arxiv.org/abs/2501.01234",
+                            {"@type": "CreativeWork", "url": "https://doi.org/10.1038/s41586-026-00001-x"}
+                        ],
+                        "abstract": "We present a single-pass byte-scanning extractor for embedded JSON-LD scholarly payloads.",
+                        "articleBody": "Modern editorial and academic publishers embed rich Schema.org JSON-LD blocks directly in HTML head elements.\n\nBy parsing ScholarlyArticle, NewsArticle, BlogPosting, and TechArticle nodes directly without constructing a DOM tree, retrieval pipelines recover full prose, authors, publication dates, and DOI citation graphs in under two milliseconds."
+                    }
+                ]
+            }
+            /*]]>*/
+            </script>
+        </head><body><div id="app"></div></body></html>"#;
+
+        let article = extract_json_ld_article(scholarly_html, "https://journal.example.org/p/123")
+            .expect("should extract ScholarlyArticle from @graph");
+        assert_eq!(article.schema_type.as_deref(), Some("ScholarlyArticle"));
+        assert_eq!(
+            article.title.as_deref(),
+            Some("Zero-DOM Structured Extraction for Web Agents")
+        );
+        assert_eq!(article.authors, vec!["Dr. Kenji Sato", "Elena Vance"]);
+        assert_eq!(article.date_published.as_deref(), Some("2026-11-20"));
+        assert_eq!(article.date_modified.as_deref(), Some("2026-12-01"));
+        assert_eq!(article.doi.as_deref(), Some("10.1145/3600000.3600123"));
+        assert!(article
+            .citation_links
+            .contains(&"https://doi.org/10.1145/3600000.3600123".to_owned()));
+        assert!(article
+            .citation_links
+            .contains(&"https://arxiv.org/abs/2501.01234".to_owned()));
+        assert!(article
+            .citation_links
+            .contains(&"https://doi.org/10.1038/s41586-026-00001-x".to_owned()));
+
+        let hydrated = extract_ssr_hydration(scholarly_html, "https://journal.example.org/p/123")
+            .expect("should hydrate ScholarlyArticle via extract_ssr_hydration");
+        assert_eq!(hydrated.kind, SsrPayloadKind::JsonLd);
+        assert!(hydrated
+            .html
+            .contains("data-schema-type=\"ScholarlyArticle\""));
+        assert!(hydrated
+            .html
+            .contains("<meta name=\"author\" content=\"Dr. Kenji Sato\">"));
+        assert!(hydrated
+            .html
+            .contains("<meta property=\"article:published_time\" content=\"2026-11-20\">"));
+        assert!(hydrated
+            .html
+            .contains("<meta name=\"citation_doi\" content=\"10.1145/3600000.3600123\">"));
+        assert!(hydrated.html.contains("data-ssr-citations=\"true\""));
+
+        // TechArticle & BlogPosting with unescaped newline in JSON string + CJK text.
+        let tech_html = "<!doctype html><html><head><script type=\"application/ld+json\">{\n\
+            \"@context\": \"https://schema.org\",\n\
+            \"@type\": \"TechArticle\",\n\
+            \"headline\": \"Rust高速パーサー設計とベンチマーク\",\n\
+            \"author\": \"Masaki Inoue\",\n\
+            \"datePublished\": \"2026-12-15\",\n\
+            \"articleBody\": \"ゼロDOMバイトスキャンによる構造化データ抽出は、大規模HTML文書でもキャッシュ効率が高く、ヘッドレスブラウザを起動せずに主要な本文と引用情報を取得できます。\n改行文字が直接含まれるCMS出力のJSON-LDでも安全にパースされます。\"\n\
+        }</script></head><body></body></html>";
+
+        let tech = extract_json_ld_article(tech_html, "https://tech.example.jp/rust-parser")
+            .expect("should extract TechArticle with raw newline & CJK");
+        assert_eq!(tech.schema_type.as_deref(), Some("TechArticle"));
+        assert_eq!(tech.authors, vec!["Masaki Inoue"]);
+        assert_eq!(tech.date_published.as_deref(), Some("2026-12-15"));
+        let tech_hydrated = extract_ssr_hydration(tech_html, "https://tech.example.jp/rust-parser")
+            .expect("should hydrate TechArticle");
+        assert_eq!(tech_hydrated.kind, SsrPayloadKind::JsonLd);
+        assert!(tech_hydrated.html.contains("ゼロDOMバイトスキャン"));
+    }
+
+    #[test]
+    fn handles_malformed_scripts_comments_and_non_spa_fast_miss() {
+        let malformed = r#"<!doctype html><html><head>
+            <!-- <script type="application/ld+json">{"@type":"Article","headline":"Commented Out","articleBody":"Should never be extracted because it is inside an HTML comment block."}</script> -->
+            <script id="__VP_PAGE_DATA__" />
+            <script type="application/ld+json">{"@type":"NewsArticle","headline":"Truncated"
+            <script>window.__remixContext = { broken: [1, 2, };</script>
+            <script type="application/json" data-sveltekit-fetched>not valid json</script>
+        </head><body><p>Normal page body.</p></body></html>"#;
+
+        assert!(extract_ssr_hydration(malformed, "https://example.test/bad").is_none());
+        assert!(extract_json_ld_article(malformed, "https://example.test/bad").is_none());
+
+        // Non-SPA HTML with lots of hyphens, underscores, and ordinary scripts must fast-miss.
+        let mut clean_html = String::with_capacity(64 * 1024);
+        clean_html
+            .push_str("<!doctype html><html><head><title>Plain Static Site</title></head><body>");
+        for i in 0..400 {
+            let _ = write!(
+                clean_html,
+                "<section class=\"article-section-item\" data-row-index=\"{i}\"><p>Plain editorial paragraph_value with normal prose and 1 + 2 = 3 arithmetic.</p></section>"
+            );
+        }
+        clean_html
+            .push_str("<script>const my_var = 42; console.log(my_var);</script></body></html>");
+        assert!(!has_ssr_markers(clean_html.as_bytes()));
+        assert!(!has_json_ld_markers(clean_html.as_bytes()));
+        assert!(extract_ssr_hydration(&clean_html, "https://example.test/plain").is_none());
+        assert!(extract_json_ld_article(&clean_html, "https://example.test/plain").is_none());
+    }
+
+    #[test]
+    #[ignore = "Run with --release -- --ignored --nocapture for Loop 6-06 micro-benchmarks"]
+    fn bench_loop6_06_tier15_structured_coverage() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. 400 KB non-matching static HTML (with realistic hyphens, underscores, scripts).
+        let mut clean_400k = String::with_capacity(420_000);
+        clean_400k.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Static Docs</title></head><body><main>");
+        let mut i = 0usize;
+        while clean_400k.len() < 400_000 {
+            let _ = write!(
+                clean_400k,
+                "<article class=\"post-card-item\" data-item-id=\"row_{i}\"><h2>Section Heading {i}</h2><p>Ordinary server-rendered HTML prose with hyphenated-words, snake_case_identifiers, and a + b formulas but no SPA hydration markers.</p></article>"
+            );
+            i += 1;
+        }
+        clean_400k.push_str(
+            "<script>const app_cfg = { debug_mode: false };</script></main></body></html>",
+        );
+
+        // 2. SvelteKit (`__sveltekit_*` devalue + `data-sveltekit-fetched`).
+        let svelte_html = r#"<!doctype html><html><body>
+            <script>{ __sveltekit_a1b2c3 = { base: "" }; const data = [{type:"data",data:{layout:void 0},uses:{}},{type:"data",data:{article:{title:"SvelteKit Benchmark Article",body:"SvelteKit zero-DOM extraction parses inline devalue object literals and fetched API envelopes cleanly in pure Rust without launching a headless browser, preserving structured prose and low latency across modern SPA deployments."}},uses:{}}]; }</script>
+            <script type="application/json" data-sveltekit-fetched data-url="/api/article">{"status":200,"headers":{},"body":"{\"summary\":\"Additional fetched structured summary for the SvelteKit benchmark page.\"}"}</script>
+        </body></html>"#;
+
+        // 3. Remix (`window.__remixContext`).
+        let remix_html = r#"<!doctype html><html><body>
+            <script>window.__remixContext = {"url":"/articles/bench","state":{"loaderData":{"root":{"site":"Example"},"routes/articles.$slug":{"title":"Remix Benchmark Article","articleBody":"Remix embeds full loaderData inside window.__remixContext so Tier 1.5 zero-DOM extraction recovers the article body in microseconds without launching Chrome or evaluating untrusted JavaScript bundles on the client."}}}};</script>
+        </body></html>"#;
+
+        // 4. VitePress (`window.__VP_PAGE_DATA__`).
+        let vitepress_html = r#"<!doctype html><html><body>
+            <script>window.__VP_PAGE_DATA__ = JSON.parse("{\"title\":\"VitePress Benchmark Docs\",\"description\":\"Fast static site generator documentation payload with structured frontmatter and headings.\",\"headers\":[{\"level\":2,\"title\":\"Performance\"}],\"content\":\"VitePress embeds structured markdown metadata, headings, and page content inside hydration payloads that Tier 1.5 extracts directly on HTTP without launching a browser.\"}");</script>
+        </body></html>"#;
+
+        // 5. JSON-LD (`ScholarlyArticle` in `@graph`).
+        let jsonld_html = r#"<!doctype html><html><head><script type="application/ld+json">{
+            "@context":"https://schema.org",
+            "@graph":[
+                {"@type":"ScholarlyArticle","headline":"JSON-LD Zero-DOM Benchmark Paper","author":[{"@type":"Person","name":"Ada Lovelace"},{"@type":"Person","name":"Alan Turing"}],"datePublished":"2026-12-15","identifier":{"@type":"PropertyValue","propertyID":"DOI","value":"10.1145/9999999.1234567"},"citation":["https://arxiv.org/abs/2612.00001"],"articleBody":"Schema.org JSON-LD ScholarlyArticle blocks embed complete article prose alongside structured authorship, publication dates, and DOI citation metadata for fast zero-DOM extraction without building an HTML DOM tree or launching Chrome."}
+            ]
+        }</script></head><body><div id="root"></div></body></html>"#;
+
+        let bench = |name: &str, iters: u32, bytes: usize, mut f: Box<dyn FnMut()>| -> f64 {
+            for _ in 0..10 {
+                f();
+            }
+            let start = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            let elapsed = start.elapsed();
+            let us_per_op = elapsed.as_secs_f64() * 1e6 / f64::from(iters);
+            let mb_s = (bytes as f64 / (1024.0 * 1024.0)) / (us_per_op / 1e6);
+            println!("{name:<52} | {us_per_op:>8.2} µs/op | {mb_s:>8.1} MiB/s ({bytes} B)");
+            us_per_op
+        };
+
+        let miss_us = bench(
+            "MISS  extract_ssr_hydration (400KB non-SPA HTML)",
+            2_000,
+            clean_400k.len(),
+            Box::new(|| {
+                let res = extract_ssr_hydration(&clean_400k, "https://example.test/static");
+                assert!(res.is_none());
+                black_box(res);
+            }),
+        );
+        let svelte_us = bench(
+            "HIT   extract_ssr_hydration (SvelteKit)",
+            5_000,
+            svelte_html.len(),
+            Box::new(|| {
+                let res = extract_ssr_hydration(svelte_html, "https://example.test/svelte");
+                assert_eq!(
+                    res.as_ref().map(|r| r.kind),
+                    Some(SsrPayloadKind::SvelteKitData)
+                );
+                black_box(res);
+            }),
+        );
+        let remix_us = bench(
+            "HIT   extract_ssr_hydration (Remix)",
+            5_000,
+            remix_html.len(),
+            Box::new(|| {
+                let res = extract_ssr_hydration(remix_html, "https://example.test/remix");
+                assert_eq!(
+                    res.as_ref().map(|r| r.kind),
+                    Some(SsrPayloadKind::RemixContext)
+                );
+                black_box(res);
+            }),
+        );
+        let vp_us = bench(
+            "HIT   extract_ssr_hydration (VitePress)",
+            5_000,
+            vitepress_html.len(),
+            Box::new(|| {
+                let res = extract_ssr_hydration(vitepress_html, "https://example.test/vp");
+                assert_eq!(
+                    res.as_ref().map(|r| r.kind),
+                    Some(SsrPayloadKind::VitePressData)
+                );
+                black_box(res);
+            }),
+        );
+        let jsonld_us = bench(
+            "HIT   extract_ssr_hydration (JSON-LD Scholarly)",
+            5_000,
+            jsonld_html.len(),
+            Box::new(|| {
+                let res = extract_ssr_hydration(jsonld_html, "https://example.test/paper");
+                assert_eq!(res.as_ref().map(|r| r.kind), Some(SsrPayloadKind::JsonLd));
+                black_box(res);
+            }),
+        );
+        let jsonld_meta_us = bench(
+            "HIT   extract_json_ld_article (ScholarlyArticle)",
+            5_000,
+            jsonld_html.len(),
+            Box::new(|| {
+                let res = extract_json_ld_article(jsonld_html, "https://example.test/paper");
+                assert!(res.is_some());
+                black_box(res);
+            }),
+        );
+
+        assert!(
+            miss_us < 350.0,
+            "400KB non-SPA miss path regressed: {miss_us:.2} µs >= 350 µs"
+        );
+        assert!(svelte_us < 2000.0);
+        assert!(remix_us < 2000.0);
+        assert!(vp_us < 2000.0);
+        assert!(jsonld_us < 2000.0);
+        assert!(jsonld_meta_us < 2000.0);
     }
 }
