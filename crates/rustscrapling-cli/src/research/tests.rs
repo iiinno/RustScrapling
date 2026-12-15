@@ -1647,3 +1647,212 @@ fn benchmark_swarm_authority_ranking_500_candidates() {
         avg_us
     );
 }
+
+#[test]
+fn citations_preserve_inline_links_and_canonical_ids_in_jsonl_and_md() {
+    use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
+    use rustscrapling_extract::{
+        extract_primary_links_from_dom, extract_with_provenance, sha256_digest, ProvenanceMeta,
+    };
+
+    let url = "https://arxiv.org/abs/2401.12345v2";
+    let html = r#"<!doctype html>
+<html>
+<head>
+  <title>Sub-Second Web Research Pipelines</title>
+  <meta name="citation_doi" content="10.1145/3600000.3600001">
+</head>
+<body>
+  <article>
+    <h1>Sub-Second Web Research Pipelines</h1>
+    <p>Modern retrieval systems follow the <a href="https://www.rfc-editor.org/rfc/rfc9114">HTTP/3 specification</a> and build on <a href="https://github.com/iiinno/RustScrapling">RustScrapling core</a> for fast HTML extraction without browser overhead.</p>
+    <p>Benchmark comparisons against <a href="https://docs.rs/tokio/latest/tokio/">Tokio async runtime</a> confirm bounded tail latency under concurrent Swarm fan-out.</p>
+  </article>
+</body>
+</html>"#;
+
+    let meta = ProvenanceMeta {
+        source_url: url.to_string(),
+        fetched_at_unix_ms: 1_700_000_000_000,
+        status: 200,
+    };
+    let mut doc = extract_with_provenance(html, &meta, Some("research pipelines")).unwrap();
+    let dom = parse_html5(html, &Html5Options::default()).unwrap();
+    let (_, primary_links) = extract_primary_links_from_dom(&dom, &doc.source_url);
+    let inline_links = super::citations::extract_inline_links_from_dom(&dom, &doc.source_url);
+    let canonical_ids = super::citations::extract_canonical_identifiers(&doc.source_url, html);
+
+    assert!(canonical_ids.iter().any(|id| id == "arXiv:2401.12345"));
+    assert!(canonical_ids
+        .iter()
+        .any(|id| id == "10.1145/3600000.3600001"));
+    assert!(inline_links.len() >= 3);
+
+    let attached = super::citations::enrich_provenance_citations(
+        &mut doc,
+        &inline_links,
+        &primary_links,
+        &canonical_ids,
+    );
+    assert!(
+        attached >= 4,
+        "expected >= 4 citations attached, got {attached}"
+    );
+
+    // Verify JSONL contains inline Markdown links, canonical IDs, and valid SHA-256 hashes.
+    let jsonl = doc.to_jsonl().unwrap();
+    assert!(jsonl.contains("[HTTP/3 specification](https://www.rfc-editor.org/rfc/rfc9114)"));
+    assert!(jsonl.contains("[RustScrapling core](https://github.com/iiinno/RustScrapling)"));
+    assert!(jsonl.contains("arXiv:2401.12345"));
+    assert!(jsonl.contains("10.1145/3600000.3600001"));
+    assert!(jsonl.contains("References: "));
+
+    for block in &doc.blocks {
+        assert_eq!(
+            block.content_hash,
+            sha256_digest(block.text.as_bytes()),
+            "content_hash must stay cryptographically consistent after citation enrichment"
+        );
+    }
+
+    // Verify citation density >= 3.0 per 1K chars of concatenated block text.
+    let total_chars: usize = doc.blocks.iter().map(|b| b.text.chars().count()).sum();
+    let url_count = doc
+        .blocks
+        .iter()
+        .map(|b| b.text.matches("https://").count())
+        .sum::<usize>();
+    let density = (url_count as f64) * 1000.0 / (total_chars.max(1) as f64);
+    assert!(
+        density >= 3.0,
+        "expected citation density >= 3.0 / 1K chars, got {density:.2}"
+    );
+
+    // Verify compact Markdown keeps References even under tight character capping.
+    let mut compact_md = doc.to_compact_markdown_capped(140);
+    super::citations::ensure_markdown_references(&mut compact_md, &doc);
+    assert!(compact_md.contains("References: "));
+    assert!(compact_md.contains("https://arxiv.org/abs/2401.12345v2"));
+}
+
+#[test]
+fn authority_ranking_boosts_four_unique_primary_domains() {
+    let mut inputs = Vec::new();
+    for i in 0..6 {
+        inputs.push(AuthorityUrlInput {
+            url: format!("https://arxiv.org/abs/2501.0000{i}"),
+            title: format!("ArXiv Paper #{i} on Neural Retrieval"),
+            snippet: "Primary preprint".to_string(),
+            original_rank: i,
+        });
+    }
+    for i in 0..4 {
+        inputs.push(AuthorityUrlInput {
+            url: format!("https://docs.rs/crate-{i}/latest/crate_{i}/"),
+            title: format!("Rust Crate Docs #{i}"),
+            snippet: "Official documentation".to_string(),
+            original_rank: 6 + i,
+        });
+    }
+    inputs.push(AuthorityUrlInput {
+        url: "https://github.com/rust-lang/rust/releases/tag/1.85.0".to_string(),
+        title: "Rust 1.85.0 Release Notes".to_string(),
+        snippet: "Official release".to_string(),
+        original_rank: 10,
+    });
+    inputs.push(AuthorityUrlInput {
+        url: "https://www.rfc-editor.org/rfc/rfc9114".to_string(),
+        title: "RFC 9114: HTTP/3".to_string(),
+        snippet: "IETF standard specification".to_string(),
+        original_rank: 11,
+    });
+    inputs.push(AuthorityUrlInput {
+        url: "https://www.w3.org/TR/html52/".to_string(),
+        title: "HTML 5.2 W3C Recommendation".to_string(),
+        snippet: "W3C specification".to_string(),
+        original_rank: 12,
+    });
+
+    let cfg = AuthorityRankConfig {
+        limit: 6,
+        max_per_host: 2,
+        ..AuthorityRankConfig::default()
+    };
+    let selected = select_authority_diverse_urls(inputs, &cfg);
+    assert_eq!(selected.len(), 6);
+    let unique_primary_hosts: HashSet<&str> = selected
+        .iter()
+        .filter(|s| s.tier.is_primary())
+        .map(|s| s.host.as_str())
+        .collect();
+    assert!(
+        unique_primary_hosts.len() >= 4,
+        "expected >= 4 unique primary domains in top 6, got {:?}",
+        unique_primary_hosts
+    );
+}
+
+#[test]
+fn fetch_quorum_and_tail_grace_helpers_are_bounded() {
+    assert_eq!(super::runner::compute_fetch_quorum_target(1), 1);
+    assert_eq!(super::runner::compute_fetch_quorum_target(2), 2);
+    assert_eq!(super::runner::compute_fetch_quorum_target(4), 3);
+    assert_eq!(super::runner::compute_fetch_quorum_target(8), 6);
+    assert_eq!(
+        super::runner::compute_tail_grace_duration(std::time::Duration::from_secs(15)),
+        std::time::Duration::from_millis(1200)
+    );
+    assert_eq!(
+        super::runner::compute_tail_grace_duration(std::time::Duration::from_millis(400)),
+        std::time::Duration::from_millis(250)
+    );
+}
+
+#[test]
+fn benchmark_swarm_diversity_and_citation_formatting_500() {
+    use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
+    use rustscrapling_extract::{
+        extract_primary_links_from_dom, extract_with_provenance, ProvenanceMeta,
+    };
+
+    let html = r#"<!doctype html><html><head><title>QUIC & HTTP/3 Spec</title>
+<meta name="citation_doi" content="10.17487/RFC9114"></head><body><article>
+<p>The <a href="https://www.rfc-editor.org/rfc/rfc9000">QUIC transport protocol</a> underpins
+<a href="https://www.rfc-editor.org/rfc/rfc9114">HTTP/3 framing</a> and is implemented in
+<a href="https://github.com/quinn-rs/quinn">quinn-rs</a> with benchmarks on
+<a href="https://docs.rs/quinn/latest/quinn/">docs.rs</a>.</p>
+</article></body></html>"#;
+
+    let meta = ProvenanceMeta {
+        source_url: "https://arxiv.org/abs/2501.09999".to_string(),
+        fetched_at_unix_ms: 1_700_000_000_000,
+        status: 200,
+    };
+    let base_doc = extract_with_provenance(html, &meta, Some("http3 quic")).unwrap();
+    let dom = parse_html5(html, &Html5Options::default()).unwrap();
+    let (_, primary_links) = extract_primary_links_from_dom(&dom, &base_doc.source_url);
+    let inline_links = super::citations::extract_inline_links_from_dom(&dom, &base_doc.source_url);
+    let canonical_ids = super::citations::extract_canonical_identifiers(&base_doc.source_url, html);
+
+    let t0 = std::time::Instant::now();
+    let iters = 500usize;
+    let mut last_jsonl = String::new();
+    for _ in 0..iters {
+        let mut doc = base_doc.clone();
+        let _ = super::citations::enrich_provenance_citations(
+            &mut doc,
+            &inline_links,
+            &primary_links,
+            &canonical_ids,
+        );
+        last_jsonl = doc.to_jsonl().unwrap();
+    }
+    let avg_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    assert!(last_jsonl.contains("References: "));
+    eprintln!(
+        "BENCH_CITATION_ENRICH_JSONL_500: iters={} avg_us={:.1} jsonl_bytes={}",
+        iters,
+        avg_us,
+        last_jsonl.len()
+    );
+}

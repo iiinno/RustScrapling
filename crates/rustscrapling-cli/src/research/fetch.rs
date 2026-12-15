@@ -379,6 +379,9 @@ pub(super) async fn fetch_one_timed(
             is_pdf: true,
         });
         doc.apply_source_signal(&signal);
+        let canonical_ids =
+            super::citations::extract_canonical_identifiers(&doc.source_url, &page.text);
+        let _ = super::citations::enrich_provenance_citations(&mut doc, &[], &[], &canonical_ids);
         let extract_ms = extract_started.elapsed().as_millis() as u64;
         return Ok((
             digest,
@@ -418,31 +421,40 @@ pub(super) async fn fetch_one_timed(
         ));
     }
 
-    let (outbound_link_count, primary_links, author, published_at, modified_at, headings) =
-        match parse_html5(&html, &Html5Options::default()) {
-            Ok(dom) => {
-                let (outbound, cands) = extract_primary_links_from_dom(&dom, &doc.source_url);
-                match extract_dom(
-                    &dom,
-                    ExtractOptions {
-                        page_url: Some(&doc.source_url),
-                        query: Some(query),
-                        content_language: None,
-                    },
-                ) {
-                    Ok(page) => (
-                        outbound,
-                        cands,
-                        page.metadata.author,
-                        page.metadata.published_at,
-                        page.metadata.modified_at,
-                        page.headings,
-                    ),
-                    Err(_) => (outbound, cands, None, None, None, Vec::new()),
-                }
+    let (
+        outbound_link_count,
+        primary_links,
+        inline_links,
+        author,
+        published_at,
+        modified_at,
+        headings,
+    ) = match parse_html5(&html, &Html5Options::default()) {
+        Ok(dom) => {
+            let (outbound, cands) = extract_primary_links_from_dom(&dom, &doc.source_url);
+            let inline = super::citations::extract_inline_links_from_dom(&dom, &doc.source_url);
+            match extract_dom(
+                &dom,
+                ExtractOptions {
+                    page_url: Some(&doc.source_url),
+                    query: Some(query),
+                    content_language: None,
+                },
+            ) {
+                Ok(page) => (
+                    outbound,
+                    cands,
+                    inline,
+                    page.metadata.author,
+                    page.metadata.published_at,
+                    page.metadata.modified_at,
+                    page.headings,
+                ),
+                Err(_) => (outbound, cands, inline, None, None, None, Vec::new()),
             }
-            Err(_) => (0, Vec::new(), None, None, None, Vec::new()),
-        };
+        }
+        Err(_) => (0, Vec::new(), Vec::new(), None, None, None, Vec::new()),
+    };
 
     if let Err(reason) = filters.check_date(
         published_at.as_deref(),
@@ -465,6 +477,13 @@ pub(super) async fn fetch_one_timed(
         is_pdf: false,
     });
     doc.apply_source_signal(&signal);
+    let canonical_ids = super::citations::extract_canonical_identifiers(&doc.source_url, &html);
+    let _ = super::citations::enrich_provenance_citations(
+        &mut doc,
+        &inline_links,
+        &primary_links,
+        &canonical_ids,
+    );
     let extract_ms = extract_started.elapsed().as_millis() as u64;
     Ok((
         digest,

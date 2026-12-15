@@ -4,6 +4,7 @@
 //! deduplication -> optional WARC archive -> mechanically cited Markdown / JSONL output
 //! from §4.1 provenance.
 
+pub(crate) mod citations;
 mod fetch;
 pub(crate) mod query_expand;
 pub(crate) mod runner;

@@ -2,7 +2,7 @@
 //! `<link rel="amphtml">` discovery, JSON/oEmbed payload normalization, and
 //! source provenance metadata (Issue #132).
 
-use crate::limitbreak::PlaybookIndex;
+use crate::limitbreak::{CompiledPlaybook, PlaybookIndex};
 use crate::plugins::PlaybookSpec;
 use crate::util::escape_html;
 use crate::{FetchError, FetchErrorKind};
@@ -11,7 +11,7 @@ use rustscrapling_select::css::css;
 use rustscrapling_select::Selection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use url::{form_urlencoded, Url};
 
@@ -355,45 +355,45 @@ pub fn discover_amphtml_url(html: &str, base_url: &str) -> Option<String> {
 /// Check whether `candidate_host` belongs to the same first-party site as
 /// `origin_host` (exact match, IP match, or shared registrable root domain).
 fn is_first_party_host(origin_host: &str, candidate_host: &str) -> bool {
-    let a = origin_host
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let b = candidate_host
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if a == b {
+    let a = origin_host.trim().trim_end_matches('.');
+    let b = candidate_host.trim().trim_end_matches('.');
+    if a.eq_ignore_ascii_case(b) {
         return true;
     }
     if a.parse::<std::net::IpAddr>().is_ok() || b.parse::<std::net::IpAddr>().is_ok() {
         return false;
     }
-    registrable_suffix(&a) == registrable_suffix(&b)
+    registrable_suffix(a).eq_ignore_ascii_case(registrable_suffix(b))
 }
 
 fn registrable_suffix(host: &str) -> &str {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() <= 2 {
+    let mut riter = host.rsplit('.');
+    let Some(last) = riter.next() else {
         return host;
-    }
-    // Handle common two-part public suffixes like `.co.uk`, `.co.jp`, `.com.au`.
-    let last = parts[parts.len() - 1];
-    let second_last = parts[parts.len() - 2];
-    let take = if last.len() == 2
-        && matches!(
-            second_last,
-            "co" | "ne" | "or" | "go" | "ac" | "com" | "net" | "org" | "gov" | "edu"
-        )
-        && parts.len() >= 3
-    {
-        3
-    } else {
-        2
     };
-    let start_idx = parts.len() - take;
-    let offset: usize = parts[..start_idx].iter().map(|p| p.len() + 1).sum();
-    &host[offset..]
+    let Some(second_last) = riter.next() else {
+        return host;
+    };
+    let Some(third_last) = riter.next() else {
+        return host;
+    };
+    let two_part_tld = last.len() == 2
+        && (second_last.eq_ignore_ascii_case("co")
+            || second_last.eq_ignore_ascii_case("ne")
+            || second_last.eq_ignore_ascii_case("or")
+            || second_last.eq_ignore_ascii_case("go")
+            || second_last.eq_ignore_ascii_case("ac")
+            || second_last.eq_ignore_ascii_case("com")
+            || second_last.eq_ignore_ascii_case("net")
+            || second_last.eq_ignore_ascii_case("org")
+            || second_last.eq_ignore_ascii_case("gov")
+            || second_last.eq_ignore_ascii_case("edu"));
+    let suffix_len = if two_part_tld {
+        third_last.len() + 1 + second_last.len() + 1 + last.len()
+    } else {
+        second_last.len() + 1 + last.len()
+    };
+    &host[host.len() - suffix_len..]
 }
 
 /// Normalize an alternate endpoint payload into HTML bytes and headers so that
@@ -876,6 +876,316 @@ impl LearnedHttpPlaybook {
     }
 }
 
+/// Fast zero-allocation ASCII host slice extractor for clean HTTP(S) URLs.
+/// Returns `None` for non-HTTP(S), IPv6 (`[...]`), userinfo (`@`), or non-ASCII
+/// authorities so callers can fall back to `url::Url::parse`.
+#[inline]
+pub fn extract_ascii_host_slice(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let after_scheme = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &trimmed[8..]
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let auth_end = after_scheme
+        .as_bytes()
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty() {
+        return None;
+    }
+    let mut colon_pos = None;
+    for (i, &b) in authority.as_bytes().iter().enumerate() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' => {}
+            b':' if colon_pos.is_none() => colon_pos = Some(i),
+            _ => return None,
+        }
+    }
+    let host = match colon_pos {
+        Some(pos) => {
+            let port_str = &authority[pos + 1..];
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return None;
+            }
+            &authority[..pos]
+        }
+        None => authority,
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Rung 0 fast-path URL lookup against a [`PlaybookIndex`].
+///
+/// Extracts the host slice with zero heap allocations for clean ASCII HTTP(S)
+/// URLs and dispatches directly to [`PlaybookIndex::match_host`], falling back
+/// to [`PlaybookIndex::match_url`] only for exotic/non-ASCII URLs.
+#[inline]
+pub fn match_playbook_url_fast<'a>(
+    index: &'a PlaybookIndex,
+    url: &str,
+) -> Option<&'a CompiledPlaybook> {
+    if index.is_empty() {
+        return None;
+    }
+    if let Some(host) = extract_ascii_host_slice(url) {
+        return index.match_host(host);
+    }
+    index.match_url(url)
+}
+
+#[derive(Debug, Clone)]
+enum PathPatternSegment {
+    Literal(String),
+    Capture(usize),
+}
+
+#[derive(Debug, Clone)]
+struct CompiledLearnedPlaybook {
+    playbook: LearnedHttpPlaybook,
+    segments: Vec<PathPatternSegment>,
+    /// Pre-lowercased first literal segment for O(1) prefix rejection.
+    first_literal: Option<(usize, String)>,
+}
+
+impl CompiledLearnedPlaybook {
+    fn compile(playbook: LearnedHttpPlaybook) -> Self {
+        let mut segments = Vec::new();
+        let mut first_literal = None;
+        for seg in playbook
+            .page_path_pattern
+            .split('/')
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                if let Ok(idx) = inner.parse::<usize>() {
+                    segments.push(PathPatternSegment::Capture(idx));
+                    continue;
+                }
+            }
+            let pos = segments.len();
+            let low = seg.to_ascii_lowercase();
+            if first_literal.is_none() {
+                first_literal = Some((pos, low.clone()));
+            }
+            segments.push(PathPatternSegment::Literal(low));
+        }
+        Self {
+            playbook,
+            segments,
+            first_literal,
+        }
+    }
+
+    #[inline]
+    fn match_and_capture<'a>(&self, path: &'a str, captures: &mut [Option<&'a str>; 8]) -> bool {
+        let mut seg_idx = 0usize;
+        for actual in path.split('/').filter(|s| !s.is_empty()) {
+            let Some(pat) = self.segments.get(seg_idx) else {
+                return false;
+            };
+            match pat {
+                PathPatternSegment::Literal(lit) => {
+                    if !actual.eq_ignore_ascii_case(lit) {
+                        return false;
+                    }
+                }
+                PathPatternSegment::Capture(cap_idx) => {
+                    if *cap_idx == 0 || *cap_idx > captures.len() || !is_safe_path_capture(actual) {
+                        return false;
+                    }
+                    captures[*cap_idx - 1] = Some(actual);
+                }
+            }
+            seg_idx += 1;
+        }
+        seg_idx == self.segments.len()
+    }
+}
+
+/// Rung 0 pre-indexed lookup table for [`LearnedHttpPlaybook`] replay.
+///
+/// Indexes playbooks by normalized bare host (and wildcard domain suffix) plus
+/// pre-compiled path segment patterns with first-literal fast-path rejection,
+/// enabling sub-microsecond, zero-allocation host/pattern matching and direct
+/// Tier 1 HTTP API URL replay.
+#[derive(Debug, Clone, Default)]
+pub struct LearnedPlaybookIndex {
+    entries: Vec<CompiledLearnedPlaybook>,
+    /// Lowercase bare host (without `www.` or `*.`) -> entry indices.
+    by_host: HashMap<String, Vec<usize>>,
+    /// Wildcard suffix domain (without `*.`) -> entry indices.
+    by_suffix: HashMap<String, Vec<usize>>,
+}
+
+impl LearnedPlaybookIndex {
+    pub fn build(playbooks: Vec<LearnedHttpPlaybook>) -> Self {
+        let mut index = Self::default();
+        index.entries.reserve(playbooks.len());
+        for pb in playbooks {
+            index.insert(pb);
+        }
+        index
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn insert(&mut self, playbook: LearnedHttpPlaybook) {
+        let pat_trimmed = playbook.domain_pattern.trim().trim_end_matches('.');
+        let is_wildcard = pat_trimmed.starts_with("*.");
+        let bare = pat_trimmed
+            .strip_prefix("*.")
+            .or_else(|| strip_prefix_ignore_ascii_case(pat_trimmed, "www."))
+            .unwrap_or(pat_trimmed)
+            .to_ascii_lowercase();
+        let pos = self.entries.len();
+        self.entries
+            .push(CompiledLearnedPlaybook::compile(playbook));
+        if bare.is_empty() {
+            return;
+        }
+        if is_wildcard {
+            self.by_suffix.entry(bare).or_default().push(pos);
+        } else {
+            self.by_host.entry(bare.clone()).or_default().push(pos);
+            // Also allow subdomain matching consistent with `host_matches_domain_pattern`.
+            self.by_suffix.entry(bare).or_default().push(pos);
+        }
+    }
+
+    fn lookup_candidates<'a, F>(&'a self, host: &str, mut visit: F) -> Option<usize>
+    where
+        F: FnMut(&'a CompiledLearnedPlaybook) -> bool,
+    {
+        let trimmed = host.trim().trim_end_matches('.');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let bare_slice = strip_prefix_ignore_ascii_case(trimmed, "www.").unwrap_or(trimmed);
+        let normalized: std::borrow::Cow<'_, str> =
+            if bare_slice.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(bare_slice.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(bare_slice)
+            };
+        let key = normalized.as_ref();
+
+        if let Some(ids) = self.by_host.get(key) {
+            for &id in ids {
+                if visit(&self.entries[id]) {
+                    return Some(id);
+                }
+            }
+        }
+        if !self.by_suffix.is_empty() {
+            for (dot, _) in key.match_indices('.') {
+                let parent = &key[dot + 1..];
+                if let Some(ids) = self.by_suffix.get(parent) {
+                    for &id in ids {
+                        if visit(&self.entries[id]) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Match `target_page_url` against the pre-indexed learned playbooks in O(1)
+    /// host lookup + O(segments) zero-allocation pattern check.
+    pub fn match_url(&self, target_page_url: &str) -> Option<&LearnedHttpPlaybook> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if let Some(parts) = split_fast_http_url(target_page_url) {
+            let mut captures = [None; 8];
+            let id = self.lookup_candidates(parts.host, |entry| {
+                if let Some((pos, ref lit)) = entry.first_literal {
+                    let actual = parts.path.split('/').filter(|s| !s.is_empty()).nth(pos);
+                    if !actual.is_some_and(|s| s.eq_ignore_ascii_case(lit)) {
+                        return false;
+                    }
+                }
+                captures = [None; 8];
+                entry.match_and_capture(parts.path, &mut captures)
+            })?;
+            return Some(&self.entries[id].playbook);
+        }
+
+        let target = Url::parse(target_page_url).ok()?;
+        if !matches!(target.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = target.host_str()?;
+        let path = target.path();
+        let mut captures = [None; 8];
+        let id = self.lookup_candidates(host, |entry| {
+            captures = [None; 8];
+            entry.match_and_capture(path, &mut captures)
+        })?;
+        Some(&self.entries[id].playbook)
+    }
+
+    /// Match `target_page_url` and immediately resolve the direct Tier 1 HTTP API
+    /// URL in a single zero-parse fast pass.
+    pub fn resolve_url(&self, target_page_url: &str) -> Option<(&LearnedHttpPlaybook, String)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if let Some(parts) = split_fast_http_url(target_page_url) {
+            let mut matched_captures = [None; 8];
+            let id = self.lookup_candidates(parts.host, |entry| {
+                if let Some((pos, ref lit)) = entry.first_literal {
+                    let actual = parts.path.split('/').filter(|s| !s.is_empty()).nth(pos);
+                    if !actual.is_some_and(|s| s.eq_ignore_ascii_case(lit)) {
+                        return false;
+                    }
+                }
+                let mut caps = [None; 8];
+                if entry.match_and_capture(parts.path, &mut caps) {
+                    matched_captures = caps;
+                    true
+                } else {
+                    false
+                }
+            })?;
+            let pb = &self.entries[id].playbook;
+            let resolved = resolve_from_fast_parts(pb, target_page_url, &parts, &matched_captures)?;
+            return Some((pb, resolved));
+        }
+
+        let pb = self.match_url(target_page_url)?;
+        let resolved = resolve_playbook_url(pb, target_page_url)?;
+        Some((pb, resolved))
+    }
+
+    /// Match `target_page_url` and resolve its optional GraphQL `POST` request body.
+    pub fn resolve_request_body(
+        &self,
+        target_page_url: &str,
+    ) -> Option<(&LearnedHttpPlaybook, String)> {
+        let pb = self.match_url(target_page_url)?;
+        let body = resolve_playbook_request_body(pb, target_page_url)?;
+        Some((pb, body))
+    }
+}
+
 /// Rank all eligible API candidates for `page_url` by structured content
 /// richness, URL path/query alignment, and payload-to-noise ratio (highest first).
 pub fn rank_api_candidates(
@@ -891,10 +1201,7 @@ pub fn rank_api_candidates(
 
     let mut ranked = Vec::new();
     for (index, cand) in candidates.iter().enumerate() {
-        if !is_candidate_eligible(&page, cand) {
-            continue;
-        }
-        let Ok(api) = Url::parse(&cand.url) else {
+        let Some(api) = parse_eligible_candidate_url(&page, cand) else {
             continue;
         };
 
@@ -1002,6 +1309,17 @@ pub fn resolve_playbook_url(
     playbook: &LearnedHttpPlaybook,
     target_page_url: &str,
 ) -> Option<String> {
+    if let Some(parts) = split_fast_http_url(target_page_url) {
+        if !host_matches_domain_pattern(parts.host, &playbook.domain_pattern) {
+            return None;
+        }
+        let mut captures = [None; 8];
+        if !extract_fast_path_captures(&playbook.page_path_pattern, parts.path, &mut captures) {
+            return None;
+        }
+        return resolve_from_fast_parts(playbook, target_page_url, &parts, &captures);
+    }
+
     let (target, captures) = extract_playbook_captures(playbook, target_page_url)?;
     let resolved = substitute_template(&playbook.api_url_template, &target, &captures, false)?;
     let validated = Url::parse(&resolved).ok()?;
@@ -1027,6 +1345,49 @@ pub fn resolve_playbook_request_body(
     let body_template = playbook.request_body_template.as_deref()?;
     let (target, captures) = extract_playbook_captures(playbook, target_page_url)?;
     substitute_template(body_template, &target, &captures, true)
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_idx = n.len() - 1;
+    let last = n[last_idx];
+    for i in 0..=(h.len() - n.len()) {
+        let b = h[i];
+        if (b == first || b == first_upper)
+            && h[i + last_idx].to_ascii_lowercase() == last
+            && h[i..i + n.len()].eq_ignore_ascii_case(n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// Defensively strip sensitive/credential headers before persisting a playbook.
@@ -1071,161 +1432,227 @@ pub fn sanitize_playbook_headers(headers: &BTreeMap<String, String>) -> BTreeMap
     headers
         .iter()
         .filter_map(|(k, v)| {
-            let lower_k = k.to_ascii_lowercase();
-            if SENSITIVE_FRAGMENTS.iter().any(|f| lower_k.contains(f)) {
+            if v.len() > 256 {
                 return None;
             }
-            let ok = ALLOWED.iter().any(|a| lower_k == *a)
-                || lower_k.starts_with("sec-ch-ua")
-                || lower_k.starts_with("sec-fetch-")
-                || lower_k == "sec-gpc";
-            if !ok || v.len() > 256 {
+            if SENSITIVE_FRAGMENTS
+                .iter()
+                .any(|f| contains_ascii_ignore_case(k, f))
+            {
                 return None;
             }
-            let clean_val = if lower_k == "referer" {
-                Url::parse(v)
-                    .ok()
-                    .filter(|u| matches!(u.scheme(), "http" | "https"))
-                    .map(|mut u| {
-                        let _ = u.set_username("");
-                        let _ = u.set_password(None);
-                        u.set_query(None);
-                        u.set_fragment(None);
-                        u.to_string()
-                    })?
+            let ok = ALLOWED.iter().any(|a| k.eq_ignore_ascii_case(a))
+                || strip_prefix_ignore_ascii_case(k, "sec-ch-ua").is_some()
+                || strip_prefix_ignore_ascii_case(k, "sec-fetch-").is_some()
+                || k.eq_ignore_ascii_case("sec-gpc");
+            if !ok {
+                return None;
+            }
+            let clean_val = if k.eq_ignore_ascii_case("referer") {
+                if let Some(clean_ref) = strip_referer_fast(v) {
+                    clean_ref
+                } else {
+                    Url::parse(v)
+                        .ok()
+                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        .map(|mut u| {
+                            let _ = u.set_username("");
+                            let _ = u.set_password(None);
+                            u.set_query(None);
+                            u.set_fragment(None);
+                            u.to_string()
+                        })?
+                }
             } else {
-                let lower_v = v.to_ascii_lowercase();
-                if VALUE_MARKERS.iter().any(|m| lower_v.contains(m)) {
+                if VALUE_MARKERS
+                    .iter()
+                    .any(|m| contains_ascii_ignore_case(v, m))
+                {
                     return None;
                 }
                 v.clone()
             };
-            Some((lower_k, clean_val))
+            Some((k.to_ascii_lowercase(), clean_val))
         })
         .collect()
 }
 
-fn is_candidate_eligible(page: &Url, cand: &ApiEndpointCandidate) -> bool {
+/// Fast zero-`Url::parse` Referer redactor for clean HTTP(S) URLs without userinfo.
+#[inline]
+fn strip_referer_fast(v: &str) -> Option<String> {
+    let trimmed = v.trim();
+    let parts = split_fast_http_url(trimmed)?;
+    let mut out =
+        String::with_capacity(parts.scheme.len() + 3 + parts.host.len() + parts.path.len() + 8);
+    out.push_str(parts.scheme);
+    out.push_str("://");
+    for b in parts.host.bytes() {
+        out.push(b.to_ascii_lowercase() as char);
+    }
+    if let Some(port) = parts.port {
+        let is_default =
+            (parts.scheme == "https" && port == "443") || (parts.scheme == "http" && port == "80");
+        if !is_default {
+            out.push(':');
+            out.push_str(port);
+        }
+    }
+    if parts.path.is_empty() {
+        out.push('/');
+    } else {
+        out.push_str(parts.path);
+    }
+    Some(out)
+}
+
+fn parse_eligible_candidate_url(page: &Url, cand: &ApiEndpointCandidate) -> Option<Url> {
     if !(200..=299).contains(&cand.status) || matches!(cand.status, 204 | 205) {
-        return false;
+        return None;
     }
     if cand.body_size < 16 && cand.json_richness_score <= 0.0 {
-        return false;
+        return None;
     }
     let method = cand.method.trim();
     if !method.eq_ignore_ascii_case("GET") {
         if !method.eq_ignore_ascii_case("POST") {
-            return false;
+            return None;
         }
-        let lower_url = cand.url.to_ascii_lowercase();
-        let is_gql = lower_url.contains("/graphql") || lower_url.contains("/gql");
+        let is_gql = contains_ascii_ignore_case(&cand.url, "/graphql")
+            || contains_ascii_ignore_case(&cand.url, "/gql");
         if !is_gql {
-            return false;
+            return None;
         }
         if let Some(body) = cand.request_body.as_deref() {
-            let lower_body = body.to_ascii_lowercase();
-            if lower_body.contains("mutation") || lower_body.contains("subscription") {
-                return false;
+            if contains_ascii_ignore_case(body, "mutation")
+                || contains_ascii_ignore_case(body, "subscription")
+            {
+                return None;
             }
         }
     }
 
-    let mime = cand
-        .content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let supported_mime = mime.ends_with("+json")
-        || mime.ends_with("+xml")
-        || matches!(
-            mime.as_str(),
-            "application/json"
-                | "text/json"
-                | "application/x-ndjson"
-                | "application/ndjson"
-                | "application/jsonl"
-                | "application/jsonlines"
-                | "application/xml"
-                | "text/xml"
-        );
+    let mime = cand.content_type.split(';').next().unwrap_or("").trim();
+    let supported_mime = ends_with_ignore_ascii_case(mime, "+json")
+        || ends_with_ignore_ascii_case(mime, "+xml")
+        || mime.eq_ignore_ascii_case("application/json")
+        || mime.eq_ignore_ascii_case("text/json")
+        || mime.eq_ignore_ascii_case("application/x-ndjson")
+        || mime.eq_ignore_ascii_case("application/ndjson")
+        || mime.eq_ignore_ascii_case("application/jsonl")
+        || mime.eq_ignore_ascii_case("application/jsonlines")
+        || mime.eq_ignore_ascii_case("application/xml")
+        || mime.eq_ignore_ascii_case("text/xml");
     if !supported_mime {
-        return false;
+        return None;
     }
 
-    let Ok(api) = Url::parse(&cand.url) else {
+    // Fast pre-filter before `Url::parse`: reject obvious noise hosts/paths cheaply.
+    if is_noise_api_url_str(&cand.url) {
+        return None;
+    }
+
+    let api = Url::parse(&cand.url).ok()?;
+    if !matches!(api.scheme(), "http" | "https") || api.host_str().is_none() {
+        return None;
+    }
+    if api.as_str() == page.as_str() || is_noise_api_url(&api) {
+        return None;
+    }
+    Some(api)
+}
+
+const NOISE_HOSTS: &[&str] = &[
+    "google-analytics",
+    "googletagmanager",
+    "googlesyndication",
+    "doubleclick",
+    "analytics",
+    "telemetry",
+    "metrics",
+    "beacon",
+    "sentry.io",
+    "datadoghq",
+    "segment.io",
+    "segment.com",
+    "mixpanel",
+    "amplitude.com",
+    "hotjar",
+    "clarity.ms",
+    "adservice",
+    "pagead",
+];
+
+const NOISE_PATHS: &[&str] = &[
+    "/collect",
+    "/beacon",
+    "/telemetry",
+    "/analytics",
+    "/metrics",
+    "/pixel",
+    "/track",
+    "/tracking",
+    "/events",
+    "/log",
+    "/logs",
+    "/sentry",
+    "/heartbeat",
+    "/ping",
+    "/health",
+    "/manifest.json",
+    "/auth/",
+    "/oauth",
+    "/token",
+    "/login",
+    "/signin",
+    "/logout",
+    "/password",
+    "/session",
+];
+
+const BINARY_EXTS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".css",
+    ".js", ".mjs", ".map", ".mp4", ".webm", ".mp3", ".pdf", ".zip", ".wasm",
+];
+
+fn is_noise_api_url_str(raw: &str) -> bool {
+    let Some(parts) = split_fast_http_url(raw) else {
         return false;
     };
-    if !matches!(api.scheme(), "http" | "https") || api.host_str().is_none() {
-        return false;
+    if NOISE_HOSTS
+        .iter()
+        .any(|h| contains_ascii_ignore_case(parts.host, h))
+    {
+        return true;
     }
-    if api.as_str() == page.as_str() {
-        return false;
+    if NOISE_PATHS
+        .iter()
+        .any(|p| contains_ascii_ignore_case(parts.path, p))
+    {
+        return true;
     }
-    !is_noise_api_url(&api)
+    BINARY_EXTS
+        .iter()
+        .any(|ext| ends_with_ignore_ascii_case(parts.path, ext))
 }
 
 fn is_noise_api_url(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    const NOISE_HOSTS: &[&str] = &[
-        "google-analytics",
-        "googletagmanager",
-        "googlesyndication",
-        "doubleclick",
-        "analytics",
-        "telemetry",
-        "metrics",
-        "beacon",
-        "sentry.io",
-        "datadoghq",
-        "segment.io",
-        "segment.com",
-        "mixpanel",
-        "amplitude.com",
-        "hotjar",
-        "clarity.ms",
-        "adservice",
-        "pagead",
-    ];
-    if NOISE_HOSTS.iter().any(|h| host.contains(h)) {
+    let host = url.host_str().unwrap_or("");
+    if NOISE_HOSTS
+        .iter()
+        .any(|h| contains_ascii_ignore_case(host, h))
+    {
         return true;
     }
-    let path = url.path().to_ascii_lowercase();
-    const NOISE_PATHS: &[&str] = &[
-        "/collect",
-        "/beacon",
-        "/telemetry",
-        "/analytics",
-        "/metrics",
-        "/pixel",
-        "/track",
-        "/tracking",
-        "/events",
-        "/log",
-        "/logs",
-        "/sentry",
-        "/heartbeat",
-        "/ping",
-        "/health",
-        "/manifest.json",
-        "/auth/",
-        "/oauth",
-        "/token",
-        "/login",
-        "/signin",
-        "/logout",
-        "/password",
-        "/session",
-    ];
-    if NOISE_PATHS.iter().any(|p| path.contains(p)) {
+    let path = url.path();
+    if NOISE_PATHS
+        .iter()
+        .any(|p| contains_ascii_ignore_case(path, p))
+    {
         return true;
     }
-    const BINARY_EXTS: &[&str] = &[
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf",
-        ".css", ".js", ".mjs", ".map", ".mp4", ".webm", ".mp3", ".pdf", ".zip", ".wasm",
-    ];
-    BINARY_EXTS.iter().any(|ext| path.ends_with(ext))
+    BINARY_EXTS
+        .iter()
+        .any(|ext| ends_with_ignore_ascii_case(path, ext))
 }
 
 fn effective_candidate_richness(cand: &ApiEndpointCandidate) -> (f64, usize, usize) {
@@ -1689,6 +2116,240 @@ fn parameterize_api_template(
     }
 }
 
+struct FastHttpUrlParts<'a> {
+    scheme: &'a str,
+    host: &'a str,
+    port: Option<&'a str>,
+    path: &'a str,
+    query: Option<&'a str>,
+    without_fragment: &'a str,
+}
+
+#[inline]
+fn is_safe_fast_url_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    for i in 0..b.len() {
+        let c = b[i];
+        if c <= 0x20
+            || c >= 0x7f
+            || matches!(
+                c,
+                b'\\' | b'"' | b'<' | b'>' | b'`' | b'{' | b'}' | b'^' | b'?' | b'#'
+            )
+        {
+            return false;
+        }
+        if c == b'.' && i > 0 && b[i - 1] == b'/' {
+            let next = b.get(i + 1).copied();
+            if matches!(next, None | Some(b'/')) {
+                return false;
+            }
+            if next == Some(b'.') && matches!(b.get(i + 2).copied(), None | Some(b'/')) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Zero-allocation fast splitter for clean ASCII HTTP(S) URLs.
+/// Returns `None` for exotic URLs (userinfo, IPv6, dot segments, non-ASCII) so
+/// callers fall back cleanly to `url::Url::parse`.
+#[inline]
+fn split_fast_http_url(raw: &str) -> Option<FastHttpUrlParts<'_>> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let (scheme, after_scheme) = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://")
+    {
+        ("https", &trimmed[8..])
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        ("http", &trimmed[7..])
+    } else {
+        return None;
+    };
+
+    let auth_end = after_scheme
+        .as_bytes()
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty() {
+        return None;
+    }
+
+    let mut colon_pos = None;
+    for (i, &b) in authority.as_bytes().iter().enumerate() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' => {}
+            b':' if colon_pos.is_none() => colon_pos = Some(i),
+            _ => return None,
+        }
+    }
+
+    let (host, port) = match colon_pos {
+        Some(pos) => {
+            let h = &authority[..pos];
+            let p = &authority[pos + 1..];
+            if h.is_empty() || p.is_empty() || p.parse::<u16>().is_err() {
+                return None;
+            }
+            (h, Some(p))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+
+    let without_fragment = match trimmed.as_bytes().iter().position(|&b| b == b'#') {
+        Some(pos) => &trimmed[..pos],
+        None => trimmed,
+    };
+    let rest = &after_scheme[auth_end..];
+    let rest_no_frag = match rest.as_bytes().iter().position(|&b| b == b'#') {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
+    let (path, query) = match rest_no_frag.as_bytes().iter().position(|&b| b == b'?') {
+        Some(pos) => (&rest_no_frag[..pos], Some(&rest_no_frag[pos + 1..])),
+        None => (rest_no_frag, None),
+    };
+    if !is_safe_fast_url_path(path) {
+        return None;
+    }
+    Some(FastHttpUrlParts {
+        scheme,
+        host,
+        port,
+        path,
+        query,
+        without_fragment,
+    })
+}
+
+#[inline]
+fn extract_fast_path_captures<'a>(
+    pattern: &str,
+    target_path: &'a str,
+    captures: &mut [Option<&'a str>; 8],
+) -> bool {
+    let mut pat_iter = pattern.split('/').filter(|s| !s.is_empty());
+    let mut tgt_iter = target_path.split('/').filter(|s| !s.is_empty());
+    loop {
+        match (pat_iter.next(), tgt_iter.next()) {
+            (None, None) => return true,
+            (Some(pat), Some(actual)) => {
+                if let Some(inner) = pat.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    let Ok(idx) = inner.parse::<usize>() else {
+                        return false;
+                    };
+                    if idx == 0 || idx > captures.len() || !is_safe_path_capture(actual) {
+                        return false;
+                    }
+                    captures[idx - 1] = Some(actual);
+                } else if !pat.eq_ignore_ascii_case(actual) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[inline]
+fn find_fast_query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_from_fast_parts(
+    playbook: &LearnedHttpPlaybook,
+    target_page_url: &str,
+    parts: &FastHttpUrlParts<'_>,
+    captures: &[Option<&str>; 8],
+) -> Option<String> {
+    let template = &playbook.api_url_template;
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template.as_str();
+    let mut needs_url_validation = false;
+
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let end = after.find('}')?;
+        let token = &after[..end];
+        if let Ok(idx) = token.parse::<usize>() {
+            let val = (*captures.get(idx.checked_sub(1)?)?)?;
+            if !val
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'%'))
+            {
+                needs_url_validation = true;
+            }
+            out.push_str(val);
+        } else {
+            let qname = token.strip_prefix("query:")?;
+            let query_str = parts.query?;
+            let raw_val = find_fast_query_value(query_str, qname)?;
+            if raw_val.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+                // Fall back to `Url::parse` for percent-encoded query values.
+                let target = Url::parse(target_page_url).ok()?;
+                let decoded = target
+                    .query_pairs()
+                    .find(|(k, v)| k == qname && !v.is_empty())
+                    .map(|(_, v)| v.into_owned())?;
+                if !is_safe_path_capture(&decoded) {
+                    return None;
+                }
+                let encoded: String = form_urlencoded::byte_serialize(decoded.as_bytes()).collect();
+                out.push_str(&encoded);
+                needs_url_validation = true;
+            } else {
+                if !is_safe_path_capture(raw_val) {
+                    return None;
+                }
+                if raw_val
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*'))
+                {
+                    out.push_str(raw_val);
+                } else {
+                    let encoded: String =
+                        form_urlencoded::byte_serialize(raw_val.as_bytes()).collect();
+                    out.push_str(&encoded);
+                    needs_url_validation = true;
+                }
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+
+    if !needs_url_validation && split_fast_http_url(&out).is_some() {
+        if out == target_page_url || out == parts.without_fragment {
+            return None;
+        }
+        return Some(out);
+    }
+
+    let validated = Url::parse(&out).ok()?;
+    if !matches!(validated.scheme(), "http" | "https") {
+        return None;
+    }
+    let normalized = validated.to_string();
+    if normalized == target_page_url || normalized == parts.without_fragment {
+        return None;
+    }
+    Some(normalized)
+}
+
 fn extract_playbook_captures(
     playbook: &LearnedHttpPlaybook,
     target_page_url: &str,
@@ -1732,12 +2393,29 @@ fn extract_playbook_captures(
     Some((target, captures))
 }
 
+#[inline]
 fn is_safe_path_capture(seg: &str) -> bool {
-    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
+    if seg.is_empty() || seg == "." || seg == ".." {
         return false;
     }
-    let lower = seg.to_ascii_lowercase();
-    !lower.contains("%2f") && !lower.contains("%5c") && !lower.contains("..")
+    let bytes = seg.as_bytes();
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'/' | b'\\' => return false,
+            b'.' if bytes.get(i + 1) == Some(&b'.') => return false,
+            b'%' if i + 2 < bytes.len() => {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                if (b1 == b'2' && (b2 == b'f' || b2 == b'F'))
+                    || (b1 == b'5' && (b2 == b'c' || b2 == b'C'))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn substitute_template(
@@ -1795,24 +2473,24 @@ fn normalize_domain_pattern(host: &str) -> String {
     lower.strip_prefix("www.").unwrap_or(&lower).to_owned()
 }
 
+#[inline]
 fn host_matches_domain_pattern(target_host: &str, domain_pattern: &str) -> bool {
-    let target = target_host
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let pat = domain_pattern
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if target == pat {
+    let target = target_host.trim().trim_end_matches('.');
+    let pat = domain_pattern.trim().trim_end_matches('.');
+    if target.eq_ignore_ascii_case(pat) {
         return true;
     }
-    let stripped_target = target.strip_prefix("www.").unwrap_or(&target);
+    let stripped_target = strip_prefix_ignore_ascii_case(target, "www.").unwrap_or(target);
     let stripped_pat = pat
         .strip_prefix("*.")
-        .or_else(|| pat.strip_prefix("www."))
-        .unwrap_or(&pat);
-    stripped_target == stripped_pat || target.ends_with(&format!(".{stripped_pat}"))
+        .or_else(|| strip_prefix_ignore_ascii_case(pat, "www."))
+        .unwrap_or(pat);
+    if stripped_target.eq_ignore_ascii_case(stripped_pat) {
+        return true;
+    }
+    target.len() > stripped_pat.len()
+        && target.as_bytes()[target.len() - stripped_pat.len() - 1] == b'.'
+        && target[target.len() - stripped_pat.len()..].eq_ignore_ascii_case(stripped_pat)
 }
 
 fn detect_alternate_format(content_type: &str) -> AlternateFormat {

@@ -76,6 +76,22 @@ pub(crate) fn build_research_summary(
     })
 }
 
+/// Soft-quorum target for concurrent URL fetching: once at least this many
+/// URLs succeed, a bounded tail grace window is armed so 1-2 stalling tail URLs
+/// never hold up the entire research response.
+pub(super) fn compute_fetch_quorum_target(total_urls: usize) -> usize {
+    if total_urls <= 2 {
+        total_urls
+    } else {
+        ((total_urls * 3) / 4).max(3).min(total_urls)
+    }
+}
+
+/// Bounded tail-latency grace window after fetch quorum succeeds.
+pub(super) fn compute_tail_grace_duration(timeout: Duration) -> Duration {
+    (timeout / 4).clamp(Duration::from_millis(250), Duration::from_millis(1200))
+}
+
 pub fn run(mut args: ResearchArgs) -> Result<(), String> {
     apply_research_preset(&mut args);
     let lb = args.limitbreak.resolve()?;
@@ -274,6 +290,31 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     search_hits.extend(hits);
                 }
             }
+        // When `--swarm` is combined with an external provider (`--provider-url` /
+        // `--provider-cmd`), launch Academic & Primary Knowledge Swarm legs
+        // concurrently so they overlap with the external provider round-trip.
+        let academic_swarm_handle = if args.swarm && (provider_url.is_some() || provider_cmd.is_some()) {
+            let client = http.clone();
+            let q = effective_query.clone();
+            let lang = args.language.clone();
+            let swarm_policy =
+                SwarmPolicy::for_limit(search_limit, Duration::from_secs(args.timeout));
+            Some(tokio::spawn(async move {
+                let academic_specs = BuiltinEngineSpec::default_for(SearchEngineChoice::Academic);
+                search_swarm_engines(
+                    &client,
+                    &academic_specs,
+                    &q,
+                    lang.as_deref(),
+                    search_limit,
+                    swarm_policy,
+                )
+                .await
+            }))
+        } else {
+            None
+        };
+
         if let Some(endpoint) = &provider_url {
             // User-configured search providers (--provider-url / RUSTXNG_ENDPOINT /
             // RUSTSCRAPLING_SEARCH_PROVIDER_URL) are exempt from RUSTSCRAPLING_PUBLIC_ONLY
@@ -524,21 +565,10 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             } else if search_meta.engine.is_none() {
                 search_meta.engine = Some("urls".to_string());
             }
-        } else if args.swarm {
-            // Augment external search providers with Academic & Primary Knowledge Swarm legs.
-            let academic_specs = BuiltinEngineSpec::default_for(SearchEngineChoice::Academic);
-            let swarm_policy =
-                SwarmPolicy::for_limit(search_limit, Duration::from_secs(args.timeout));
-            if let Ok(res) = search_swarm_engines(
-                &http,
-                &academic_specs,
-                &effective_query,
-                args.language.as_deref(),
-                search_limit,
-                swarm_policy,
-            )
-            .await
-            {
+        } else if let Some(handle) = academic_swarm_handle {
+            // Collect Academic & Primary Knowledge Swarm legs that ran concurrently
+            // with the external search provider.
+            if let Ok(Ok(res)) = handle.await {
                 search_meta.attempts.extend(res.attempts);
                 candidate_urls.extend(res.hits.iter().map(|h| h.url.clone()));
                 search_hits.extend(res.hits);
@@ -738,8 +768,13 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             ResearchBackend::Daemon(_) => None,
         };
         let fetch_stage_started = Instant::now();
+        let total_live = live_urls.len();
+        let quorum_target = compute_fetch_quorum_target(total_live);
+        let tail_grace = compute_tail_grace_duration(timeout);
+        let mut in_flight_urls: HashMap<usize, String> = HashMap::with_capacity(total_live);
         let mut join_set = JoinSet::new();
         for (order, url, lang) in live_urls {
+            in_flight_urls.insert(order, url.clone());
             let backend = Arc::clone(&backend);
             let sem = Arc::clone(&sem);
             let query = Arc::clone(&query);
@@ -750,7 +785,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 let _permit = sem
                     .acquire()
                     .await
-                    .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
+                    .map_err(|_| (order, skipped(&url, "cancelled", "fetch queue closed")))?;
                 let (digest, doc, signal, primary_links, timings) = fetch_one_timed(
                     &backend,
                     url,
@@ -761,8 +796,9 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     &filters,
                     plugins,
                 )
-                .await?;
-                Ok::<_, Skipped>(Fetched {
+                .await
+                .map_err(|skip| (order, skip))?;
+                Ok::<_, (usize, Skipped)>(Fetched {
                     order,
                     lang,
                     digest,
@@ -774,10 +810,54 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             });
         }
 
-        while let Some(res) = join_set.join_next().await {
+        let mut tail_deadline: Option<tokio::time::Instant> = None;
+        while !join_set.is_empty() {
+            let next_res = match tail_deadline {
+                Some(dl) => tokio::select! {
+                    res = join_set.join_next() => Some(res),
+                    _ = tokio::time::sleep_until(dl) => None,
+                },
+                None => Some(join_set.join_next().await),
+            };
+            let Some(maybe_res) = next_res else {
+                // Soft-quorum tail-latency cutoff: abort slow tail URLs once a healthy
+                // quorum has succeeded and the bounded tail grace window has elapsed.
+                join_set.abort_all();
+                let mut remaining: Vec<(usize, String)> = in_flight_urls.drain().collect();
+                remaining.sort_by_key(|(order, _)| *order);
+                for (_, rem_url) in remaining {
+                    failures.push(skipped(
+                        &rem_url,
+                        "tail_timeout",
+                        format!(
+                            "cancelled slow tail fetch after {}ms grace once quorum ({}/{}) succeeded",
+                            tail_grace.as_millis(),
+                            fetched.len(),
+                            total_live
+                        ),
+                    ));
+                }
+                break;
+            };
+            let Some(res) = maybe_res else {
+                break;
+            };
             match res {
-                Ok(Ok(item)) => fetched.push(item),
-                Ok(Err(skip)) => failures.push(skip),
+                Ok(Ok(item)) => {
+                    in_flight_urls.remove(&item.order);
+                    fetched.push(item);
+                    if tail_deadline.is_none()
+                        && total_live > 2
+                        && fetched.len() >= quorum_target
+                        && !join_set.is_empty()
+                    {
+                        tail_deadline = Some(tokio::time::Instant::now() + tail_grace);
+                    }
+                }
+                Ok(Err((order, skip))) => {
+                    in_flight_urls.remove(&order);
+                    failures.push(skip);
+                }
                 Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
             }
         }
@@ -1036,6 +1116,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         break;
                     };
                     let mut rendered = item.doc.to_compact_markdown_capped(per_source_cap);
+                    super::citations::ensure_markdown_references(&mut rendered, &item.doc);
                     if let Some(lang) = item.lang.as_deref() {
                         rendered = crate::research_filters::annotate_markdown_lang(&rendered, lang);
                     }

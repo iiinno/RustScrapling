@@ -595,13 +595,43 @@ fn is_seo_farm_host(bare: &str) -> bool {
         "simplilearn.com",
         "upgrad.com",
     ];
-    FARMS
-        .iter()
-        .any(|d| bare == *d || bare.ends_with(&format!(".{d}")))
+    FARMS.iter().any(|&d| {
+        bare == d
+            || (bare.len() > d.len()
+                && bare.ends_with(d)
+                && bare.as_bytes()[bare.len() - d.len() - 1] == b'.')
+    })
+}
+
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let last_start = hb.len() - nb.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut j = 1usize;
+            while j < nb.len() && hb[i + j].to_ascii_lowercase() == nb[j] {
+                j += 1;
+            }
+            if j == nb.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn looks_like_seo_listicle_title(title: &str) -> bool {
-    let low = title.to_ascii_lowercase();
     const EN: &[&str] = &[
         "top 5 ",
         "top 10 ",
@@ -623,54 +653,109 @@ fn looks_like_seo_listicle_title(title: &str) -> bool {
         "選を",
         "選【",
     ];
-    if EN.iter().any(|p| low.contains(p)) || JA.iter().any(|p| title.contains(p)) {
+    if EN
+        .iter()
+        .any(|&p| contains_ascii_case_insensitive(title, p))
+        || JA.iter().any(|&p| title.contains(p))
+    {
         return true;
     }
-    let chars: Vec<char> = title.chars().collect();
-    chars
-        .windows(2)
-        .any(|w| w[0].is_ascii_digit() && w[1] == '選')
+    let mut prev_digit = false;
+    for ch in title.chars() {
+        if prev_digit && ch == '選' {
+            return true;
+        }
+        prev_digit = ch.is_ascii_digit();
+    }
+    false
 }
 
-fn title_or_slug_tokens(url: &str, title: &str) -> HashSet<String> {
+#[inline]
+fn fnv1a_push_byte(hash: u64, b: u8) -> u64 {
+    (hash ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+#[inline]
+fn fnv1a_push_char(mut hash: u64, ch: char) -> u64 {
+    let mut buf = [0u8; 4];
+    for &b in ch.encode_utf8(&mut buf).as_bytes() {
+        hash = fnv1a_push_byte(hash, b);
+    }
+    hash
+}
+
+fn title_or_slug_token_hashes(url: &str, title: &str) -> Vec<u64> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     let source = if title.trim().len() >= 12 {
         title
     } else {
         // Fallback to URL path slug when title is absent.
         url.split(['?', '#']).next().unwrap_or(url)
     };
-    let mut set = HashSet::new();
-    let mut word = String::new();
+    let mut hashes: Vec<u64> = Vec::with_capacity(12);
+    let mut h = FNV_OFFSET;
+    let mut token_bytes = 0usize;
     for ch in source.chars() {
         if ch.is_alphanumeric() {
-            for lower in ch.to_lowercase() {
-                word.push(lower);
-            }
-        } else if !word.is_empty() {
-            if word.len() >= 3 {
-                set.insert(std::mem::take(&mut word));
+            if ch.is_ascii() {
+                h = fnv1a_push_byte(h, (ch as u8).to_ascii_lowercase());
+                token_bytes += 1;
             } else {
-                word.clear();
+                for lower in ch.to_lowercase() {
+                    h = fnv1a_push_char(h, lower);
+                    token_bytes += lower.len_utf8();
+                }
             }
+        } else if token_bytes > 0 {
+            if token_bytes >= 3 {
+                hashes.push(h);
+            }
+            h = FNV_OFFSET;
+            token_bytes = 0;
         }
     }
-    if word.len() >= 3 {
-        set.insert(word);
+    if token_bytes >= 3 {
+        hashes.push(h);
     }
-    set
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
 }
 
-fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+#[inline]
+fn token_hash_jaccard(a: &[u64], b: &[u64]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    let inter = small.iter().filter(|t| large.contains(*t)).count();
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
     let union = a.len() + b.len() - inter;
     if union == 0 {
         0.0
     } else {
         inter as f64 / union as f64
+    }
+}
+
+#[inline]
+fn primary_tier_index(tier: PrimarySourceTier) -> usize {
+    match tier {
+        PrimarySourceTier::Academic => 0,
+        PrimarySourceTier::OfficialDocs => 1,
+        PrimarySourceTier::CodeRepo => 2,
+        PrimarySourceTier::News => 3,
+        PrimarySourceTier::Community => 4,
+        PrimarySourceTier::Other => 5,
     }
 }
 
@@ -689,15 +774,17 @@ pub fn select_authority_diverse_urls(
         url: String,
         canonical_url: String,
         host: String,
+        host_id: usize,
         tier: PrimarySourceTier,
         base_score: f64,
         original_rank: usize,
         signals: Vec<&'static str>,
-        tokens: HashSet<String>,
+        tokens: Vec<u64>,
         picked: bool,
     }
 
     let mut seen_canon = HashSet::with_capacity(candidates.len());
+    let mut host_ids: HashMap<String, usize> = HashMap::with_capacity(candidates.len().min(64));
     let mut scored: Vec<ScoredCand> = Vec::with_capacity(candidates.len());
 
     for cand in candidates {
@@ -713,6 +800,14 @@ pub fn select_authority_diverse_urls(
             .map(str::to_owned)
             .unwrap_or_else(|| host_of_url(trimmed));
         let bare = host.strip_prefix("www.").unwrap_or(&host);
+
+        let host_id = if let Some(&id) = host_ids.get(&host) {
+            id
+        } else {
+            let next_id = host_ids.len();
+            host_ids.insert(host.clone(), next_id);
+            next_id
+        };
 
         let tier = classify_primary_source_tier(trimmed, Some(&cand.title), Some(&cand.snippet));
         let (_, url_signals) = classify_url_tier(trimmed);
@@ -776,11 +871,12 @@ pub fn select_authority_diverse_urls(
             }
         }
 
-        let tokens = title_or_slug_tokens(trimmed, &cand.title);
+        let tokens = title_or_slug_token_hashes(trimmed, &cand.title);
         scored.push(ScoredCand {
             url: trimmed.to_owned(),
             canonical_url: canon,
             host,
+            host_id,
             tier,
             base_score: score,
             original_rank: cand.original_rank,
@@ -792,12 +888,16 @@ pub fn select_authority_diverse_urls(
 
     // Greedy `grove-insight` diversity selection:
     // At each step, pick the highest dynamically-adjusted unpicked candidate
-    // respecting `max_per_host`, per-host repeat penalty, multi-tier primary
+    // respecting `max_per_host`, per-host repeat penalty, multi-domain primary
+    // diversity (>= 4 unique primary domains when available), multi-tier primary
     // diversity bonus, and cross-domain SEO title/slug duplicate suppression.
+    let num_hosts = host_ids.len();
     let mut selected: Vec<RankedUrlSelection> = Vec::with_capacity(config.limit.min(scored.len()));
-    let mut host_counts: HashMap<String, usize> = HashMap::with_capacity(config.limit);
-    let mut tier_counts: HashMap<PrimarySourceTier, usize> = HashMap::with_capacity(6);
-    let mut selected_tokens: Vec<HashSet<String>> = Vec::with_capacity(config.limit);
+    let mut host_counts: Vec<usize> = vec![0; num_hosts];
+    let mut host_has_primary: Vec<bool> = vec![false; num_hosts];
+    let mut unique_primary_hosts = 0usize;
+    let mut tier_counts = [0usize; 6];
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(config.limit);
 
     for pass in 0..2 {
         // Pass 0 enforces `max_per_host`; Pass 1 backfills if fewer than `limit` selected.
@@ -810,26 +910,32 @@ pub fn select_authority_diverse_urls(
                 if cand.picked {
                     continue;
                 }
-                let h_count = host_counts.get(&cand.host).copied().unwrap_or(0);
+                let h_count = host_counts[cand.host_id];
                 if pass == 0 && config.max_per_host > 0 && h_count >= config.max_per_host {
                     continue;
                 }
 
                 let mut eff = cand.base_score - config.host_repeat_penalty * (h_count as f64);
 
-                // Boost first representative of each primary tier (Academic, OfficialDocs, CodeRepo).
-                if cand.tier.is_primary() && tier_counts.get(&cand.tier).copied().unwrap_or(0) == 0
-                {
-                    eff += config.tier_diversity_bonus;
+                // Boost novel primary-source domains so we achieve >= 4 unique primary domains
+                // whenever available before taking repeat URLs from an already-represented host.
+                if cand.tier.is_primary() {
+                    if !host_has_primary[cand.host_id] {
+                        eff += if unique_primary_hosts < 4 { 18.0 } else { 6.0 };
+                    }
+                    // Boost first representative of each primary tier (Academic, OfficialDocs, CodeRepo).
+                    if tier_counts[primary_tier_index(cand.tier)] == 0 {
+                        eff += config.tier_diversity_bonus;
+                    }
                 }
 
                 // Penalize cross-domain syndicated/SEO near-duplicate titles/slugs.
                 let mut is_seo_dup = false;
                 if config.enable_seo_penalty
                     && cand.tokens.len() >= 4
-                    && selected_tokens
-                        .iter()
-                        .any(|prev| token_jaccard(prev, &cand.tokens) >= 0.72)
+                    && selected_indices.iter().any(|&prev_i| {
+                        token_hash_jaccard(&scored[prev_i].tokens, &cand.tokens) >= 0.72
+                    })
                 {
                     eff -= 30.0;
                     is_seo_dup = true;
@@ -855,9 +961,13 @@ pub fn select_authority_diverse_urls(
             };
             scored[pick_idx].picked = true;
             let cand = &scored[pick_idx];
-            *host_counts.entry(cand.host.clone()).or_insert(0) += 1;
-            *tier_counts.entry(cand.tier).or_insert(0) += 1;
-            selected_tokens.push(cand.tokens.clone());
+            host_counts[cand.host_id] += 1;
+            if cand.tier.is_primary() && !host_has_primary[cand.host_id] {
+                host_has_primary[cand.host_id] = true;
+                unique_primary_hosts += 1;
+            }
+            tier_counts[primary_tier_index(cand.tier)] += 1;
+            selected_indices.push(pick_idx);
 
             let mut sigs = cand.signals.clone();
             if best_is_seo_dup {
