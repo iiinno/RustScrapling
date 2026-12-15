@@ -662,18 +662,20 @@ pub fn detect_truncated_login_wall(text: &str) -> Option<&'static str> {
         "ログイン",
     ];
 
-    let lines: Vec<&str> = text
+    // Collect only the trailing window (up to the last 10 non-empty lines)
+    // in reverse to avoid allocating a Vec over the entire document.
+    let mut tail_rev: Vec<&str> = text
         .lines()
+        .rev()
         .map(str::trim)
         .filter(|l| !l.is_empty())
+        .take(10)
         .collect();
-    if lines.is_empty() {
+    if tail_rev.is_empty() {
         return None;
     }
-
-    // Inspect the trailing window (up to the last 10 non-empty lines).
-    let tail_start = lines.len().saturating_sub(10);
-    let tail_lines = &lines[tail_start..];
+    tail_rev.reverse();
+    let tail_lines = tail_rev;
     let tail_lower = tail_lines.join("\n").to_lowercase();
 
     let mut matched_strong: Vec<&'static str> = Vec::new();
@@ -696,7 +698,7 @@ pub fn detect_truncated_login_wall(text: &str) -> Option<&'static str> {
         return None;
     }
 
-    let in_last_three = lines[lines.len().saturating_sub(3)..]
+    let in_last_three = tail_lines[tail_lines.len().saturating_sub(3)..]
         .join("\n")
         .to_lowercase()
         .contains(first_strong);

@@ -118,34 +118,56 @@ pub(crate) fn rank_paragraphs_owned(paragraphs: Vec<String>, query: &str) -> Vec
     }
 
     if any_positive {
-        let mut norm_texts = Vec::<String>::with_capacity(n_docs);
-        let mut non_ws_lens = Vec::<usize>::with_capacity(n_docs);
-        let mut max_non_ws_chars = 0usize;
+        let mut non_ws_lens = vec![0usize; n_docs];
+        let mut has_substantive_para = false;
+        let mut any_short_positive = false;
 
-        for p in &result {
-            let (norm, non_ws) = normalize_for_dedup_and_len(&p.text);
-            if non_ws > max_non_ws_chars {
-                max_non_ws_chars = non_ws;
+        for (idx, p) in result.iter().enumerate() {
+            if p.score > 0.0 {
+                let non_ws = count_non_ws(&p.text);
+                non_ws_lens[idx] = non_ws;
+                if non_ws >= 30 {
+                    has_substantive_para = true;
+                }
+                if non_ws <= 80 {
+                    any_short_positive = true;
+                }
+            } else if !has_substantive_para && p.text.len() >= 30 && count_non_ws(&p.text) >= 30 {
+                has_substantive_para = true;
             }
-            non_ws_lens.push(non_ws);
-            norm_texts.push(norm);
         }
 
-        let mut norm_counts = HashMap::<&str, usize>::with_capacity(n_docs);
-        for norm in &norm_texts {
+        // Only normalize paragraphs that have a positive score, or short zero-score
+        // paragraphs when a short positive-score paragraph exists (for running header/footer dup_count >= 3).
+        let mut norm_texts: Vec<Option<String>> = vec![None; n_docs];
+        for (idx, p) in result.iter().enumerate() {
+            if p.score > 0.0 {
+                let (norm, _) = normalize_for_dedup_and_len(&p.text);
+                norm_texts[idx] = Some(norm);
+            } else if any_short_positive && p.text.len() <= 320 {
+                let non_ws = count_non_ws(&p.text);
+                if non_ws <= 80 {
+                    let (norm, _) = normalize_for_dedup_and_len(&p.text);
+                    norm_texts[idx] = Some(norm);
+                }
+            }
+        }
+
+        let mut norm_counts = HashMap::<&str, usize>::with_capacity(n_docs.min(64));
+        for norm in norm_texts.iter().flatten() {
             if !norm.is_empty() {
                 *norm_counts.entry(norm.as_str()).or_default() += 1;
             }
         }
 
-        let mut seen_norms = HashSet::<&str>::with_capacity(n_docs);
+        let mut seen_norms = HashSet::<&str>::with_capacity(n_docs.min(64));
         for (idx, paragraph) in result.iter_mut().enumerate() {
             if paragraph.score > 0.0 {
                 if looks_like_citation(&paragraph.text) {
                     paragraph.score *= 0.15;
                 }
                 let non_ws = non_ws_lens[idx];
-                let norm = norm_texts[idx].as_str();
+                let norm = norm_texts[idx].as_deref().unwrap_or("");
                 let dup_count = *norm_counts.get(norm).unwrap_or(&0);
                 // Repeated short lines (>=3x, <=80 chars) are typically PDF running headers/footers.
                 if non_ws <= 80 && dup_count >= 3 {
@@ -156,7 +178,7 @@ pub(crate) fn rank_paragraphs_owned(paragraphs: Vec<String>, query: &str) -> Vec
                 }
                 // Downweight lone 1-2 token fragments (e.g., standalone year "2023" or label)
                 // when the document has substantive prose paragraphs.
-                if doc_lengths[idx] <= 2 && non_ws < 18 && max_non_ws_chars >= 30 {
+                if doc_lengths[idx] <= 2 && non_ws < 18 && has_substantive_para {
                     paragraph.score *= 0.25;
                 }
             }
@@ -398,6 +420,15 @@ fn stream_tokenize_counts(
     }
     flush_word(word_buf, &mut total_tokens, cur_tf);
     total_tokens
+}
+
+#[inline]
+fn count_non_ws(text: &str) -> usize {
+    if text.is_ascii() {
+        text.bytes().filter(|b| !b.is_ascii_whitespace()).count()
+    } else {
+        text.chars().filter(|c| !c.is_whitespace()).count()
+    }
 }
 
 fn normalize_for_dedup_and_len(text: &str) -> (String, usize) {

@@ -11,22 +11,26 @@ use crate::{Dom, NodeId, NodeKind};
 
 #[inline]
 fn is_void(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "basefont"
-            | "br"
-            | "col"
-            | "frame"
-            | "hr"
-            | "img"
-            | "input"
-            | "isindex"
-            | "link"
-            | "meta"
-            | "param"
-    )
+    let b = tag.as_bytes();
+    if b.len() < 2 || b.len() > 8 {
+        return false;
+    }
+    match (b.len(), b[0]) {
+        (2, b'b') => b == b"br",
+        (2, b'h') => b == b"hr",
+        (3, b'c') => b == b"col",
+        (3, b'i') => b == b"img",
+        (4, b'a') => b == b"area",
+        (4, b'b') => b == b"base",
+        (4, b'l') => b == b"link",
+        (4, b'm') => b == b"meta",
+        (5, b'f') => b == b"frame",
+        (5, b'i') => b == b"input",
+        (5, b'p') => b == b"param",
+        (7, b'i') => b == b"isindex",
+        (8, b'b') => b == b"basefont",
+        _ => false,
+    }
 }
 
 /// Serialise node `id` as lxml's HTML method does, without its tail.
@@ -106,52 +110,75 @@ fn write_raw(dom: &Dom, id: NodeId, out: &mut String) {
     }
 }
 
+/// Lookup table for bytes requiring HTML text escaping (`&`, `<`, `>`).
+const ESCAPE_TEXT_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'&' as usize] = 1;
+    t[b'<' as usize] = 2;
+    t[b'>' as usize] = 3;
+    t
+};
+
+/// Lookup table for bytes requiring HTML attribute escaping (`&`, `<`, `>`, `"`).
+const ESCAPE_ATTR_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'&' as usize] = 1;
+    t[b'<' as usize] = 2;
+    t[b'>' as usize] = 3;
+    t[b'"' as usize] = 4;
+    t
+};
+
 #[inline]
 fn escape_text(text: &str, out: &mut String) {
-    let mut rest = text;
-    while let Some(pos) = rest
-        .as_bytes()
-        .iter()
-        .position(|&b| b == b'&' || b == b'<' || b == b'>')
-    {
-        if pos > 0 {
-            out.push_str(&rest[..pos]);
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let kind = ESCAPE_TEXT_LUT[bytes[i] as usize];
+        if kind != 0 {
+            if start < i {
+                out.push_str(&text[start..i]);
+            }
+            let replacement = match kind {
+                1 => "&amp;",
+                2 => "&lt;",
+                _ => "&gt;",
+            };
+            out.push_str(replacement);
+            start = i + 1;
         }
-        let replacement = match rest.as_bytes()[pos] {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            _ => "&gt;",
-        };
-        out.push_str(replacement);
-        rest = &rest[pos + 1..];
+        i += 1;
     }
-    if !rest.is_empty() {
-        out.push_str(rest);
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
     }
 }
 
 #[inline]
 fn escape_attr(value: &str, out: &mut String) {
-    let mut rest = value;
-    while let Some(pos) = rest
-        .as_bytes()
-        .iter()
-        .position(|&b| b == b'&' || b == b'<' || b == b'>' || b == b'"')
-    {
-        if pos > 0 {
-            out.push_str(&rest[..pos]);
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let kind = ESCAPE_ATTR_LUT[bytes[i] as usize];
+        if kind != 0 {
+            if start < i {
+                out.push_str(&value[start..i]);
+            }
+            let replacement = match kind {
+                1 => "&amp;",
+                2 => "&lt;",
+                3 => "&gt;",
+                _ => "&quot;",
+            };
+            out.push_str(replacement);
+            start = i + 1;
         }
-        let replacement = match rest.as_bytes()[pos] {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            _ => "&quot;",
-        };
-        out.push_str(replacement);
-        rest = &rest[pos + 1..];
+        i += 1;
     }
-    if !rest.is_empty() {
-        out.push_str(rest);
+    if start < bytes.len() {
+        out.push_str(&value[start..]);
     }
 }
 

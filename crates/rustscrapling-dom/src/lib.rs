@@ -374,7 +374,7 @@ impl Dom {
             16
         };
         let mut out = Vec::with_capacity(cap);
-        let mut stack = Vec::with_capacity(64);
+        let mut stack: SmallVec<[NodeId; 64]> = SmallVec::new();
         stack.push(id);
         while let Some(cur) = stack.pop() {
             out.push(cur);
