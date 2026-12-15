@@ -14,12 +14,20 @@ if [ ! -x "$binary" ]; then
 fi
 mkdir -p "$outdir"
 "$binary" --version
-commands=$("$binary" --help | awk '/^Commands:/{on=1;next} /^Options:/{on=0} on && $1!="help" {print $1}')
+commands=$("$binary" --help | awk '
+  /^(Commands|Fetch & Research|Extract, Select & Playbooks|Auth & Daemon|AI, Setup & Diagnostics):$/ {on=1; next}
+  /^(Options|Start here|AI agent defaults):$/ || /^$/ {on=0; next}
+  on && $1 != "help" {print $1}
+')
 count=0
 for command in $commands; do
   "$binary" "$command" --help >/dev/null
   count=$((count + 1))
 done
+if [ "$count" -lt 14 ]; then
+  echo "expected at least 14 subcommands in --help, found $count" >&2
+  exit 1
+fi
 echo "help OK for $count subcommands"
 python3 tests/e2e_local.py "$binary"
 printf 'load %s\ncss h1::text\n' "$PWD/fixtures/oracle/convertor/markdown.html" \
