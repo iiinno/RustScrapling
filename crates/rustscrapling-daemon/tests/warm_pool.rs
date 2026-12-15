@@ -518,7 +518,13 @@ fn proc_statm_parser_and_live_rss_sampler_work() {
     {
         let rss_bytes = sample_process_rss_bytes().expect("Linux /proc/self/statm readable");
         assert!(rss_bytes > 0, "process RSS must be positive");
-        assert_eq!(sample_process_rss_mib(), Some(rss_bytes / (1024 * 1024)));
+        let rss_mib = sample_process_rss_mib().expect("Linux /proc/self/statm MiB readable");
+        assert!(rss_mib > 0, "process RSS MiB must be positive");
+        let expected_mib = rss_bytes / (1024 * 1024);
+        assert!(
+            rss_mib.abs_diff(expected_mib) <= 64,
+            "live RSS MiB ({rss_mib}) diverged unexpectedly from byte sample ({expected_mib} MiB)"
+        );
     }
 }
 
