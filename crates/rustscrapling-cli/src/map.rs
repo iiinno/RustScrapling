@@ -33,6 +33,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 const MAX_SITEMAP_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_MAX_LLMS_FULL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_SUBFETCHES: usize = 4;
 const DEFAULT_FALLBACK_FEEDS: &[&str] = &["/feed.xml", "/rss.xml", "/atom.xml"];
 
@@ -67,12 +68,16 @@ pub struct MapArgs {
     /// Maximum number of sitemap documents to fetch.
     #[arg(long, default_value_t = 25)]
     pub max_sitemaps: usize,
+    /// Opt in to parsing oversized `llms-full.txt` files above the default 4 MiB byte cap.
+    #[arg(long)]
+    pub allow_large_llms_full: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum MapSource {
     LlmsTxt,
     LlmsFullTxt,
+    MarkdownAlternate,
     Sitemap,
     Feed,
     PageLinks,
@@ -83,6 +88,7 @@ impl MapSource {
         match self {
             Self::LlmsTxt => "llms_txt",
             Self::LlmsFullTxt => "llms_full_txt",
+            Self::MarkdownAlternate => "markdown_alternate",
             Self::Sitemap => "sitemap",
             Self::Feed => "feed",
             Self::PageLinks => "page_links",
@@ -113,6 +119,7 @@ struct RawCandidate {
 struct SourceCounts {
     llms_txt: usize,
     llms_full_txt: usize,
+    markdown_alternate: usize,
     sitemap: usize,
     feed: usize,
     page_links: usize,
@@ -123,6 +130,7 @@ impl SourceCounts {
         match source {
             MapSource::LlmsTxt => self.llms_txt += 1,
             MapSource::LlmsFullTxt => self.llms_full_txt += 1,
+            MapSource::MarkdownAlternate => self.markdown_alternate += 1,
             MapSource::Sitemap => self.sitemap += 1,
             MapSource::Feed => self.feed += 1,
             MapSource::PageLinks => self.page_links += 1,
@@ -133,6 +141,7 @@ impl SourceCounts {
         json!({
             "llms_txt": self.llms_txt,
             "llms_full_txt": self.llms_full_txt,
+            "markdown_alternate": self.markdown_alternate,
             "sitemap": self.sitemap,
             "feed": self.feed,
             "page_links": self.page_links,
@@ -212,12 +221,17 @@ async fn run_async(args: MapArgs, target_url: Url) -> Result<(), String> {
         .iter()
         .find(|(s, _)| *s == NativeMarkdownSource::LlmsFullTxt)
         .map(|(_, u)| u.clone());
+    let subdir_llms_urls = llms_v2_subdir_candidates(&target_url, llms_url.as_deref());
     let robots_url = origin.join("/robots.txt").ok().map(|u| u.to_string());
 
-    // Phase 1: probe llms.txt, llms-full.txt, robots.txt, and target page concurrently.
-    let (llms_resp, llms_full_resp, robots_resp, page_resp) = tokio::join!(
+    // Phase 1: probe llms.txt, byte-cap-guarded llms-full.txt, robots.txt, and target page concurrently.
+    let (llms_resp, (llms_full_resp, llms_full_skipped_large), robots_resp, page_resp) = tokio::join!(
         fetch_optional(&client, llms_url.as_deref(), true),
-        fetch_optional(&client, llms_full_url.as_deref(), true),
+        fetch_llms_full_guarded(
+            &client,
+            llms_full_url.as_deref(),
+            args.allow_large_llms_full,
+        ),
         fetch_optional(&client, robots_url.as_deref(), false),
         fetch_optional(&client, Some(target_url.as_str()), false),
     );
@@ -231,7 +245,7 @@ async fn run_async(args: MapArgs, target_url: Url) -> Result<(), String> {
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .unwrap_or_else(|| target_host.clone());
 
-    // 1. Parse /llms.txt and /llms-full.txt
+    // 1. Parse /llms.txt and /llms-full.txt (guarded against 25-56 MB giants unless opted in)
     let mut llms_entries = Vec::new();
     if let Some(resp) = llms_resp.as_ref() {
         if is_usable_llms_txt(resp.status, &resp.headers, &resp.body) {
@@ -251,7 +265,7 @@ async fn run_async(args: MapArgs, target_url: Url) -> Result<(), String> {
         }
     }
 
-    // Parse target page HTML once for both alternate feeds and internal links.
+    // Parse target page HTML once for markdown alternates, feeds, and internal links.
     let page_html = page_resp
         .as_ref()
         .filter(|r| (200..300).contains(&r.status) && !r.body.is_empty())
@@ -275,9 +289,11 @@ async fn run_async(args: MapArgs, target_url: Url) -> Result<(), String> {
     }
 
     let mut feed_seeds = Vec::new();
+    let mut markdown_alt_entries = Vec::new();
     let mut page_link_entries = Vec::new();
     if let Some((base, html)) = page_html.as_ref() {
         if let Ok(dom) = parse_html(html, &Html5Options::default()) {
+            markdown_alt_entries = discover_markdown_alternate_links_from_dom(base, &dom);
             feed_seeds = discover_feed_links_from_dom(base, &dom);
             page_link_entries = extract_page_links_with_dom(
                 base,
@@ -299,8 +315,9 @@ async fn run_async(args: MapArgs, target_url: Url) -> Result<(), String> {
         }
     }
 
-    // Phase 2: fetch sitemaps (recursive + .xml.gz) and RSS/Atom feeds concurrently.
-    let (sitemap_entries, feed_entries) = tokio::join!(
+    // Phase 2: fetch subdirectory llms.txt (v2), sitemaps (recursive + .xml.gz), and RSS/Atom feeds concurrently.
+    let (subdir_llms_entries, sitemap_entries, feed_entries) = tokio::join!(
+        collect_subdir_llms_txt(&client, subdir_llms_urls),
         collect_sitemaps(
             &client,
             sitemap_seeds,
@@ -315,13 +332,17 @@ async fn run_async(args: MapArgs, target_url: Url) -> Result<(), String> {
     // Phase 3: merge in strict priority order and deduplicate.
     let mut ordered_candidates = Vec::with_capacity(
         llms_entries.len()
+            + subdir_llms_entries.len()
             + llms_full_entries.len()
+            + markdown_alt_entries.len()
             + sitemap_entries.len()
             + feed_entries.len()
             + page_link_entries.len(),
     );
     ordered_candidates.extend(llms_entries);
+    ordered_candidates.extend(subdir_llms_entries);
     ordered_candidates.extend(llms_full_entries);
+    ordered_candidates.extend(markdown_alt_entries);
     ordered_candidates.extend(sitemap_entries);
     ordered_candidates.extend(feed_entries);
     ordered_candidates.extend(page_link_entries);
@@ -361,6 +382,7 @@ async fn run_async(args: MapArgs, target_url: Url) -> Result<(), String> {
             "total_discovered": total_discovered,
             "returned": entries.len(),
             "elapsed_ms": elapsed_ms,
+            "llms_full_skipped_large": llms_full_skipped_large,
             "sources": counts.to_json(),
             "urls": urls_json,
         });
@@ -420,6 +442,143 @@ async fn fetch_optional(
         req = req.prefer_markdown();
     }
     client.request(req).await.ok()
+}
+
+/// Returns `true` if `llms-full.txt` exceeds `max_bytes` according to either
+/// `Content-Length` or actual decoded body length. Guards against 25–56 MB
+/// giant `llms-full.txt` files unless explicitly opted in.
+fn llms_full_exceeds_byte_cap(
+    headers: &[(String, String)],
+    body_len: usize,
+    max_bytes: usize,
+) -> bool {
+    if body_len > max_bytes {
+        return true;
+    }
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            if let Ok(len) = v.trim().parse::<usize>() {
+                if len > max_bytes {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fetch `/llms-full.txt` with a byte-cap safety guard.
+/// When `allow_large` is false, issues a lightweight `HEAD` probe first to skip
+/// downloading 25–56 MB files before falling back to a guarded `GET`.
+async fn fetch_llms_full_guarded(
+    client: &HttpClient,
+    url: Option<&str>,
+    allow_large: bool,
+) -> (Option<HttpResponse>, bool) {
+    let Some(url) = url else {
+        return (None, false);
+    };
+    if !allow_large {
+        let head_req = HttpRequest::new("HEAD", url).prefer_markdown();
+        if let Ok(head_resp) = client.request(head_req).await {
+            if (200..300).contains(&head_resp.status)
+                && llms_full_exceeds_byte_cap(&head_resp.headers, 0, DEFAULT_MAX_LLMS_FULL_BYTES)
+            {
+                return (None, true);
+            }
+        }
+    }
+    let Some(resp) = fetch_optional(client, Some(url), true).await else {
+        return (None, false);
+    };
+    if !allow_large
+        && (200..300).contains(&resp.status)
+        && llms_full_exceeds_byte_cap(&resp.headers, resp.body.len(), DEFAULT_MAX_LLMS_FULL_BYTES)
+    {
+        return (None, true);
+    }
+    (Some(resp), false)
+}
+
+/// `llms.txt` v2 subdirectory discovery: derives path-prefix `llms.txt` URLs
+/// (e.g. `/docs/llms.txt`, `/api/v2/llms.txt`) deduplicated against the root URL.
+fn llms_v2_subdir_candidates(target_url: &Url, existing_llms_url: Option<&str>) -> Vec<String> {
+    let origin = origin_base(target_url);
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(root) = existing_llms_url {
+        seen.insert(root.to_owned());
+    }
+
+    let segments: Vec<&str> = target_url
+        .path_segments()
+        .map(|segs| segs.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    // If the target path has directory segments, probe the deepest directory
+    // prefix and top-level directory prefix (e.g. `/docs/api/auth` -> `/docs/api/llms.txt`, `/docs/llms.txt`).
+    if !segments.is_empty() {
+        let dir_count = if target_url.path().ends_with('/') {
+            segments.len()
+        } else if segments.len() > 1 {
+            segments.len() - 1
+        } else if !segments[0].contains('.') {
+            1
+        } else {
+            0
+        };
+        if dir_count > 0 {
+            let deep_path = format!("/{}/llms.txt", segments[..dir_count].join("/"));
+            if let Ok(u) = origin.join(&deep_path) {
+                let s = u.to_string();
+                if seen.insert(s.clone()) {
+                    out.push(s);
+                }
+            }
+            if dir_count > 1 {
+                let top_path = format!("/{}/llms.txt", segments[0]);
+                if let Ok(u) = origin.join(&top_path) {
+                    let s = u.to_string();
+                    if seen.insert(s.clone()) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(docs_llms) = origin.join("/docs/llms.txt") {
+        let s = docs_llms.to_string();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+async fn collect_subdir_llms_txt(client: &HttpClient, urls: Vec<String>) -> Vec<RawCandidate> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    let mut join_set = JoinSet::new();
+    for url in urls.into_iter().take(MAX_CONCURRENT_SUBFETCHES) {
+        let http = client.clone();
+        join_set.spawn(async move {
+            let req = HttpRequest::get(url.clone()).prefer_markdown();
+            http.request(req).await.ok()
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        let Ok(Some(resp)) = joined else {
+            continue;
+        };
+        if is_usable_llms_txt(resp.status, &resp.headers, &resp.body) {
+            let text = decode_body(&resp.headers, &resp.body, &resp.final_url).0;
+            out.extend(parse_llms_txt(&resp.final_url, &text, MapSource::LlmsTxt));
+        }
+    }
+    out
 }
 
 /// Fast identity hasher for pre-hashed 64-bit keys.
@@ -1352,6 +1511,68 @@ fn parse_sitemap_xml(xml: &str) -> ParsedSitemap {
     parsed
 }
 
+/// Discover `llms.txt` v2 `<link rel="alternate" type="text/markdown">` URLs from HTML.
+#[allow(dead_code)]
+fn discover_markdown_alternate_links_from_html(base_url: &str, html: &str) -> Vec<RawCandidate> {
+    let Ok(dom) = parse_html(html, &Html5Options::default()) else {
+        return Vec::new();
+    };
+    discover_markdown_alternate_links_from_dom(base_url, &dom)
+}
+
+fn discover_markdown_alternate_links_from_dom(base_url: &str, dom: &Dom) -> Vec<RawCandidate> {
+    let Ok(base) = Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    walk_elements(dom, dom.root, &mut |node_id| {
+        let node = dom.node(node_id);
+        if node.tag != "link" {
+            return;
+        }
+        let Some(rel) = dom.attr(node_id, "rel") else {
+            return;
+        };
+        let is_alternate = rel
+            .split_ascii_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case("alternate"));
+        if !is_alternate {
+            return;
+        }
+        let Some(mime) = dom.attr(node_id, "type") else {
+            return;
+        };
+        let mime_base = mime.split(';').next().unwrap_or("").trim();
+        let is_markdown = mime_base.eq_ignore_ascii_case("text/markdown")
+            || mime_base.eq_ignore_ascii_case("text/x-markdown");
+        if !is_markdown {
+            return;
+        }
+        if let Some(href) = dom.attr(node_id, "href") {
+            if let Ok(resolved) = base.join(href.trim()) {
+                if matches!(resolved.scheme(), "http" | "https") {
+                    let s = resolved.to_string();
+                    if seen.insert(s.clone()) {
+                        let title = dom
+                            .attr(node_id, "title")
+                            .map(collapse_whitespace)
+                            .filter(|t| !t.is_empty());
+                        out.push(RawCandidate {
+                            url: s,
+                            source: MapSource::MarkdownAlternate,
+                            title,
+                            description: None,
+                            lastmod: None,
+                        });
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
 /// Discover RSS/Atom feed URLs from HTML `<link rel="alternate" type="...">` tags.
 #[allow(dead_code)]
 fn discover_feed_links_from_html(base_url: &str, html: &str) -> Vec<String> {
@@ -2071,6 +2292,83 @@ Sitemap: https://example.com/sitemap-index.xml
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].url, "https://example.com/docs/auth");
         assert!(ranked[0].score.unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn llms_v2_discovers_subdir_paths_and_deduplicates() {
+        let root = Url::parse("https://example.com/").unwrap();
+        let root_cands = llms_v2_subdir_candidates(&root, Some("https://example.com/llms.txt"));
+        assert_eq!(root_cands, vec!["https://example.com/docs/llms.txt"]);
+
+        let nested = Url::parse("https://example.com/api/v2/auth").unwrap();
+        let nested_cands = llms_v2_subdir_candidates(&nested, Some("https://example.com/llms.txt"));
+        assert_eq!(
+            nested_cands,
+            vec![
+                "https://example.com/api/v2/llms.txt",
+                "https://example.com/api/llms.txt",
+                "https://example.com/docs/llms.txt",
+            ]
+        );
+
+        let docs_page = Url::parse("https://example.com/docs/quickstart").unwrap();
+        let docs_cands =
+            llms_v2_subdir_candidates(&docs_page, Some("https://example.com/llms.txt"));
+        assert_eq!(docs_cands, vec!["https://example.com/docs/llms.txt"]);
+    }
+
+    #[test]
+    fn llms_v2_discovers_markdown_alternate_links_in_html() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+  <link rel="alternate" type="application/rss+xml" href="/rss.xml" title="RSS">
+  <link rel="alternate" type="text/markdown" href="/docs/guide.md" title="Guide Markdown">
+  <link rel="alternate" type="text/markdown; charset=utf-8" href="https://example.com/docs/api.md">
+  <link rel="alternate" type="text/x-markdown" href="/docs/guide.md">
+</head>
+<body><p>Hello</p></body>
+</html>"#;
+        let items = discover_markdown_alternate_links_from_html("https://example.com/docs/", html);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].url, "https://example.com/docs/guide.md");
+        assert_eq!(items[0].source, MapSource::MarkdownAlternate);
+        assert_eq!(items[0].title.as_deref(), Some("Guide Markdown"));
+        assert_eq!(items[1].url, "https://example.com/docs/api.md");
+        assert_eq!(items[1].source, MapSource::MarkdownAlternate);
+        assert_eq!(items[1].title, None);
+    }
+
+    #[test]
+    fn llms_full_byte_cap_guards_giant_files_by_header_or_body() {
+        // 25 MB and 56 MB giant llms-full.txt blocked by Content-Length header
+        let hdr_25mb = vec![("Content-Length".to_owned(), (25 * 1024 * 1024).to_string())];
+        assert!(llms_full_exceeds_byte_cap(
+            &hdr_25mb,
+            0,
+            DEFAULT_MAX_LLMS_FULL_BYTES
+        ));
+        let hdr_56mb = vec![("content-length".to_owned(), (56 * 1024 * 1024).to_string())];
+        assert!(llms_full_exceeds_byte_cap(
+            &hdr_56mb,
+            0,
+            DEFAULT_MAX_LLMS_FULL_BYTES
+        ));
+
+        // Oversized chunked body without Content-Length blocked by body_len
+        assert!(llms_full_exceeds_byte_cap(
+            &[],
+            DEFAULT_MAX_LLMS_FULL_BYTES + 1,
+            DEFAULT_MAX_LLMS_FULL_BYTES
+        ));
+
+        // Normal 512 KiB llms-full.txt allowed
+        let hdr_ok = vec![("Content-Length".to_owned(), (512 * 1024).to_string())];
+        assert!(!llms_full_exceeds_byte_cap(
+            &hdr_ok,
+            512 * 1024,
+            DEFAULT_MAX_LLMS_FULL_BYTES
+        ));
     }
 
     #[test]

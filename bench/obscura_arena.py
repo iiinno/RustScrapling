@@ -50,6 +50,8 @@ REPO = HERE.parent
 DEFAULT_TARGETS_PATH = HERE / "loop4_targets.toml"
 SCHEMA_VERSION = "rustscrapling-obscura-arena/2"
 ALL_BACKENDS: tuple[str, ...] = ("http", "auto", "browser", "obscura")
+OPTIONAL_BACKENDS: tuple[str, ...] = ("lightpanda",)
+SUPPORTED_BACKENDS: tuple[str, ...] = ALL_BACKENDS + OPTIONAL_BACKENDS
 NATIVE_BACKENDS: tuple[str, ...] = ("http", "auto", "browser")
 DEFAULT_MIN_MEANINGFUL_CHARS = 500
 
@@ -351,7 +353,7 @@ def discover_binary(explicit_bin: str | None = None) -> str:
 
 
 def probe_doctor_browsers(binary: str) -> dict[str, str | None]:
-    result: dict[str, str | None] = {"chrome": None, "obscura": None}
+    result: dict[str, str | None] = {"chrome": None, "obscura": None, "lightpanda": None}
     try:
         proc = subprocess.run(
             [binary, "doctor"],
@@ -362,10 +364,13 @@ def probe_doctor_browsers(binary: str) -> dict[str, str | None]:
         data = json.loads((proc.stdout or "").strip() or "{}")
         chrome = data.get("chrome") or {}
         obscura = data.get("obscura") or {}
+        lightpanda = data.get("lightpanda") or {}
         if chrome.get("installed") and chrome.get("executable"):
             result["chrome"] = str(chrome["executable"])
         if obscura.get("installed") and obscura.get("executable"):
             result["obscura"] = str(obscura["executable"])
+        if lightpanda.get("installed") and lightpanda.get("executable"):
+            result["lightpanda"] = str(lightpanda["executable"])
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         pass
     return result
@@ -406,6 +411,17 @@ def discover_obscura_path(explicit: str | None, doctor_obscura: str | None) -> s
     if doctor_obscura and Path(doctor_obscura).is_file():
         return doctor_obscura
     return shutil.which("obscura")
+
+
+def discover_lightpanda_path(explicit: str | None, doctor_lightpanda: str | None) -> str | None:
+    if explicit and Path(explicit).is_file():
+        return explicit
+    env_val = os.environ.get("RUSTSCRAPLING_LIGHTPANDA_PATH")
+    if env_val and Path(env_val).is_file():
+        return env_val
+    if doctor_lightpanda and Path(doctor_lightpanda).is_file():
+        return doctor_lightpanda
+    return shutil.which("lightpanda")
 
 
 def _ru_maxrss_to_mib(ru_maxrss: int) -> float:
@@ -468,6 +484,7 @@ def build_backend_command(
     timeout_s: int,
     chrome_path: str | None,
     obscura_path: str | None,
+    lightpanda_path: str | None = None,
 ) -> tuple[list[str] | None, dict[str, str], str | None]:
     env = {
         "HOME": os.environ.get("HOME", ""),
@@ -534,6 +551,27 @@ def build_backend_command(
             "--obscura-path",
             obscura_path,
         ], env, None
+    if backend == "lightpanda":
+        if not lightpanda_path:
+            return (
+                None,
+                env,
+                "Lightpanda binary not found (set --lightpanda-path or RUSTSCRAPLING_LIGHTPANDA_PATH)",
+            )
+        env["RUSTSCRAPLING_LIGHTPANDA_PATH"] = lightpanda_path
+        return [
+            binary,
+            "auto",
+            target.url,
+            "--tier",
+            "browser",
+            "--direct",
+            "--no-input",
+            "--timeout",
+            str(timeout_s),
+            "--lightpanda-path",
+            lightpanda_path,
+        ], env, None
     raise ValueError(f"Unsupported backend: {backend}")
 
 
@@ -546,6 +584,7 @@ def run_live_trial(
     chrome_path: str | None,
     obscura_path: str | None,
     min_meaningful_chars: int,
+    lightpanda_path: str | None = None,
 ) -> TrialResult:
     timeout_s = timeout_override if timeout_override is not None else target.timeout_s
     cmd, env, missing_err = build_backend_command(
@@ -555,6 +594,7 @@ def run_live_trial(
         timeout_s=timeout_s,
         chrome_path=chrome_path,
         obscura_path=obscura_path,
+        lightpanda_path=lightpanda_path,
     )
     if cmd is None:
         return TrialResult(
@@ -703,6 +743,7 @@ def run_mock_trial(
     target: ArenaTarget,
     scenario: str,
     min_meaningful_chars: int,
+    lightpanda_available: bool = False,
 ) -> TrialResult:
     """Deterministic offline mock simulator for CI unit tests."""
     # Stable small jitter derived from target id so P50 != P95 deterministically
@@ -748,6 +789,32 @@ def run_mock_trial(
             status, text = 200, f"{target.label} {target.expected_text} obscura stealth content. " * 50
         elapsed = round(2.20 + seed * 0.20, 3)
         rss = round(192.0 + seed * 4.5, 2)
+    elif backend == "lightpanda":
+        if not lightpanda_available:
+            return TrialResult(
+                target_id=target.id,
+                category=target.category,
+                label=target.label,
+                url=target.url,
+                backend=backend,
+                available=False,
+                http_status=None,
+                is_bot_wall=False,
+                bot_wall_marker=None,
+                meaningful_chars=0,
+                effective_yield=False,
+                failure_reason="backend_unavailable",
+                failure_category="unavailable",
+                elapsed_s=0.0,
+                peak_rss_mib=None,
+                error_message="Lightpanda binary not found (set --lightpanda-path or RUSTSCRAPLING_LIGHTPANDA_PATH)",
+            )
+        if target.category == "waf_protected":
+            status, text = 200, "Just a moment... Verify you are human"
+        else:
+            status, text = 200, f"{target.label} {target.expected_text} lightpanda zig dom content. " * 45
+        elapsed = round(0.42 + seed * 0.05, 3)
+        rss = round(46.0 + seed * 1.5, 2)
     else:
         raise ValueError(f"Unsupported backend: {backend}")
 
@@ -806,7 +873,7 @@ def collect_failure_diagnostics(
     backends: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Collect per-target failure diagnostic rows for all non-yielding trials."""
-    backend_order = {b: idx for idx, b in enumerate(backends or list(ALL_BACKENDS))}
+    backend_order = {b: idx for idx, b in enumerate(backends or list(SUPPORTED_BACKENDS))}
     failed = [t for t in trials if not t.effective_yield]
     failed.sort(
         key=lambda t: (
@@ -1252,15 +1319,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--bin", dest="binary", default=None, help="Path to rscr / rustscrapling binary")
     p.add_argument("--chrome-path", default=None, help="Explicit Native Chrome/Chromium executable path")
     p.add_argument("--obscura-path", default=None, help="Explicit Obscura executable path")
+    p.add_argument("--lightpanda-path", default=None, help="Explicit Lightpanda executable path")
     p.add_argument(
         "--backends",
         default=",".join(ALL_BACKENDS),
-        help="Comma-separated backends to run (default: http,auto,browser,obscura)",
+        help="Comma-separated backends to run (default: http,auto,browser,obscura; optional: lightpanda)",
     )
     p.add_argument(
         "--without-obscura",
         action="store_true",
         help="Obscura-deprecation mode: evaluate native backends (http,auto,browser) without Obscura",
+    )
+    p.add_argument(
+        "--with-lightpanda",
+        action="store_true",
+        help="Include optional Lightpanda backend comparison slot (marks unavailable if not installed)",
     )
     p.add_argument(
         "--category",
@@ -1307,14 +1380,16 @@ def main(argv: list[str] | None = None) -> int:
     live_mode = bool(args.live)
     backends = [b.strip() for b in args.backends.split(",") if b.strip()]
     for b in backends:
-        if b not in ALL_BACKENDS:
-            print(f"Unsupported backend: {b} (expected one of {ALL_BACKENDS})", file=sys.stderr)
+        if b not in SUPPORTED_BACKENDS:
+            print(f"Unsupported backend: {b} (expected one of {SUPPORTED_BACKENDS})", file=sys.stderr)
             return 2
     if args.without_obscura:
         backends = [b for b in backends if b != "obscura"]
         if not backends:
             print("No backends left after applying --without-obscura", file=sys.stderr)
             return 2
+    if args.with_lightpanda and "lightpanda" not in backends:
+        backends.append("lightpanda")
     obscura_deprecated = bool(args.without_obscura) or ("obscura" not in backends)
 
     categories = _merge_category_filters(args.category, args.categories)
@@ -1335,6 +1410,11 @@ def main(argv: list[str] | None = None) -> int:
             if obscura_deprecated
             else discover_obscura_path(args.obscura_path, doctor_paths["obscura"])
         )
+        lightpanda_path = (
+            discover_lightpanda_path(args.lightpanda_path, doctor_paths.get("lightpanda"))
+            if "lightpanda" in backends
+            else None
+        )
 
         def _exec_live(item: tuple[ArenaTarget, str]) -> TrialResult:
             target, backend = item
@@ -1346,6 +1426,7 @@ def main(argv: list[str] | None = None) -> int:
                 chrome_path=chrome_path,
                 obscura_path=obscura_path,
                 min_meaningful_chars=args.min_chars,
+                lightpanda_path=lightpanda_path,
             )
 
         if args.concurrency > 1 and len(work_items) > 1:
@@ -1354,6 +1435,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             trials = [_exec_live(item) for item in work_items]
     else:
+        lightpanda_available = bool(args.lightpanda_path) or (
+            discover_lightpanda_path(None, None) is not None
+        )
+
         def _exec_mock(item: tuple[ArenaTarget, str]) -> TrialResult:
             target, backend = item
             return run_mock_trial(
@@ -1361,6 +1446,7 @@ def main(argv: list[str] | None = None) -> int:
                 target=target,
                 scenario=args.mock_scenario,
                 min_meaningful_chars=args.min_chars,
+                lightpanda_available=lightpanda_available,
             )
 
         if args.concurrency > 1 and len(work_items) > 1:
