@@ -398,6 +398,123 @@ class ObscuraArenaTests(unittest.TestCase):
             )
             self.assertIn("GRADUATED_OVER_OBSCURA", proc_grad.stdout)
 
+    def test_failure_diagnostics_collection_and_markdown_table(self) -> None:
+        trials = [
+            oa.TrialResult("ok-01", "academic_primary", "OK", "https://ok.test", "http", True, 200, False, None, 1200, True, None, 0.25, 22.0, None),
+            oa.TrialResult("waf-02", "waf_protected", "WAF2", "https://w2.test", "auto", True, 200, True, "Just a moment", 80, False, "bot_wall:Just a moment", 3.456, 145.0, "bot_wall"),
+            oa.TrialResult("waf-01", "waf_protected", "WAF1", "https://w1.test", "http", True, 403, True, "Access denied", 40, False, "http_403", 0.312, 24.0, "http_error"),
+            oa.TrialResult("soc-01", "social_live", "SOC", "https://s1.test", "auto", True, None, False, None, 0, False, "timeout", 25.0, 110.0, "timeout"),
+        ]
+        rows = oa.collect_failure_diagnostics(trials, backends=["http", "auto", "browser"])
+        self.assertEqual(len(rows), 3)
+        # Ordered by backend order (http before auto), then target_id
+        self.assertEqual(
+            [(r["backend"], r["target_id"]) for r in rows],
+            [("http", "waf-01"), ("auto", "soc-01"), ("auto", "waf-02")],
+        )
+        self.assertEqual(rows[0]["failure_bucket"], "http_error")
+        self.assertEqual(rows[0]["http_status_reason"], "403 / http_403")
+        self.assertEqual(rows[0]["elapsed_ms"], 312)
+        self.assertEqual(rows[1]["http_status_reason"], "- / timeout")
+        self.assertEqual(rows[1]["elapsed_ms"], 25000)
+        self.assertEqual(rows[2]["http_status_reason"], "200 / bot_wall:Just a moment")
+        self.assertEqual(rows[2]["elapsed_ms"], 3456)
+
+        report = oa.summarize_arena(
+            trials,
+            backends=["http", "auto", "browser"],
+            mode="offline-mock:test",
+            obscura_deprecated=True,
+        )
+        md = oa.render_markdown_scorecard(report)
+        self.assertIn("## Failure Diagnostics", md)
+        self.assertIn(
+            "| Target ID | Category | Backend | Failure Bucket | HTTP Status / Reason | Elapsed (ms) |",
+            md,
+        )
+        self.assertIn("| `waf-02` | `waf_protected` | `auto` | `bot_wall` | `200 / bot_wall:Just a moment` | 3,456 |", md)
+        self.assertIn("| `soc-01` | `social_live` | `auto` | `timeout` | `- / timeout` | 25,000 |", md)
+
+        # Zero-failure report renders clean empty state
+        ok_report = oa.summarize_arena(
+            [trials[0]],
+            backends=["http"],
+            mode="offline-mock:test",
+            obscura_deprecated=True,
+        )
+        ok_md = oa.render_markdown_scorecard(ok_report)
+        self.assertIn("## Failure Diagnostics", ok_md)
+        self.assertIn("_No failing targets._", ok_md)
+
+    def test_without_obscura_deprecation_mode(self) -> None:
+        # Unit-level verdict check
+        v_dep = oa.compute_graduation_verdict(
+            {"browser": {"available_trials": 20, "effective_yield_rate": 0.95}},
+            obscura_deprecated=True,
+        )
+        self.assertEqual(v_dep["verdict"], "OBSCURA_DEPRECATED")
+        self.assertTrue(v_dep["obscura_deprecated"])
+        self.assertEqual(v_dep["failed_gates"], [])
+
+        v_empty = oa.compute_graduation_verdict(
+            {"browser": {"available_trials": 0}},
+            obscura_deprecated=True,
+        )
+        self.assertEqual(v_empty["verdict"], "INSUFFICIENT_DATA")
+
+        # End-to-end CLI check with --without-obscura
+        script = BENCH_DIR / "obscura_arena.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_json = tmp_path / "no_obscura.json"
+            out_md = tmp_path / "no_obscura.md"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--offline-mock",
+                    "--without-obscura",
+                    "--json-out",
+                    str(out_json),
+                    "--md-out",
+                    str(out_md),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(data["obscura_deprecated"])
+            self.assertEqual(data["backends"], ["http", "auto", "browser"])
+            self.assertNotIn("obscura", data["per_backend"])
+            self.assertTrue(all(t["backend"] != "obscura" for t in data["trials"]))
+            self.assertEqual(data["targets_count"], 20)
+            self.assertEqual(data["graduation_verdict"]["verdict"], "OBSCURA_DEPRECATED")
+            self.assertGreater(len(data["failure_diagnostics"]), 0)
+            auto_diags = [d for d in data["failure_diagnostics"] if d["backend"] == "auto"]
+            self.assertGreater(len(auto_diags), 0)
+
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertIn("OBSCURA_DEPRECATED", proc.stdout)
+            self.assertIn("## Failure Diagnostics", md_text)
+            self.assertIn("`waf-01`", md_text)
+            self.assertNotIn("`browser` vs `obscura`", md_text)
+
+            # Filtering out the only requested backend returns exit code 2
+            proc_empty = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--offline-mock",
+                    "--backends",
+                    "obscura",
+                    "--without-obscura",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_empty.returncode, 2)
+
 
 class ResearchArenaTests(unittest.TestCase):
     def test_cli14_research_command_builders(self) -> None:

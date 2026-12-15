@@ -50,6 +50,7 @@ REPO = HERE.parent
 DEFAULT_TARGETS_PATH = HERE / "loop4_targets.toml"
 SCHEMA_VERSION = "rustscrapling-obscura-arena/2"
 ALL_BACKENDS: tuple[str, ...] = ("http", "auto", "browser", "obscura")
+NATIVE_BACKENDS: tuple[str, ...] = ("http", "auto", "browser")
 DEFAULT_MIN_MEANINGFUL_CHARS = 500
 
 FAILURE_TAXONOMY: tuple[str, ...] = (
@@ -795,6 +796,53 @@ def count_failure_taxonomy(trials: list[TrialResult]) -> dict[str, int]:
     return counts
 
 
+def _sanitize_md_cell(value: str) -> str:
+    return _WS_RE.sub(" ", value.replace("|", "/")).strip()
+
+
+def collect_failure_diagnostics(
+    trials: list[TrialResult],
+    *,
+    backends: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect per-target failure diagnostic rows for all non-yielding trials."""
+    backend_order = {b: idx for idx, b in enumerate(backends or list(ALL_BACKENDS))}
+    failed = [t for t in trials if not t.effective_yield]
+    failed.sort(
+        key=lambda t: (
+            backend_order.get(t.backend, len(backend_order)),
+            t.backend,
+            t.target_id,
+        )
+    )
+    rows: list[dict[str, Any]] = []
+    for t in failed:
+        bucket = t.failure_category or classify_failure_category(
+            effective_yield=t.effective_yield,
+            available=t.available,
+            is_bot_wall=t.is_bot_wall,
+            failure_reason=t.failure_reason,
+        ) or "http_error"
+        reason = t.failure_reason or t.error_message or "unknown"
+        if t.http_status is not None:
+            http_status_reason = f"{t.http_status} / {reason}"
+        else:
+            http_status_reason = f"- / {reason}"
+        rows.append(
+            {
+                "target_id": t.target_id,
+                "category": t.category,
+                "backend": t.backend,
+                "failure_bucket": bucket,
+                "http_status": t.http_status,
+                "reason": reason,
+                "http_status_reason": http_status_reason,
+                "elapsed_ms": int(round(t.elapsed_s * 1000.0)),
+            }
+        )
+    return rows
+
+
 def summarize_backend(trials: list[TrialResult]) -> dict[str, Any]:
     avail = [t for t in trials if t.available]
     yields = [t for t in avail if t.effective_yield]
@@ -836,6 +884,7 @@ def compute_graduation_verdict(
     *,
     native_key: str = "browser",
     obscura_key: str = "obscura",
+    obscura_deprecated: bool = False,
 ) -> dict[str, Any]:
     """Automatic De-Obscura Graduation Verdict.
 
@@ -843,8 +892,40 @@ def compute_graduation_verdict(
       1. Native Effective Primary Source Yield >= Obscura Effective Primary Source Yield
       2. Native P95 latency < Obscura P95 latency
       3. Native Peak RSS < Obscura Peak RSS
+
+    When `obscura_deprecated=True` (e.g. `--without-obscura`), returns
+    `OBSCURA_DEPRECATED` as long as `native_key` has available trials.
     """
     native = per_backend.get(native_key)
+    if obscura_deprecated:
+        if not native or native.get("available_trials", 0) == 0:
+            return {
+                "verdict": "INSUFFICIENT_DATA",
+                "native_backend": native_key,
+                "obscura_backend": None,
+                "obscura_deprecated": True,
+                "gates": {
+                    "yield_beats_or_ties": False,
+                    "p95_latency_beats": False,
+                    "peak_rss_beats": False,
+                },
+                "failed_gates": ["missing_native_trials"],
+                "deltas": {},
+            }
+        return {
+            "verdict": "OBSCURA_DEPRECATED",
+            "native_backend": native_key,
+            "obscura_backend": None,
+            "obscura_deprecated": True,
+            "gates": {
+                "yield_beats_or_ties": True,
+                "p95_latency_beats": True,
+                "peak_rss_beats": True,
+            },
+            "failed_gates": [],
+            "deltas": {},
+        }
+
     obscura = per_backend.get(obscura_key)
     if (
         not native
@@ -909,6 +990,7 @@ def summarize_arena(
     binary: str | None = None,
     min_meaningful_chars: int = DEFAULT_MIN_MEANINGFUL_CHARS,
     concurrency: int = 1,
+    obscura_deprecated: bool = False,
 ) -> dict[str, Any]:
     per_backend = {
         b: summarize_backend([t for t in trials if t.backend == b]) for b in backends
@@ -934,12 +1016,26 @@ def summarize_arena(
                 "failure_taxonomy": s["failure_taxonomy"],
             }
         per_category_graduation[cat] = compute_graduation_verdict(
-            cat_full, native_key="browser", obscura_key="obscura"
+            cat_full,
+            native_key="browser",
+            obscura_key="obscura",
+            obscura_deprecated=obscura_deprecated,
         )
 
-    graduation = compute_graduation_verdict(per_backend, native_key="browser", obscura_key="obscura")
-    auto_vs_obscura = compute_graduation_verdict(per_backend, native_key="auto", obscura_key="obscura")
+    graduation = compute_graduation_verdict(
+        per_backend,
+        native_key="browser",
+        obscura_key="obscura",
+        obscura_deprecated=obscura_deprecated,
+    )
+    auto_vs_obscura = compute_graduation_verdict(
+        per_backend,
+        native_key="auto",
+        obscura_key="obscura",
+        obscura_deprecated=obscura_deprecated,
+    )
     overall_taxonomy = count_failure_taxonomy(trials)
+    failure_diagnostics = collect_failure_diagnostics(trials, backends=backends)
 
     return {
         "schema": SCHEMA_VERSION,
@@ -949,11 +1045,13 @@ def summarize_arena(
         "platform": platform.platform(),
         "min_meaningful_chars": min_meaningful_chars,
         "concurrency": concurrency,
+        "obscura_deprecated": obscura_deprecated,
         "backends": backends,
         "targets_count": len({t.target_id for t in trials}),
         "graduation_verdict": graduation,
         "auto_vs_obscura_verdict": auto_vs_obscura,
         "failure_taxonomy": overall_taxonomy,
+        "failure_diagnostics": failure_diagnostics,
         "per_backend": per_backend,
         "per_category": per_category,
         "per_category_graduation": per_category_graduation,
@@ -965,8 +1063,20 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
     gv = report["graduation_verdict"]
     backends: list[str] = report["backends"]
     concurrency = report.get("concurrency", 1)
+    obscura_deprecated = bool(report.get("obscura_deprecated", False))
+    title = (
+        "# Native Chrome & Auto Arena Scorecard (Obscura Deprecated)"
+        if obscura_deprecated
+        else "# Obscura vs. Native Chrome Head-to-Head Scorecard (L5-01)"
+    )
+    verdict_line = (
+        f"- **Obscura Mode**: `deprecated (--without-obscura)` | "
+        f"**Verdict**: **`{gv['verdict']}`**"
+        if obscura_deprecated
+        else f"- **Graduation Verdict (`browser` vs `obscura`)**: **`{gv['verdict']}`**"
+    )
     lines: list[str] = [
-        "# Obscura vs. Native Chrome Head-to-Head Scorecard (L5-01)",
+        title,
         "",
         (
             f"- **Mode**: `{report['mode']}` | **Measured**: `{report['measured_at']}` | "
@@ -976,7 +1086,7 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
             f"- **Yield Definition**: `HTTP 200` AND `non-bot-wall` AND `non-soft-404` AND "
             f"`>= {report['min_meaningful_chars']} meaningful chars`"
         ),
-        f"- **Graduation Verdict (`browser` vs `obscura`)**: **`{gv['verdict']}`**",
+        verdict_line,
     ]
     deltas = gv.get("deltas") or {}
     if deltas:
@@ -1014,39 +1124,58 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
         )
 
     per_cat_grad = report.get("per_category_graduation") or {}
-    lines.extend(
-        [
-            "",
-            "## Category Yield & Graduation Breakdown",
-            "",
-            "| Category | "
-            + " | ".join(f"`{b}`" for b in backends)
-            + " | `browser` vs `obscura` | Deltas (Yield / P95 / RSS) |",
-            "|---|" + "|".join(["---:"] * len(backends)) + "|---|---|",
-        ]
-    )
-    for cat, bmap in report["per_category"].items():
-        cells = []
-        for b in backends:
-            cs = bmap[b]
-            n = cs["available_trials"]
-            y = cs["effective_yield_count"]
-            cells.append(f"{y}/{n} ({cs['effective_yield_rate'] * 100.0:.0f}%)" if n else "N/A")
-        cg = per_cat_grad.get(cat) or {}
-        c_verdict = cg.get("verdict", "INSUFFICIENT_DATA")
-        cd = cg.get("deltas") or {}
-        if (
-            cd.get("yield_delta_pp") is not None
-            and cd.get("p95_delta_s") is not None
-            and cd.get("peak_rss_delta_mib") is not None
-        ):
-            delta_str = (
-                f"{cd['yield_delta_pp']:+.1f}pp / {cd['p95_delta_s']:+.2f}s / "
-                f"{cd['peak_rss_delta_mib']:+.1f}MiB"
-            )
-        else:
-            delta_str = "-"
-        lines.append(f"| `{cat}` | " + " | ".join(cells) + f" | `{c_verdict}` | {delta_str} |")
+    if obscura_deprecated:
+        lines.extend(
+            [
+                "",
+                "## Category Yield & Graduation Breakdown",
+                "",
+                "| Category | " + " | ".join(f"`{b}`" for b in backends) + " |",
+                "|---|" + "|".join(["---:"] * len(backends)) + "|",
+            ]
+        )
+        for cat, bmap in report["per_category"].items():
+            cells = []
+            for b in backends:
+                cs = bmap[b]
+                n = cs["available_trials"]
+                y = cs["effective_yield_count"]
+                cells.append(f"{y}/{n} ({cs['effective_yield_rate'] * 100.0:.0f}%)" if n else "N/A")
+            lines.append(f"| `{cat}` | " + " | ".join(cells) + " |")
+    else:
+        lines.extend(
+            [
+                "",
+                "## Category Yield & Graduation Breakdown",
+                "",
+                "| Category | "
+                + " | ".join(f"`{b}`" for b in backends)
+                + " | `browser` vs `obscura` | Deltas (Yield / P95 / RSS) |",
+                "|---|" + "|".join(["---:"] * len(backends)) + "|---|---|",
+            ]
+        )
+        for cat, bmap in report["per_category"].items():
+            cells = []
+            for b in backends:
+                cs = bmap[b]
+                n = cs["available_trials"]
+                y = cs["effective_yield_count"]
+                cells.append(f"{y}/{n} ({cs['effective_yield_rate'] * 100.0:.0f}%)" if n else "N/A")
+            cg = per_cat_grad.get(cat) or {}
+            c_verdict = cg.get("verdict", "INSUFFICIENT_DATA")
+            cd = cg.get("deltas") or {}
+            if (
+                cd.get("yield_delta_pp") is not None
+                and cd.get("p95_delta_s") is not None
+                and cd.get("peak_rss_delta_mib") is not None
+            ):
+                delta_str = (
+                    f"{cd['yield_delta_pp']:+.1f}pp / {cd['p95_delta_s']:+.2f}s / "
+                    f"{cd['peak_rss_delta_mib']:+.1f}MiB"
+                )
+            else:
+                delta_str = "-"
+            lines.append(f"| `{cat}` | " + " | ".join(cells) + f" | `{c_verdict}` | {delta_str} |")
 
     lines.extend(
         [
@@ -1062,6 +1191,47 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
         total_fail = sum(int(tax.get(k, 0)) for k in FAILURE_TAXONOMY)
         cells = [str(int(tax.get(k, 0))) for k in FAILURE_TAXONOMY]
         lines.append(f"| `{b}` | " + " | ".join(cells) + f" | {total_fail} |")
+
+    diagnostics = report.get("failure_diagnostics")
+    if diagnostics is None:
+        raw_trials = report.get("trials") or []
+        diagnostics = [
+            {
+                "target_id": t["target_id"],
+                "category": t["category"],
+                "backend": t["backend"],
+                "failure_bucket": t.get("failure_category") or "http_error",
+                "http_status_reason": (
+                    f"{t['http_status']} / {t.get('failure_reason') or t.get('error_message') or 'unknown'}"
+                    if t.get("http_status") is not None
+                    else f"- / {t.get('failure_reason') or t.get('error_message') or 'unknown'}"
+                ),
+                "elapsed_ms": int(round(float(t.get("elapsed_s") or 0.0) * 1000.0)),
+            }
+            for t in raw_trials
+            if not t.get("effective_yield")
+        ]
+
+    lines.extend(["", "## Failure Diagnostics", ""])
+    if diagnostics:
+        lines.extend(
+            [
+                "| Target ID | Category | Backend | Failure Bucket | HTTP Status / Reason | Elapsed (ms) |",
+                "|---|---|---|---|---|---:|",
+            ]
+        )
+        for row in diagnostics:
+            tid = _sanitize_md_cell(str(row["target_id"]))
+            cat = _sanitize_md_cell(str(row["category"]))
+            bname = _sanitize_md_cell(str(row["backend"]))
+            bucket = _sanitize_md_cell(str(row["failure_bucket"]))
+            status_reason = _sanitize_md_cell(str(row["http_status_reason"]))
+            elapsed_ms = int(row["elapsed_ms"])
+            lines.append(
+                f"| `{tid}` | `{cat}` | `{bname}` | `{bucket}` | `{status_reason}` | {elapsed_ms:,} |"
+            )
+    else:
+        lines.append("_No failing targets._")
 
     lines.append("")
     return "\n".join(lines)
@@ -1086,6 +1256,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--backends",
         default=",".join(ALL_BACKENDS),
         help="Comma-separated backends to run (default: http,auto,browser,obscura)",
+    )
+    p.add_argument(
+        "--without-obscura",
+        action="store_true",
+        help="Obscura-deprecation mode: evaluate native backends (http,auto,browser) without Obscura",
     )
     p.add_argument(
         "--category",
@@ -1135,6 +1310,12 @@ def main(argv: list[str] | None = None) -> int:
         if b not in ALL_BACKENDS:
             print(f"Unsupported backend: {b} (expected one of {ALL_BACKENDS})", file=sys.stderr)
             return 2
+    if args.without_obscura:
+        backends = [b for b in backends if b != "obscura"]
+        if not backends:
+            print("No backends left after applying --without-obscura", file=sys.stderr)
+            return 2
+    obscura_deprecated = bool(args.without_obscura) or ("obscura" not in backends)
 
     categories = _merge_category_filters(args.category, args.categories)
     ids = [i.strip() for i in args.ids.split(",") if i.strip()] or None
@@ -1149,7 +1330,11 @@ def main(argv: list[str] | None = None) -> int:
         binary_used = discover_binary(args.binary)
         doctor_paths = probe_doctor_browsers(binary_used)
         chrome_path = discover_chrome_path(args.chrome_path, doctor_paths["chrome"])
-        obscura_path = discover_obscura_path(args.obscura_path, doctor_paths["obscura"])
+        obscura_path = (
+            None
+            if obscura_deprecated
+            else discover_obscura_path(args.obscura_path, doctor_paths["obscura"])
+        )
 
         def _exec_live(item: tuple[ArenaTarget, str]) -> TrialResult:
             target, backend = item
@@ -1191,6 +1376,7 @@ def main(argv: list[str] | None = None) -> int:
         binary=binary_used,
         min_meaningful_chars=args.min_chars,
         concurrency=args.concurrency,
+        obscura_deprecated=obscura_deprecated,
     )
     md = render_markdown_scorecard(report)
 

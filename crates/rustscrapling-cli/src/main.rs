@@ -50,7 +50,8 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser};
 
 use cli_args::{
-    AutoMethod, AutoTier, Cli, Command, CrawlAction, CrawlCommand, PlaybookAction, SourceAction,
+    AutoMethod, AutoTier, Cli, Command, CrawlAction, CrawlCommand, PlaybookAction, SkillsAction,
+    SourceAction,
 };
 
 fn dispatch_auto(
@@ -147,8 +148,8 @@ fn dispatch_crawl(cmd: CrawlCommand) -> Result<(), String> {
     }
 }
 
-fn run() -> Result<(), String> {
-    let args = ai_ergonomics::preprocess_args(std::env::args_os().collect())?;
+fn run(raw_args: Vec<std::ffi::OsString>) -> Result<(), String> {
+    let args = ai_ergonomics::preprocess_args(raw_args)?;
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(err) => {
@@ -166,8 +167,17 @@ fn run() -> Result<(), String> {
         }
     };
     install::set_no_input(cli.no_input);
-    if !matches!(cli.command, Command::Daemon(_) | Command::Mcp(_)) {
+    if !matches!(
+        cli.command,
+        Command::Daemon(_) | Command::Mcp(_) | Command::Skills { .. }
+    ) {
         install::maybe_run_startup_auto_update(cli.no_input, cli.no_auto_update);
+    }
+    if !matches!(cli.command, Command::Skills { .. }) {
+        // A one-shot command that died before its drop could remove a throwaway
+        // Chrome profile leaves it behind; reclaiming at startup keeps repeated
+        // command runs from accumulating them.
+        rustscrapling_daemon::sweep_stale_profiles();
     }
     match cli.command {
         Command::Auto {
@@ -214,19 +224,63 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// Fast-path dispatch for `skills get` / `skills print` so agent bootstrap calls
+/// like `rscr skills get --compact` skip clap command-tree construction, stale
+/// profile sweeping, and update checks. Returns `None` for any flag/help/error
+/// form that should fall back to clap.
+fn try_fast_skills_get(rest: &[std::ffi::OsString]) -> Option<Result<(), String>> {
+    let mut compact = false;
+    let mut name: Option<String> = None;
+    for arg in rest {
+        let s = arg.to_str()?;
+        match s {
+            "--compact" => compact = true,
+            "--no-input" | "--no-auto-update" => {}
+            _ if s.starts_with('-') => return None,
+            _ => {
+                if name.is_some() {
+                    return None;
+                }
+                name = Some(s.to_owned());
+            }
+        }
+    }
+    Some(admin_cmds::run_skills(SkillsAction::Get { name, compact }))
+}
+
+/// Zero-clap fast path for `--version` / `-V` and `skills get [--compact]`.
+fn try_fast_dispatch(raw_args: &[std::ffi::OsString]) -> Option<Result<(), String>> {
+    let tail = raw_args.get(1..)?;
+    match tail {
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("rustscrapling {}", env!("CARGO_PKG_VERSION"));
+            Some(Ok(()))
+        }
+        [sub, action, rest @ ..] if sub == "skills" && (action == "get" || action == "print") => {
+            try_fast_skills_get(rest)
+        }
+        _ => None,
+    }
+}
+
 /// Upstream `scrapling` and `scrapling extract` are click groups: invoking one
 /// without its subcommand prints the group's help and exits 0. clap exits 2
 /// with a usage error instead, so both bare invocations are answered here
 /// before parsing.
-fn print_help_for_bare_invocation() -> bool {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+fn print_help_for_bare_invocation(raw_args: &[std::ffi::OsString]) -> bool {
+    let tail = raw_args.get(1..).unwrap_or(&[]);
+    let is_bare_root = tail.is_empty();
+    let is_bare_extract = matches!(tail, [name] if name.to_str() == Some("extract"));
+    if !is_bare_root && !is_bare_extract {
+        return false;
+    }
     let mut command = Cli::command();
-    let printed = match args.as_slice() {
-        [] => command.print_help().is_ok(),
-        [name] if name.to_str() == Some("extract") => command
+    let printed = if is_bare_root {
+        command.print_help().is_ok()
+    } else {
+        command
             .find_subcommand_mut("extract")
-            .is_some_and(|extract| extract.print_help().is_ok()),
-        _ => false,
+            .is_some_and(|extract| extract.print_help().is_ok())
     };
     if printed {
         println!();
@@ -235,18 +289,26 @@ fn print_help_for_bare_invocation() -> bool {
 }
 
 fn main() -> ExitCode {
-    // A one-shot command that died before its drop could remove a throwaway
-    // Chrome profile leaves it behind; reclaiming at startup keeps repeated
-    // command runs from accumulating them.
-    rustscrapling_daemon::sweep_stale_profiles();
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if ai_ergonomics::maybe_print_help_json(&raw_args, &Cli::command()) {
+    if let Some(res) = try_fast_dispatch(&raw_args) {
+        return match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                let (rendered, exit_code) = error_meta::format_cli_error(&e, &raw_args);
+                eprintln!("{rendered}");
+                exit_code
+            }
+        };
+    }
+    if raw_args.last().and_then(|s| s.to_str()) == Some("--help-json")
+        && ai_ergonomics::maybe_print_help_json(&raw_args, &Cli::command())
+    {
         return ExitCode::SUCCESS;
     }
-    if print_help_for_bare_invocation() {
+    if print_help_for_bare_invocation(&raw_args) {
         return ExitCode::SUCCESS;
     }
-    match run() {
+    match run(raw_args.clone()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let (rendered, exit_code) = error_meta::format_cli_error(&e, &raw_args);
