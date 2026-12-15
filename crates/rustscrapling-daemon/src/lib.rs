@@ -11,9 +11,11 @@ mod service;
 
 pub use persistence::learned_routes;
 pub use pool::{
-    parse_proc_statm_rss_bytes, sample_process_rss_bytes, sample_process_rss_mib, PoolError,
-    PoolKey, RssSampler, SlotFactory, SpawnFuture, WarmBrowserPool, WarmPoolConfig, WarmSlot,
-    WarmSlotGuard,
+    parse_proc_statm_rss_bytes, sample_process_rss_bytes, sample_process_rss_mib,
+    BackendRssWeights, PoolError, PoolKey, RssSampler, SlotFactory, SpawnFuture, WarmBrowserPool,
+    WarmPoolConfig, WarmSlot, WarmSlotGuard, DEFAULT_CHROME_RSS_WEIGHT_MIB,
+    DEFAULT_FALLBACK_RSS_WEIGHT_MIB, DEFAULT_LIGHTPANDA_RSS_WEIGHT_MIB,
+    DEFAULT_OBSCURA_RSS_WEIGHT_MIB,
 };
 pub use protocol::{
     decode_ipc_frame, encode_ipc_frame_into, AuthMetadata, DaemonError, DaemonRequest,
