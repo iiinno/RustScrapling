@@ -20,7 +20,7 @@ class Loop4TargetsConfigTests(unittest.TestCase):
     def test_targets_toml_contains_all_required_categories_and_queries(self) -> None:
         targets, meta = oa.load_targets(oa.DEFAULT_TARGETS_PATH)
         self.assertEqual(meta["min_meaningful_chars"], 500)
-        self.assertGreaterEqual(len(targets), 15)
+        self.assertEqual(len(targets), 20)
 
         categories = {t.category for t in targets}
         expected_categories = {
@@ -30,7 +30,7 @@ class Loop4TargetsConfigTests(unittest.TestCase):
             "jp_tech_news",
             "social_live",
         }
-        self.assertTrue(expected_categories.issubset(categories))
+        self.assertEqual(categories, expected_categories)
         for t in targets:
             self.assertTrue(t.url.startswith("https://"), f"expected https URL: {t.url}")
 
@@ -45,6 +45,155 @@ class Loop4TargetsConfigTests(unittest.TestCase):
 
 
 class ObscuraArenaTests(unittest.TestCase):
+    def test_cli14_backend_command_builder(self) -> None:
+        target = oa.ArenaTarget(
+            id="waf-01",
+            category="waf_protected",
+            label="CF",
+            url="https://www.scrapingcourse.com/cloudflare-challenge",
+        )
+        cmd_http, _, err_http = oa.build_backend_command(
+            binary="/bin/rscr",
+            backend="http",
+            target=target,
+            timeout_s=25,
+            chrome_path="/usr/bin/chrome",
+            obscura_path="/usr/bin/obscura",
+        )
+        self.assertIsNone(err_http)
+        self.assertEqual(
+            cmd_http,
+            [
+                "/bin/rscr",
+                "auto",
+                target.url,
+                "--tier",
+                "http",
+                "--direct",
+                "--no-input",
+                "--timeout",
+                "25",
+            ],
+        )
+
+        cmd_auto, env_auto, err_auto = oa.build_backend_command(
+            binary="/bin/rscr",
+            backend="auto",
+            target=target,
+            timeout_s=25,
+            chrome_path="/usr/bin/chrome",
+            obscura_path="/usr/bin/obscura",
+        )
+        self.assertIsNone(err_auto)
+        self.assertEqual(
+            cmd_auto,
+            ["/bin/rscr", "auto", target.url, "--direct", "--no-input", "--timeout", "25"],
+        )
+        self.assertEqual(env_auto["RUSTSCRAPLING_CHROME_PATH"], "/usr/bin/chrome")
+        self.assertEqual(env_auto["RUSTSCRAPLING_OBSCURA_PATH"], "/usr/bin/obscura")
+
+        cmd_browser, _, err_browser = oa.build_backend_command(
+            binary="/bin/rscr",
+            backend="browser",
+            target=target,
+            timeout_s=25,
+            chrome_path="/usr/bin/chrome",
+            obscura_path=None,
+        )
+        self.assertIsNone(err_browser)
+        self.assertEqual(
+            cmd_browser,
+            [
+                "/bin/rscr",
+                "auto",
+                target.url,
+                "--tier",
+                "browser",
+                "--direct",
+                "--no-input",
+                "--timeout",
+                "25",
+                "--chrome-path",
+                "/usr/bin/chrome",
+            ],
+        )
+
+        cmd_obscura, _, err_obscura = oa.build_backend_command(
+            binary="/bin/rscr",
+            backend="obscura",
+            target=target,
+            timeout_s=25,
+            chrome_path=None,
+            obscura_path="/usr/bin/obscura",
+        )
+        self.assertIsNone(err_obscura)
+        self.assertEqual(
+            cmd_obscura,
+            [
+                "/bin/rscr",
+                "auto",
+                target.url,
+                "--tier",
+                "browser",
+                "--direct",
+                "--no-input",
+                "--timeout",
+                "25",
+                "--obscura-path",
+                "/usr/bin/obscura",
+            ],
+        )
+
+        # Missing browser/obscura returns None + error message
+        cmd_missing, _, err_missing = oa.build_backend_command(
+            binary="/bin/rscr",
+            backend="browser",
+            target=target,
+            timeout_s=25,
+            chrome_path=None,
+            obscura_path=None,
+        )
+        self.assertIsNone(cmd_missing)
+        self.assertIsNotNone(err_missing)
+
+    def test_failure_taxonomy_classification(self) -> None:
+        # Soft 404 on short HTTP 200 page
+        soft_404_body = "404 Not Found - Page Not Found. Sorry, we couldn't find that page. " * 10
+        res_soft = oa.evaluate_effective_yield(http_status=200, text=soft_404_body)
+        self.assertFalse(res_soft["effective_yield"])
+        self.assertTrue(res_soft["is_soft_404"])
+        self.assertEqual(res_soft["failure_category"], "soft_404")
+
+        # Long real article mentioning 404 is NOT flagged as soft_404
+        long_article = (
+            "Detailed HTTP status guide covering 404 Not Found semantics and caching behavior. " * 30
+        )
+        res_long = oa.evaluate_effective_yield(http_status=200, text=long_article)
+        self.assertTrue(res_long["effective_yield"])
+        self.assertFalse(res_long["is_soft_404"])
+        self.assertIsNone(res_long["failure_category"])
+
+        # All 6 taxonomy buckets map cleanly
+        trials = [
+            oa.TrialResult("t1", "waf_protected", "L1", "https://a.test", "http", True, 200, True, "Just a moment", 100, False, "bot_wall:Just a moment", 0.5, 20.0, "bot_wall"),
+            oa.TrialResult("t2", "spa_hydration", "L2", "https://b.test", "http", True, 200, False, None, 200, False, "soft_404:page not found", 0.5, 20.0, "soft_404"),
+            oa.TrialResult("t3", "spa_hydration", "L3", "https://c.test", "http", True, 200, False, None, 120, False, "short_content:120<500", 0.5, 20.0, "thin_content"),
+            oa.TrialResult("t4", "waf_protected", "L4", "https://d.test", "http", True, None, False, None, 0, False, "timeout", 25.0, 20.0, "timeout"),
+            oa.TrialResult("t5", "social_live", "L5", "https://e.test", "http", True, 403, False, None, 0, False, "http_403", 0.5, 20.0, "http_error"),
+            oa.TrialResult("t6", "waf_protected", "L6", "https://f.test", "browser", False, None, False, None, 0, False, "backend_unavailable", 0.0, None, "unavailable"),
+        ]
+        tax = oa.count_failure_taxonomy(trials)
+        self.assertEqual(
+            tax,
+            {
+                "bot_wall": 1,
+                "soft_404": 1,
+                "thin_content": 1,
+                "timeout": 1,
+                "http_error": 1,
+                "unavailable": 1,
+            },
+        )
     def test_effective_yield_gates(self) -> None:
         good_body = "Rust async runtime primary specification. " * 20  # > 500 chars
         res_ok = oa.evaluate_effective_yield(http_status=200, text=good_body)
@@ -82,6 +231,29 @@ class ObscuraArenaTests(unittest.TestCase):
         res_pass = oa.evaluate_effective_yield(http_status=200, text=passed_body, target=target)
         self.assertTrue(res_pass["effective_yield"])
         self.assertFalse(res_pass["is_bot_wall"])
+
+        # Short challenge-bypass confirmation page respects target.min_text_chars
+        short_cf_target = oa.ArenaTarget(
+            id="waf-01",
+            category="waf_protected",
+            label="CF",
+            url="https://www.scrapingcourse.com/cloudflare-challenge",
+            min_text_chars=50,
+            blocked_markers=("Just a moment",),
+            pass_markers=("You bypassed the Cloudflare challenge",),
+        )
+        res_short_cf = oa.evaluate_effective_yield(
+            http_status=200,
+            text="Cloudflare Challenge\nYou bypassed the Cloudflare challenge! :D",
+            target=short_cf_target,
+        )
+        self.assertTrue(res_short_cf["effective_yield"])
+        self.assertIsNone(res_short_cf["failure_category"])
+
+        # RustScrapling WAF error message is detected as bot_wall
+        is_wall_err, marker_err = oa.detect_bot_wall("Source refused the request (WAF: cloudflare)")
+        self.assertTrue(is_wall_err)
+        self.assertEqual(marker_err, "(waf:")
 
     def test_graduation_verdict_logic(self) -> None:
         # Tie on yield + strictly faster P95 + strictly lower Peak RSS => GRADUATED_OVER_OBSCURA
@@ -177,8 +349,24 @@ class ObscuraArenaTests(unittest.TestCase):
             )
             data_base = json.loads(base_json.read_text(encoding="utf-8"))
             self.assertEqual(data_base["graduation_verdict"]["verdict"], "NOT_YET_GRADUATED")
+            self.assertEqual(data_base["targets_count"], 20)
+            self.assertEqual(
+                set(data_base["per_category"].keys()),
+                {"academic_primary", "spa_hydration", "waf_protected", "jp_tech_news", "social_live"},
+            )
+            self.assertEqual(
+                set(data_base["per_category_graduation"].keys()),
+                {"academic_primary", "spa_hydration", "waf_protected", "jp_tech_news", "social_live"},
+            )
+            self.assertEqual(
+                set(data_base["failure_taxonomy"].keys()),
+                set(oa.FAILURE_TAXONOMY),
+            )
             self.assertIn("NOT_YET_GRADUATED", proc_base.stdout)
-            self.assertIn("## Backend Summary", base_md.read_text(encoding="utf-8"))
+            md_text = base_md.read_text(encoding="utf-8")
+            self.assertIn("## Backend Summary", md_text)
+            self.assertIn("## Category Yield & Graduation Breakdown", md_text)
+            self.assertIn("## Failure Taxonomy", md_text)
 
             grad_json = tmp_path / "grad.json"
             proc_grad = subprocess.run(
@@ -188,6 +376,10 @@ class ObscuraArenaTests(unittest.TestCase):
                     "--offline-mock",
                     "--mock-scenario",
                     "graduated",
+                    "--concurrency",
+                    "4",
+                    "--category",
+                    "waf_protected",
                     "--json-out",
                     str(grad_json),
                 ],
@@ -197,10 +389,68 @@ class ObscuraArenaTests(unittest.TestCase):
             )
             data_grad = json.loads(grad_json.read_text(encoding="utf-8"))
             self.assertEqual(data_grad["graduation_verdict"]["verdict"], "GRADUATED_OVER_OBSCURA")
+            self.assertEqual(data_grad["concurrency"], 4)
+            self.assertEqual(data_grad["targets_count"], 4)
+            self.assertEqual(list(data_grad["per_category"].keys()), ["waf_protected"])
+            self.assertEqual(
+                data_grad["per_category_graduation"]["waf_protected"]["verdict"],
+                "GRADUATED_OVER_OBSCURA",
+            )
             self.assertIn("GRADUATED_OVER_OBSCURA", proc_grad.stdout)
 
 
 class ResearchArenaTests(unittest.TestCase):
+    def test_cli14_research_command_builders(self) -> None:
+        spec = ra.ResearchQuerySpec(
+            id="rq-test",
+            language="en",
+            style="grove-insight",
+            label="Test",
+            query="RFC 9114 HTTP/3",
+            categories="general,it",
+            max_urls=6,
+            timeout_s=20,
+        )
+        cmd_res = ra.build_research_command(
+            spec,
+            binary="/bin/rscr",
+            timeout_s=20,
+            rustxng_url="http://127.0.0.1:19104",
+            rustxng_available=True,
+        )
+        self.assertEqual(cmd_res[:3], ["/bin/rscr", "research", "RFC 9114 HTTP/3"])
+        self.assertIn("--provider-url", cmd_res)
+        self.assertIn("--categories", cmd_res)
+
+        cmd_seed_auto = ra.build_seed_auto_command(
+            binary="/bin/rscr",
+            url="https://example.com",
+            timeout_s=20,
+        )
+        self.assertEqual(
+            cmd_seed_auto,
+            ["/bin/rscr", "auto", "https://example.com", "--direct", "--no-input", "--timeout", "20"],
+        )
+        cmd_seed_http = ra.build_seed_auto_command(
+            binary="/bin/rscr",
+            url="https://example.com",
+            timeout_s=20,
+            tier="http",
+        )
+        self.assertEqual(
+            cmd_seed_http,
+            [
+                "/bin/rscr",
+                "auto",
+                "https://example.com",
+                "--tier",
+                "http",
+                "--direct",
+                "--no-input",
+                "--timeout",
+                "20",
+            ],
+        )
     def test_primary_domain_and_density_scoring(self) -> None:
         self.assertEqual(ra.normalize_domain("https://www.arxiv.org/abs/1706.03762"), "arxiv.org")
         self.assertTrue(ra.is_primary_source_domain("arxiv.org"))
@@ -278,9 +528,36 @@ class ResearchArenaTests(unittest.TestCase):
             self.assertEqual(data["aggregate"]["queries_count"], 3)
             self.assertEqual(data["aggregate"]["queries_meeting_primary_target"], 3)
             self.assertGreater(data["aggregate"]["mean_effective_primary_yield_rate"], 0.7)
+            self.assertEqual(set(data["failure_taxonomy"].keys()), set(oa.FAILURE_TAXONOMY))
+            self.assertEqual(data["failure_taxonomy"]["bot_wall"], 1)
             self.assertIn("Exa / Firecrawl Parity Scorecard", proc.stdout)
-            self.assertIn("rq-01", out_md.read_text(encoding="utf-8"))
-            self.assertIn("rq-03", out_md.read_text(encoding="utf-8"))
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertIn("## Failure Taxonomy", md_text)
+            self.assertIn("rq-01", md_text)
+            self.assertIn("rq-03", md_text)
+
+            # Test --category and --concurrency on research_arena.py
+            cat_json = tmp_path / "research_ja.json"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--offline-mock",
+                    "--category",
+                    "ja",
+                    "--concurrency",
+                    "2",
+                    "--json-out",
+                    str(cat_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            cat_data = json.loads(cat_json.read_text(encoding="utf-8"))
+            self.assertEqual(cat_data["aggregate"]["queries_count"], 1)
+            self.assertEqual(cat_data["tasks"][0]["query_id"], "rq-01")
+            self.assertEqual(cat_data["concurrency"], 2)
 
 
 if __name__ == "__main__":
