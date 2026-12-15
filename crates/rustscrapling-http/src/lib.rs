@@ -37,7 +37,7 @@ pub use coherence::{
     validate_header_coherence, validate_request_coherence, BrowserFamily, CoherenceMismatch,
     CoherentFingerprintProfile, HandoffCookie, HeaderCoherenceIssue, HeaderCoherenceReport,
     PlatformMetadata, SessionHandoffJar, CHROME_ACCEPT_ENCODING, CHROME_NAVIGATION_ACCEPT,
-    CHROME_NAVIGATION_HEADER_ORDER,
+    CHROME_NAVIGATION_HEADER_ORDER, SESSION_HANDOFF_JAR_SCHEMA_VERSION,
 };
 pub(crate) use decode::header_value_to_string;
 pub use decode::{

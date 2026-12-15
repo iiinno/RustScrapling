@@ -171,7 +171,8 @@ pub use transport_profile::{
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 pub use waf::{
-    classify_waf, classify_waf_detailed, classify_waf_mid_response, classify_waf_with_url,
+    classify_challenge, classify_challenge_with_url, classify_waf, classify_waf_detailed,
+    classify_waf_mid_response, classify_waf_with_url, ChallengeDiagnostic, ChallengeKind,
     WafClassification, WafConfidence, WafStrategy, WafVendor,
 };
 pub use warmup::{

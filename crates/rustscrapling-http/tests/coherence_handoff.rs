@@ -996,3 +996,198 @@ async fn bench_512kb_decode_utf8_shift_jis_euc_jp_gzip_brotli() {
         utf8_us, sjis_us, euc_us, gzip_us, br_us
     );
 }
+
+#[test]
+fn handoff_jar_atomic_persistence_round_trip_permissions_and_ttl_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let jar_path = dir.path().join("subdir").join("session_handoff.json");
+
+    // Missing file returns empty default jar via load_or_default.
+    let empty_loaded = SessionHandoffJar::load_or_default(&jar_path).unwrap();
+    assert!(empty_loaded.is_empty());
+
+    let jar = SessionHandoffJar::new(32, 16, Duration::from_secs(1800));
+    let profile = CoherentFingerprintProfile::chrome_default().with_locale("ja-JP");
+    let t0 = Instant::now();
+    let now_unix: u64 = 1_750_000_000;
+
+    // Active origin with subdomain + host-only + expired cookie.
+    jar.store_session_at(
+        "https://app.example.com/dashboard",
+        profile.clone(),
+        vec![
+            HandoffCookie::new("session_token", "tok_live_123", ".example.com")
+                .with_path("/")
+                .with_secure(true)
+                .with_http_only(true)
+                .with_expires_unix_secs(now_unix + 3600),
+            HandoffCookie::new("app_pref", "dark", "app.example.com")
+                .with_path("/dashboard")
+                .with_secure(true)
+                .with_expires_unix_secs(now_unix + 3600),
+            HandoffCookie::new("stale_cookie", "expired", "app.example.com")
+                .with_path("/")
+                .with_expires_unix_secs(now_unix - 10),
+        ],
+        Some(Duration::from_secs(900)),
+        t0,
+    )
+    .unwrap();
+
+    // Short-lived origin that will be expired by t0 + 60s.
+    jar.store_session_at(
+        "https://ephemeral.example.org/",
+        profile.clone(),
+        vec![HandoffCookie::new("short", "val", "ephemeral.example.org")
+            .with_expires_unix_secs(now_unix + 3600)],
+        Some(Duration::from_secs(30)),
+        t0,
+    )
+    .unwrap();
+
+    // Save at t0 + 60s: ephemeral origin is pruned, active origins remain (app.example.com + parent example.com).
+    let saved = jar
+        .save_to_path_at(&jar_path, t0 + Duration::from_secs(60), now_unix + 60)
+        .unwrap();
+    assert_eq!(saved, 2);
+
+    // Atomic overwrite leaves no temporary sibling files and enforces 0600 on Unix.
+    let saved_again = jar
+        .save_to_path_at(&jar_path, t0 + Duration::from_secs(60), now_unix + 60)
+        .unwrap();
+    assert_eq!(saved_again, 2);
+
+    let entries: Vec<_> = std::fs::read_dir(jar_path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![std::ffi::OsString::from("session_handoff.json")]
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&jar_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "persisted jar must have 0600 mode");
+    }
+
+    // Load at now_unix + 120: active session + subdomain matching work identically.
+    let loaded = SessionHandoffJar::load_from_path_at(&jar_path, t0, now_unix + 120).unwrap();
+    assert_eq!(loaded.len(), 2);
+
+    let mut out = String::with_capacity(256);
+    let url_app = Url::parse("https://app.example.com/dashboard/settings").unwrap();
+    let n = loaded.format_cookie_header_into(&url_app, t0, now_unix + 120, &mut out);
+    assert_eq!(n, 2);
+    assert_eq!(out, "app_pref=dark; session_token=tok_live_123");
+
+    // Sibling subdomain receives the `.example.com` cookie, not host-only `app_pref`.
+    let url_api = Url::parse("https://api.example.com/v1").unwrap();
+    let n_api = loaded.format_cookie_header_into(&url_api, t0, now_unix + 120, &mut out);
+    assert_eq!(n_api, 1);
+    assert_eq!(out, "session_token=tok_live_123");
+
+    // Lookalike domain never matches.
+    let url_evil = Url::parse("https://evil-example.com/").unwrap();
+    assert_eq!(
+        loaded.format_cookie_header_into(&url_evil, t0, now_unix + 120, &mut out),
+        0
+    );
+
+    // Loading after TTL expiration prunes all expired origins.
+    let expired_loaded =
+        SessionHandoffJar::load_from_path_at(&jar_path, t0, now_unix + 2000).unwrap();
+    assert!(expired_loaded.is_empty());
+
+    // Symlinks must be refused on both save and load (Unix).
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("symlink_jar.json");
+        std::os::unix::fs::symlink(&jar_path, &link_path).unwrap();
+        assert!(SessionHandoffJar::load_from_path(&link_path).is_err());
+        assert!(jar.save_to_path(&link_path).is_err());
+    }
+}
+
+#[test]
+fn bench_handoff_jar_persist_load_and_lookup() {
+    const N_LOOKUP: usize = 10_000;
+    const N_IO: usize = 20;
+
+    let jar = SessionHandoffJar::new(256, 64, Duration::from_secs(1800));
+    let profile = CoherentFingerprintProfile::chrome_default()
+        .with_platform("macOS", false)
+        .with_locale("ja-JP");
+    let t0 = Instant::now();
+    let now_unix: u64 = 1_750_000_000;
+
+    for i in 0..64usize {
+        let domain = format!("site{i}.example.com");
+        let origin = format!("https://{domain}/");
+        let cookies = vec![
+            HandoffCookie::new("session_id", "sess_9876543210", &domain)
+                .with_path("/app")
+                .with_secure(true)
+                .with_http_only(true)
+                .with_expires_unix_secs(now_unix + 3600),
+            HandoffCookie::new("prefs", "lang=ja&tz=Asia/Tokyo", &domain)
+                .with_path("/")
+                .with_expires_unix_secs(now_unix + 3600),
+        ];
+        jar.store_session_at(&origin, profile.clone(), cookies, None, t0)
+            .unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let jar_path = dir.path().join("bench_handoff.json");
+
+    let start_save = Instant::now();
+    for _ in 0..N_IO {
+        let count = jar.save_to_path_at(&jar_path, t0, now_unix).unwrap();
+        assert_eq!(count, 64);
+    }
+    let save_elapsed = start_save.elapsed();
+
+    let start_load = Instant::now();
+    let mut loaded = SessionHandoffJar::default();
+    for _ in 0..N_IO {
+        loaded = SessionHandoffJar::load_from_path_at(&jar_path, t0, now_unix).unwrap();
+        assert_eq!(loaded.len(), 64);
+    }
+    let load_elapsed = start_load.elapsed();
+
+    let lookup_urls: Vec<Url> = (0..64)
+        .map(|i| Url::parse(&format!("https://site{i}.example.com/app/page2")).unwrap())
+        .collect();
+    let mut cookie_buf = String::with_capacity(256);
+    let mut total_cookies = 0usize;
+    let start_lookup = Instant::now();
+    for i in 0..N_LOOKUP {
+        let u = &lookup_urls[i & 63];
+        total_cookies +=
+            loaded.format_cookie_header_into(black_box(u), t0, now_unix, &mut cookie_buf);
+        black_box(&cookie_buf);
+    }
+    let lookup_elapsed = start_lookup.elapsed();
+    assert_eq!(total_cookies, N_LOOKUP * 2);
+
+    eprintln!(
+        "\n[L6-03 SessionHandoffJar persistence & lookup benchmarks]\n\
+         | Benchmark | Total (ms) | per-op | Throughput (ops/s) |\n\
+         |---|---:|---:|---:|\n\
+         | save_to_path (64 origins, atomic 0600, N={N_IO}) | {:.3} | {:.3} ms | {:.0} |\n\
+         | load_from_path (64 origins, prune+verify, N={N_IO}) | {:.3} | {:.3} ms | {:.0} |\n\
+         | loaded jar lookup+format (host-only fast path, N={N_LOOKUP}) | {:.3} | {:.1} ns | {:.0} |",
+        save_elapsed.as_secs_f64() * 1e3,
+        save_elapsed.as_secs_f64() * 1e3 / N_IO as f64,
+        N_IO as f64 / save_elapsed.as_secs_f64(),
+        load_elapsed.as_secs_f64() * 1e3,
+        load_elapsed.as_secs_f64() * 1e3 / N_IO as f64,
+        N_IO as f64 / load_elapsed.as_secs_f64(),
+        lookup_elapsed.as_secs_f64() * 1e3,
+        lookup_elapsed.as_nanos() as f64 / N_LOOKUP as f64,
+        N_LOOKUP as f64 / lookup_elapsed.as_secs_f64(),
+    );
+}
