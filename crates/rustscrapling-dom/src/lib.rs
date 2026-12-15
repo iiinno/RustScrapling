@@ -354,6 +354,12 @@ impl Dom {
         out
     }
 
+    /// Append all descendant character data into a reusable buffer without allocating.
+    #[inline]
+    pub fn text_content_into(&self, id: NodeId, out: &mut String) {
+        self.collect_text(id, out);
+    }
+
     fn collect_text(&self, id: NodeId, out: &mut String) {
         for &child in &self.nodes[id as usize].children {
             let node = &self.nodes[child as usize];
@@ -374,6 +380,13 @@ impl Dom {
             16
         };
         let mut out = Vec::with_capacity(cap);
+        self.descendants_or_self_into(id, &mut out);
+        out
+    }
+
+    /// Populate `out` with every node in pre-order starting at `id`, reusing `out`'s allocation.
+    pub fn descendants_or_self_into(&self, id: NodeId, out: &mut Vec<NodeId>) {
+        out.clear();
         let mut stack: SmallVec<[NodeId; 64]> = SmallVec::new();
         stack.push(id);
         while let Some(cur) = stack.pop() {
@@ -382,7 +395,6 @@ impl Dom {
                 stack.push(child);
             }
         }
-        out
     }
 
     pub fn ancestors(&self, id: NodeId) -> Vec<NodeId> {
@@ -929,6 +941,8 @@ fn static_attr(name: &str) -> Option<&'static str> {
         "points" => "points",
         "transform" => "transform",
         "opacity" => "opacity",
+        "inert" => "inert",
+        "data-canonical-src" => "data-canonical-src",
         _ => return None,
     })
 }

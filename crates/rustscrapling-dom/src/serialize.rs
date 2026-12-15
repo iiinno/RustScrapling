@@ -50,6 +50,12 @@ pub fn outer_html(dom: &Dom, id: NodeId) -> String {
     out
 }
 
+/// Serialise node `id` into a caller-provided buffer (appending to `out`).
+#[inline]
+pub fn outer_html_into(dom: &Dom, id: NodeId, out: &mut String) {
+    write_node(dom, id, out);
+}
+
 fn write_node(dom: &Dom, id: NodeId, out: &mut String) {
     let node = dom.node(id);
     match node.kind {
@@ -129,28 +135,58 @@ const ESCAPE_ATTR_LUT: [u8; 256] = {
     t
 };
 
+/// SWAR zero-byte detector: non-zero iff any of the 8 lanes in `v` is `0x00`.
+#[inline(always)]
+fn swar_has_zero(v: u64) -> bool {
+    v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080 != 0
+}
+
+#[inline(always)]
+fn swar_has_text_escape(w: u64) -> bool {
+    swar_has_zero(w ^ 0x2626_2626_2626_2626) // '&'
+        | swar_has_zero(w ^ 0x3C3C_3C3C_3C3C_3C3C) // '<'
+        | swar_has_zero(w ^ 0x3E3E_3E3E_3E3E_3E3E) // '>'
+}
+
+#[inline(always)]
+fn swar_has_attr_escape(w: u64) -> bool {
+    swar_has_text_escape(w) | swar_has_zero(w ^ 0x2222_2222_2222_2222) // '"'
+}
+
 #[inline]
 fn escape_text(text: &str, out: &mut String) {
     let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut start = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
-        let kind = ESCAPE_TEXT_LUT[bytes[i] as usize];
-        if kind != 0 {
-            if start < i {
-                out.push_str(&text[start..i]);
+    while i < len {
+        // Fast 8-byte SWAR skip over clean ASCII/UTF-8 runs.
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if swar_has_text_escape(w) {
+                break;
             }
-            let replacement = match kind {
-                1 => "&amp;",
-                2 => "&lt;",
-                _ => "&gt;",
-            };
-            out.push_str(replacement);
-            start = i + 1;
+            i += 8;
         }
-        i += 1;
+        let end = (i + 8).min(len);
+        while i < end {
+            let kind = ESCAPE_TEXT_LUT[bytes[i] as usize];
+            if kind != 0 {
+                if start < i {
+                    out.push_str(&text[start..i]);
+                }
+                let replacement = match kind {
+                    1 => "&amp;",
+                    2 => "&lt;",
+                    _ => "&gt;",
+                };
+                out.push_str(replacement);
+                start = i + 1;
+            }
+            i += 1;
+        }
     }
-    if start < bytes.len() {
+    if start < len {
         out.push_str(&text[start..]);
     }
 }
@@ -158,26 +194,37 @@ fn escape_text(text: &str, out: &mut String) {
 #[inline]
 fn escape_attr(value: &str, out: &mut String) {
     let bytes = value.as_bytes();
+    let len = bytes.len();
     let mut start = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
-        let kind = ESCAPE_ATTR_LUT[bytes[i] as usize];
-        if kind != 0 {
-            if start < i {
-                out.push_str(&value[start..i]);
+    while i < len {
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if swar_has_attr_escape(w) {
+                break;
             }
-            let replacement = match kind {
-                1 => "&amp;",
-                2 => "&lt;",
-                3 => "&gt;",
-                _ => "&quot;",
-            };
-            out.push_str(replacement);
-            start = i + 1;
+            i += 8;
         }
-        i += 1;
+        let end = (i + 8).min(len);
+        while i < end {
+            let kind = ESCAPE_ATTR_LUT[bytes[i] as usize];
+            if kind != 0 {
+                if start < i {
+                    out.push_str(&value[start..i]);
+                }
+                let replacement = match kind {
+                    1 => "&amp;",
+                    2 => "&lt;",
+                    3 => "&gt;",
+                    _ => "&quot;",
+                };
+                out.push_str(replacement);
+                start = i + 1;
+            }
+            i += 1;
+        }
     }
-    if start < bytes.len() {
+    if start < len {
         out.push_str(&value[start..]);
     }
 }
@@ -200,5 +247,45 @@ mod tests {
             outer_html(&dom, div),
             "<div data-q=\"a&quot;b&lt;c&gt;&amp;\" hidden>日本語 &amp; &lt;tag&gt;<br><script>if (a < b && c > d) {}</script></div>"
         );
+    }
+
+    #[test]
+    fn outer_html_into_and_swar_escape_match_every_alignment() {
+        let html = "<html><body><p data-x=\"0123456789abcdef&quot;&lt;&gt;&amp;\">0123456789abcdef&amp;&lt;&gt;日本語テスト</p></body></html>";
+        let dom = parse_html(html, &CompatOptions::default()).unwrap();
+        let p = dom
+            .descendants_or_self(dom.root)
+            .into_iter()
+            .find(|&n| dom.node(n).tag == "p")
+            .unwrap();
+        let expected = outer_html(&dom, p);
+        let mut buf = String::with_capacity(256);
+        outer_html_into(&dom, p, &mut buf);
+        assert_eq!(buf, expected);
+
+        // Reuse buffer across multiple calls and verify text_content_into & descendants_or_self_into.
+        buf.clear();
+        dom.text_content_into(p, &mut buf);
+        assert_eq!(buf, dom.text_content(p));
+
+        let mut nodes = Vec::new();
+        dom.descendants_or_self_into(dom.root, &mut nodes);
+        assert_eq!(nodes, dom.descendants_or_self(dom.root));
+
+        // Sweep every alignment 0..16 for SWAR text and attr escaping.
+        let mut out_text = String::new();
+        let mut out_attr = String::new();
+        for pad in 0..16 {
+            let prefix = "a".repeat(pad);
+            let sample_text = format!("{prefix}&<>tail");
+            out_text.clear();
+            escape_text(&sample_text, &mut out_text);
+            assert_eq!(out_text, format!("{prefix}&amp;&lt;&gt;tail"));
+
+            let sample_attr = format!("{prefix}\"&<>tail");
+            out_attr.clear();
+            escape_attr(&sample_attr, &mut out_attr);
+            assert_eq!(out_attr, format!("{prefix}&quot;&amp;&lt;&gt;tail"));
+        }
     }
 }
