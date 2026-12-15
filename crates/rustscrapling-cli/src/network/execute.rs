@@ -986,9 +986,9 @@ fn body_has_waf_bot_marker_lc(body_lc: &str, body_len: usize, is_akamai_header: 
     {
         return true;
     }
-    body_lc.contains("/cdn-cgi/challenge-platform/")
+    (body_lc.contains("/cdn-cgi/challenge-platform/")
+        && (body_lc.contains("orchestrate/") || body_lc.contains("chl_page")))
         || body_lc.contains("cf_chl_opt")
-        || body_lc.contains("challenges.cloudflare.com/turnstile")
         || body_lc.contains("bot verification required")
         || body_lc.contains("enable javascript and cookies to continue")
         || body_lc.contains("proof-of-work challenge")
@@ -1060,8 +1060,8 @@ pub(crate) fn has_waf_or_bot_wall_markers(
                 || body_lc.contains("attention required")
                 || body_lc.contains("cf-error")
                 || body_lc.contains("cf-chl")
-                || body_lc.contains("turnstile")
-                || (status != 200 && body_lc.contains("enable javascript")))
+                || (status != 200
+                    && (body_lc.contains("turnstile") || body_lc.contains("enable javascript"))))
         {
             return true;
         }
@@ -1511,6 +1511,160 @@ pub(crate) fn select_browser_engine_order(
     BrowserEngineOrder::NativeChromeFirst
 }
 
+/// Discover an installed Native Chrome/Chromium/Brave executable when no
+/// explicit `--chrome-path`, `--obscura-path`, or `--cdp-url` is provided.
+///
+/// Precedence:
+/// 1. `RUSTSCRAPLING_CHROME_PATH` environment variable
+/// 2. Managed Chrome installation recorded by `rustscrapling install chrome`
+/// 3. System `PATH` lookup (`google-chrome`, `google-chrome-stable`,
+///    `chromium`, `chromium-browser`, `brave`, `brave-browser`)
+/// 4. Well-known system install paths and Playwright browser caches
+pub(crate) fn discover_native_chrome() -> Option<std::path::PathBuf> {
+    discover_native_chrome_with(
+        std::env::var_os("RUSTSCRAPLING_CHROME_PATH"),
+        rustscrapling_browser::installed::installed_chrome(),
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    )
+}
+
+pub(crate) fn discover_native_chrome_with(
+    env_chrome_path: Option<std::ffi::OsString>,
+    managed_chrome: Option<std::path::PathBuf>,
+    search_path: Option<std::ffi::OsString>,
+    home_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if let Some(p) = env_chrome_path.map(std::path::PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(p) = managed_chrome {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    #[cfg(windows)]
+    const PATH_CANDIDATES: &[&str] = &["chrome.exe", "brave.exe", "msedge.exe"];
+    #[cfg(not(windows))]
+    const PATH_CANDIDATES: &[&str] = &[
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "brave",
+        "brave-browser",
+    ];
+    if let Some(ref path_var) = search_path {
+        let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path_var).collect();
+        for name in PATH_CANDIDATES {
+            for dir in &dirs {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    const SYSTEM_CANDIDATES: &[&str] = &[
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const SYSTEM_CANDIDATES: &[&str] = &[
+        "/opt/brave-bin/brave",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/brave-browser",
+    ];
+    #[cfg(windows)]
+    const SYSTEM_CANDIDATES: &[&str] = &[];
+    for path in SYSTEM_CANDIDATES {
+        let candidate = std::path::PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(home) = home_dir {
+        if let Some(pw) = discover_playwright_chrome(&home.join(".cache").join("ms-playwright")) {
+            return Some(pw);
+        }
+    }
+    None
+}
+
+fn discover_playwright_chrome(playwright_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(playwright_dir).ok()?;
+    let mut full_chrome: Vec<std::path::PathBuf> = Vec::new();
+    let mut headless_shell: Vec<std::path::PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let dir = entry.path();
+        if name_str.starts_with("chromium-") {
+            let linux_bin = dir.join("chrome-linux").join("chrome");
+            if linux_bin.is_file() {
+                full_chrome.push(linux_bin);
+            }
+        } else if name_str.starts_with("chromium_headless_shell-") {
+            if let Ok(sub_entries) = std::fs::read_dir(&dir) {
+                for sub in sub_entries.flatten() {
+                    let sub_name = sub.file_name();
+                    if sub_name
+                        .to_str()
+                        .is_some_and(|s| s.starts_with("chrome-headless-shell-"))
+                    {
+                        let bin = sub.path().join("chrome-headless-shell");
+                        if bin.is_file() {
+                            headless_shell.push(bin);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    full_chrome.sort();
+    if let Some(newest) = full_chrome.pop() {
+        return Some(newest);
+    }
+    headless_shell.sort();
+    headless_shell.pop()
+}
+
+/// Whether an `auto` HTTP response that negotiated `Accept: text/markdown`
+/// should be retried once with standard HTML `Accept` headers.
+///
+/// Some documentation sites (e.g. `nuxt.com`) redirect `Accept: text/markdown`
+/// requests to a `.md` route that returns 404 while the standard HTML route
+/// redirects cleanly to 200 OK.
+pub(crate) fn should_retry_without_markdown_negotiation(
+    negotiated_markdown: bool,
+    status: u16,
+) -> bool {
+    negotiated_markdown && !(200..300).contains(&status)
+}
+
+/// Compute the browser-tier timeout budget from the remaining overall command
+/// deadline right before escalating to or running on the browser tier.
+///
+/// Reserves a small 1s extraction/shutdown margin when ample budget remains
+/// (`> 5s`), avoiding artificial starvation (e.g. losing 3s on a 25s Turnstile
+/// budget) while never over-promising past the outer command deadline.
+pub(crate) fn compute_remaining_browser_budget(remaining: Duration) -> Duration {
+    if remaining > Duration::from_secs(5) {
+        remaining.saturating_sub(Duration::from_secs(1))
+    } else {
+        remaining.max(Duration::from_secs(1))
+    }
+}
+
 /// Whether `execute_tier_inner` may run the zero-browser-setup HTTP fast path
 /// before probing/initializing `BrowserLane` (#386).
 #[allow(clippy::too_many_arguments)]
@@ -1734,7 +1888,10 @@ fn execute_tier_inner(
             if let Some(ref va) = vault_auth {
                 req = va.apply_to_http_request(req);
             }
-            if should_negotiate_markdown(options, effective_tier == FetchTier::Auto) {
+            let negotiated_markdown =
+                should_negotiate_markdown(options, effective_tier == FetchTier::Auto);
+            let html_req = req.clone();
+            if negotiated_markdown {
                 req = req.prefer_markdown();
             }
 
@@ -1798,6 +1955,29 @@ fn execute_tier_inner(
 
                 match fast_outcome {
                     Ok(Ok(mut http_resp)) => {
+                        if should_retry_without_markdown_negotiation(
+                            negotiated_markdown,
+                            http_resp.status,
+                        ) {
+                            let retry_budget = http_budget
+                                .saturating_sub(http_started.elapsed())
+                                .min(
+                                    deadline
+                                        .saturating_duration_since(tokio::time::Instant::now()),
+                                );
+                            if retry_budget >= Duration::from_millis(500) {
+                                if let Ok(Ok(retry_resp)) = tokio::time::timeout(
+                                    retry_budget,
+                                    client.request(html_req.clone()),
+                                )
+                                .await
+                                {
+                                    if (200..300).contains(&retry_resp.status) {
+                                        http_resp = retry_resp;
+                                    }
+                                }
+                            }
+                        }
                         let mut frames = Vec::new();
                         if (200..300).contains(&http_resp.status)
                             && !rustscrapling_http::has_markdown_content_type(&http_resp.headers)
@@ -1898,8 +2078,9 @@ fn execute_tier_inner(
                                     thin.frames = frames;
                                     thin_http_fallback = Some(thin);
                                     escalate_from_browser = true;
-                                } else if reason == "client_redirect" {
-                                    // Let Fetcher follow client-side meta-refresh over HTTP.
+                                } else if reason == "client_redirect" || http_resp.status == 203 {
+                                    // Let Fetcher follow client-side meta-refresh or HTTP 203
+                                    // interstitial challenges over HTTP before escalating to browser.
                                     escalate_from_browser = false;
                                 } else {
                                     defect_fallback = content_defect(
@@ -2044,7 +2225,7 @@ fn execute_tier_inner(
                 && options.obscura_path.is_none()
                 && options.cdp_url.is_none()
             {
-                rustscrapling_browser::installed::installed_chrome()
+                discover_native_chrome()
             } else {
                 None
             };
@@ -2102,6 +2283,10 @@ fn execute_tier_inner(
                     return Err(map_fetch_err(err));
                 }
             }
+            if tier == FetchTier::Auto {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                policy.browser_timeout = Some(compute_remaining_browser_budget(remaining));
+            }
             let mut fetcher = build_fetcher(
                 client.clone(),
                 policy.clone(),
@@ -2112,8 +2297,11 @@ fn execute_tier_inner(
             }
             let tier_exec_started = Instant::now();
             let mut outcome = if escalate_from_browser {
-                tokio::time::timeout_at(deadline, fetcher.fetch_from(req.clone(), FetchTier::Browser))
-                    .await
+                tokio::time::timeout_at(
+                    deadline,
+                    fetcher.fetch_from(html_req.clone(), FetchTier::Browser),
+                )
+                .await
             } else {
                 tokio::time::timeout_at(deadline, fetcher.fetch(req.clone(), effective_tier)).await
             };
@@ -2179,13 +2367,18 @@ fn execute_tier_inner(
                         explicit_timezone,
                     });
                 if let Some(fb_lane) = fallback_lane {
+                    if tier == FetchTier::Auto {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        policy.browser_timeout = Some(compute_remaining_browser_budget(remaining));
+                    }
                     let fb_fetcher =
                         build_fetcher(client, policy, Some(fb_lane.backend()));
                     let fb_started = Instant::now();
                     outcome = if escalate_from_browser {
                         tokio::time::timeout_at(
                             deadline,
-                            fb_fetcher.fetch_from(req, FetchTier::Browser),
+                            fb_fetcher.fetch_from(html_req, FetchTier::Browser),
                         )
                         .await
                     } else {
