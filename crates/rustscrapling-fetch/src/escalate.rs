@@ -189,6 +189,9 @@ pub(crate) fn content_metrics(
     body: &[u8],
     url: &str,
 ) -> Option<(usize, usize)> {
+    if content::is_non_html_api_or_markdown(headers) {
+        return None;
+    }
     let visible = visible_text_len(body)?;
     if visible >= MIN_USEFUL_TEXT * 10 {
         return Some((visible, MIN_USEFUL_TEXT));
@@ -365,12 +368,33 @@ pub(crate) fn visible_text_len_bounded(body: &[u8], stop_at: usize) -> Option<us
 }
 
 /// Whether the response headers or body indicate an anti-bot challenge
-/// (Cloudflare challenge, Turnstile, CAPTCHA/bot interstitial). Ordinary 200
-/// pages and plain non-challenge 403/404 refusals return `false`.
+/// (Cloudflare challenge, Turnstile, Vercel Security Checkpoint, Akamai Edge,
+/// DataDome, PerimeterX, AWS WAF, Incapsula, ScrapingCourse Antibot, Anubis,
+/// or CAPTCHA/bot interstitial). Ordinary 200 pages, clean JSON APIs, direct
+/// Markdown, and plain non-challenge 403/404 refusals return `false`.
 pub fn challenge_detected(headers: &[(String, String)], body: &[u8]) -> bool {
     if headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("cf-mitigated") && value.trim().eq_ignore_ascii_case("challenge")
-    }) || is_challenge(body)
+        let v = value.trim();
+        (name.eq_ignore_ascii_case("cf-mitigated") && v.eq_ignore_ascii_case("challenge"))
+            || (name.eq_ignore_ascii_case("x-vercel-mitigated")
+                && (v.eq_ignore_ascii_case("challenge")
+                    || v.eq_ignore_ascii_case("deny")
+                    || v.eq_ignore_ascii_case("block")))
+            || (name.eq_ignore_ascii_case("x-vercel-challenge-token") && !v.is_empty())
+            || (name.eq_ignore_ascii_case("x-amzn-waf-action")
+                && (v.eq_ignore_ascii_case("challenge")
+                    || v.eq_ignore_ascii_case("captcha")
+                    || v.eq_ignore_ascii_case("block")))
+            || (name.eq_ignore_ascii_case("x-datadome") && v.eq_ignore_ascii_case("protected"))
+    }) {
+        return true;
+    }
+    if content::is_non_html_api_or_markdown(headers) {
+        return false;
+    }
+    if is_challenge(body)
+        || crate::waf::classify_waf(200, headers, body).is_some()
+        || (has_bot_wall_script_markers(body) && !crate::waf::is_rich_content_html(body))
     {
         return true;
     }
@@ -382,6 +406,36 @@ pub fn challenge_detected(headers: &[(String, String)], body: &[u8]) -> bool {
             content::is_interstitial(&source)
         }
     }
+}
+
+/// Fast zero-allocation check for non-Cloudflare 200 OK bot-wall script and
+/// markup signatures (Anubis proof-of-work, ScrapingCourse Antibot) in the
+/// first 32 KiB of `body` (without checking `is_rich_content_html`).
+pub(crate) fn has_bot_wall_script_markers(body: &[u8]) -> bool {
+    let page = &body[..body.len().min(32 * 1024)];
+    // Anubis PoW bot-wall (https://anubis.techaro.lol)
+    let is_anubis = crate::util::contains_ascii_ci(page, b"id=\"anubis_challenge\"")
+        || crate::util::contains_ascii_ci(page, b"id='anubis_challenge'")
+        || crate::util::contains_ascii_ci(page, b"anubis_version")
+        || crate::util::contains_ascii_ci(page, b"/.within.website/x/cmd/anubis/")
+        || crate::util::contains_ascii_ci(page, b"techaro.lol/anubis")
+        || (crate::util::contains_ascii_ci(page, b"anubis")
+            && (crate::util::contains_ascii_ci(page, b"making sure you're not a bot")
+                || crate::util::contains_ascii_ci(page, b"making sure you are not a bot")
+                || crate::util::contains_ascii_ci(page, b"proof-of-work")
+                || crate::util::contains_ascii_ci(page, b"why am i seeing this")));
+    if is_anubis {
+        return true;
+    }
+    // ScrapingCourse Antibot challenge & generic JS antibot verification walls
+    (crate::util::contains_ascii_ci(page, b"scrapingcourse")
+        && crate::util::contains_ascii_ci(page, b"antibot"))
+        || (crate::util::contains_ascii_ci(page, b"antibot-challenge")
+            && (crate::util::contains_ascii_ci(page, b"challenge")
+                || crate::util::contains_ascii_ci(page, b"verify")
+                || crate::util::contains_ascii_ci(page, b"redirect")
+                || crate::util::contains_ascii_ci(page, b"checking")))
+        || crate::util::contains_ascii_ci(page, b"please wait while your request is being verified")
 }
 
 /// Fast zero-allocation check for Cloudflare / Turnstile challenge markers in

@@ -293,6 +293,7 @@ impl Fetcher {
 
     pub(crate) fn maybe_attach_primary_source_meta(response: &mut FetchResponse) {
         if !(200..300).contains(&response.status)
+            || content::is_non_html_api_or_markdown(&response.headers)
             || !crate::ssr::has_academic_citation_markers(&response.body)
         {
             return;
@@ -1180,18 +1181,21 @@ impl Fetcher {
                 Self::mark_direct_markdown_source(&mut response);
                 return Ok(response);
             }
-            if let Ok(decoded) = ContentInput::from(&response).decode_source() {
-                if let Some(fs) =
-                    frameset::fetch_frameset_html(&self.http, &decoded, &response.final_url).await
-                {
-                    response.body = fs.combined_html.into_bytes();
-                    response
-                        .headers
-                        .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-                    response
-                        .headers
-                        .push(("Content-Type".into(), "text/html; charset=utf-8".into()));
-                    response.frames = fs.frames;
+            if !content::is_non_html_api_or_markdown(&response.headers) {
+                if let Ok(decoded) = ContentInput::from(&response).decode_source() {
+                    if let Some(fs) =
+                        frameset::fetch_frameset_html(&self.http, &decoded, &response.final_url)
+                            .await
+                    {
+                        response.body = fs.combined_html.into_bytes();
+                        response
+                            .headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                        response
+                            .headers
+                            .push(("Content-Type".into(), "text/html; charset=utf-8".into()));
+                        response.frames = fs.frames;
+                    }
                 }
             }
             if let Some(error) = content_defect(

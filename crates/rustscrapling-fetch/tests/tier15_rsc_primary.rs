@@ -1,9 +1,9 @@
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 use rustscrapling_fetch::{
-    extract_primary_source_meta, extract_rsc_flight, extract_ssr_hydration,
-    has_academic_citation_markers, has_rsc_flight_markers, is_direct_markdown_response,
-    BrowserBackend, BrowserFuture, ContentInput, FetchOptions, FetchResponse, FetchTier, Fetcher,
-    PrimarySourceMeta, SsrPayloadKind,
+    challenge_detected, classify_waf, extract_primary_source_meta, extract_rsc_flight,
+    extract_ssr_hydration, has_academic_citation_markers, has_rsc_flight_markers,
+    is_direct_markdown_response, BrowserBackend, BrowserFuture, ContentInput, FetchErrorKind,
+    FetchOptions, FetchResponse, FetchTier, Fetcher, PrimarySourceMeta, SsrPayloadKind, WafVendor,
 };
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use std::collections::HashMap;
@@ -796,4 +796,500 @@ fn bench_tier15_rsc_primary_release() {
             black_box(hit);
         }),
     );
+
+    // 4. 100 KB Nuxt 3 `__NUXT_DATA__` flat devalue array benchmark
+    let mut nuxt_entries: Vec<serde_json::Value> = Vec::new();
+    nuxt_entries.push(serde_json::json!(["ShallowReactive", 1]));
+    nuxt_entries.push(serde_json::json!({
+        "data": 2,
+        "state": 3,
+        "_errors": 3,
+        "serverRendered": true,
+        "path": 4
+    }));
+    nuxt_entries.push(serde_json::json!(["ShallowReactive", 5]));
+    nuxt_entries.push(serde_json::json!({}));
+    nuxt_entries.push(serde_json::json!("/docs/nuxt3-benchmark"));
+    nuxt_entries.push(serde_json::json!({"page": 6}));
+    let mut children_indices: Vec<usize> = Vec::new();
+    nuxt_entries.push(serde_json::json!({
+        "title": 7,
+        "description": 8,
+        "body": 9
+    }));
+    nuxt_entries.push(serde_json::json!("Nuxt 3 Flat Devalue 100KB Hydration"));
+    nuxt_entries.push(serde_json::json!(
+        "Nuxt 3 serializes SSR payloads into a flat indexed devalue JSON array embedded inside __NUXT_DATA__."
+    ));
+    let body_obj_idx = nuxt_entries.len();
+    nuxt_entries.push(serde_json::json!({"children": []}));
+    let mut approx_bytes = 2048usize;
+    let mut section = 1usize;
+    while approx_bytes < 100 * 1024 {
+        let h_str_idx = nuxt_entries.len();
+        nuxt_entries.push(serde_json::json!(format!("Section {section} Architecture")));
+        let h_node_idx = nuxt_entries.len();
+        nuxt_entries.push(serde_json::json!({"tag": "h2", "children": [h_str_idx]}));
+        children_indices.push(h_node_idx);
+
+        let p_str_idx = nuxt_entries.len();
+        let para = format!(
+            "Paragraph {section} benchmarks zero-DOM Nuxt 3 __NUXT_DATA__ flat-index dereferencing and deduplication on Tier 1.5 HTTP without launching headless Chrome."
+        );
+        approx_bytes += para.len() + 64;
+        nuxt_entries.push(serde_json::json!(para));
+        let p_node_idx = nuxt_entries.len();
+        nuxt_entries.push(serde_json::json!({"tag": "p", "children": [p_str_idx]}));
+        children_indices.push(p_node_idx);
+        section += 1;
+    }
+    nuxt_entries[body_obj_idx] = serde_json::json!({"children": children_indices});
+    let nuxt_json = serde_json::to_string(&nuxt_entries).unwrap();
+    let nuxt_100k = format!(
+        r#"<!doctype html><html><head><title>Nuxt 3</title></head><body><div id="__nuxt"></div><script type="application/json" id="__NUXT_DATA__" data-ssr="true">{nuxt_json}</script><script type="module" src="/_nuxt/entry.js"></script></body></html>"#
+    );
+
+    // 5. CrossRef `application/json` payload (acad-02)
+    let crossref_headers = vec![(
+        "content-type".to_owned(),
+        "application/json; charset=utf-8".to_owned(),
+    )];
+    let crossref_json = br#"{"status":"ok","message-type":"work","message":{"DOI":"10.1038/nature12373","title":["Benchmarking Pure-Rust HTTP Acquisition for Scholarly Metadata"],"abstract":"<div class=\"jats-p\">CrossRef returns structured JSON metadata including JATS HTML abstract tags that must stay on Tier 1 HTTP without triggering HTML thinness or WAF checks.</div>","author":[{"given":"Ada","family":"Lovelace"}]}}"#;
+
+    let legacy_waf_scan = |bytes: &[u8]| -> bool {
+        let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        lower.contains("vercel security checkpoint")
+            || lower.contains("/_vercel/security/challenge")
+            || lower.contains("errors.edgesuite.net")
+            || lower.contains("captcha-delivery.com")
+            || lower.contains("px-captcha")
+            || lower.contains("aws-waf-captcha")
+            || lower.contains("incapsula incident id")
+            || lower.contains("anubis_challenge")
+    };
+
+    println!("\n=== Loop 5-05: Nuxt 3 100KB, 400KB WAF Scan & CrossRef JSON (--release) ===");
+    run(
+        "BEFORE legacy html5ever scan (Nuxt 3 100KB)",
+        200,
+        nuxt_100k.len(),
+        Box::new(|| {
+            assert!(legacy_dom_scan_scripts(&nuxt_100k) >= 2);
+            black_box(());
+        }),
+    );
+    run(
+        "AFTER  zero-DOM Nuxt 3 __NUXT_DATA__ (100KB)",
+        500,
+        nuxt_100k.len(),
+        Box::new(|| {
+            let res = extract_ssr_hydration(&nuxt_100k, "https://nuxt.com/docs");
+            assert_eq!(res.as_ref().map(|r| r.kind), Some(SsrPayloadKind::NuxtData));
+            black_box(res);
+        }),
+    );
+    run(
+        "BEFORE legacy lowercased WAF scan (Clean 400KB)",
+        200,
+        clean_400k.len(),
+        Box::new(|| {
+            assert!(!legacy_waf_scan(clean_400k.as_bytes()));
+            black_box(());
+        }),
+    );
+    run(
+        "AFTER  zero-alloc classify_waf (Clean 400KB)",
+        5_000,
+        clean_400k.len(),
+        Box::new(|| {
+            let hit = classify_waf(200, &[], clean_400k.as_bytes());
+            assert_eq!(hit, None);
+            black_box(hit);
+        }),
+    );
+    run(
+        "BEFORE legacy lowercased WAF scan (CrossRef JSON)",
+        50_000,
+        crossref_json.len(),
+        Box::new(|| {
+            assert!(!legacy_waf_scan(crossref_json));
+            black_box(());
+        }),
+    );
+    run(
+        "AFTER  CrossRef JSON classify_waf + defect",
+        200_000,
+        crossref_json.len(),
+        Box::new(|| {
+            assert_eq!(classify_waf(200, &crossref_headers, crossref_json), None);
+            let defect = ContentInput::new(
+                200,
+                &crossref_headers,
+                crossref_json,
+                FetchTier::Http,
+                "https://api.crossref.org/works/10.1038/nature12373",
+            )
+            .defect();
+            assert!(defect.is_none());
+            black_box(defect);
+        }),
+    );
+}
+
+#[test]
+fn extracts_nuxt3_devalue_flat_array_and_handles_cycles_gracefully() {
+    let nuxt_html = r#"<!doctype html><html><head><title>Nuxt</title></head><body>
+        <div id="__nuxt"></div>
+        <script type="application/json" id="__NUXT_DATA__" data-ssr="true">[
+            ["ShallowReactive", 1],
+            {"data": 2, "state": 16, "_errors": 16, "serverRendered": true, "path": 17},
+            ["ShallowReactive", 3],
+            {"content-guide": 4},
+            {"title": 5, "description": 6, "body": 7, "_path": 17, "className": 18},
+            "Nuxt 3 Zero-Browser Hydration Guide",
+            "Nuxt 3 serializes server-fetched content into a flat devalue-indexed __NUXT_DATA__ script array.",
+            {"children": [8, 9, 10, 11]},
+            {"type": "element", "tag": "h2", "children": [12]},
+            {"type": "element", "tag": "p", "children": [13]},
+            {"type": "element", "tag": "style", "children": [14]},
+            ["h3", {}, 15],
+            {"type": "text", "value": "Architecture"},
+            {"type": "text", "value": "Dereferencing flat index references with cycle guards recovers clean headings and paragraphs directly on Tier 1.5 HTTP in under a millisecond."},
+            {"type": "text", "value": ".nuxt-hidden{display:none;color:red;}"},
+            "Compact Minimark Heading",
+            {},
+            "/docs/getting-started",
+            "flex items-center justify-between"
+        ]</script>
+        <script type="module" src="/_nuxt/entry.js"></script>
+    </body></html>"#;
+
+    let res = extract_ssr_hydration(nuxt_html, "https://nuxt.com/docs/getting-started")
+        .expect("should hydrate Nuxt 3 __NUXT_DATA__ flat array");
+    assert_eq!(res.kind, SsrPayloadKind::NuxtData);
+    assert_eq!(
+        res.title.as_deref(),
+        Some("Nuxt 3 Zero-Browser Hydration Guide")
+    );
+    assert!(res.html.contains("data-ssr-source=\"nuxt_data\""));
+    assert!(res.html.contains("<h2>Architecture</h2>"));
+    assert!(res.html.contains("<h3>Compact Minimark Heading</h3>"));
+    assert!(res.html.contains("Dereferencing flat index references"));
+    assert!(!res.html.contains("nuxt-hidden"));
+    assert!(!res.html.contains("flex items-center"));
+
+    // Cyclic self-referential devalue array must terminate cleanly via DoS/cycle guard.
+    let cyclic_html = r#"<!doctype html><html><body><div id="__nuxt"></div>
+        <script type="application/json" id="__NUXT_DATA__">[
+            ["ShallowReactive", 1],
+            {"self": 1, "loop": [0, 1], "title": 2, "body": 3},
+            "Cyclic Safe Title",
+            "Even when a malicious or cyclic __NUXT_DATA__ graph references its own container index repeatedly, visited tracking guarantees O(N) termination and clean prose recovery directly on Tier 1.5 HTTP without launching a browser."
+        ]</script>
+    </body></html>"#;
+    let cyclic = extract_ssr_hydration(cyclic_html, "https://nuxt.com/cyclic")
+        .expect("cyclic Nuxt 3 payload should still extract safely");
+    assert_eq!(cyclic.kind, SsrPayloadKind::NuxtData);
+    assert_eq!(cyclic.title.as_deref(), Some("Cyclic Safe Title"));
+    assert!(cyclic.html.contains("visited tracking guarantees"));
+}
+
+#[test]
+fn rsc_prose_assembly_preserves_headings_inline_spans_and_skips_css_webpack_noise() {
+    let html = r#"<!doctype html><html><head><title>Next App</title></head><body>
+        <div id="__next"></div>
+        <script>self.__next_f.push([1,"1:[\"$\",\"main\",null,{\"children\":[[\"$\",\"h1\",null,{\"children\":\"Next.js RSC Clean Assembly\"}],[\"$\",\"h2\",null,{\"children\":\"Overview\"}],[\"$\",\"p\",null,{\"children\":[\"Pure-Rust \",[\"$\",\"strong\",null,{\"children\":\"Tier 1.5\"}],\" assembles inline spans cleanly into coherent paragraphs without fragmenting words across blocks.\"]}],[\"$\",\"div\",null,{\"children\":\"@media(min-width:768px){.hero{display:flex;padding:16px;color:var(--tw-text);}}\"}],[\"$\",\"div\",null,{\"children\":\"webpackChunk_N_E /_next/static/chunks/main-abc123.js module.exports\"}],[\"$\",\"h3\",null,{\"children\":\"Benchmarks\"}],[\"$\",\"p\",null,{\"children\":\"Skipping minified CSS and webpack chunk noise keeps extracted Markdown crisp and high-signal for downstream research agents.\"}]]}]\n"])</script>
+        <script src="/_next/static/chunks/app.js"></script>
+    </body></html>"#;
+
+    let res = extract_rsc_flight(html, "https://nextjs.org/docs")
+        .expect("should extract RSC with headings and inline spans");
+    assert_eq!(res.kind, SsrPayloadKind::NextFlight);
+    assert_eq!(res.title.as_deref(), Some("Next.js RSC Clean Assembly"));
+    assert!(res.html.contains("<h2>Overview</h2>"));
+    assert!(res.html.contains("<h3>Benchmarks</h3>"));
+    assert!(res
+        .html
+        .contains("Pure-Rust Tier 1.5 assembles inline spans cleanly"));
+    assert!(!res.html.contains("@media"));
+    assert!(!res.html.contains("webpackChunk"));
+    assert!(!res.html.contains("/_next/static/chunks/"));
+}
+
+#[test]
+fn extracts_docusaurus_and_astro_island_tier15_payloads() {
+    let docusaurus_html = r#"<!doctype html><html><head><title>Docusaurus</title></head><body>
+        <div id="__docusaurus"></div>
+        <script id="__DOCUSAURUS_DATA__" type="application/json">{
+            "title": "Docusaurus Tier 1.5 Documentation",
+            "articleBody": "Docusaurus static documentation sites can embed structured page payloads inside __DOCUSAURUS_DATA__ so Tier 1.5 extracts the complete technical guide directly over HTTP."
+        }</script>
+        <script src="/assets/js/main.js"></script>
+    </body></html>"#;
+    let doc_res = extract_ssr_hydration(docusaurus_html, "https://docusaurus.io/docs/intro")
+        .expect("should hydrate Docusaurus payload");
+    assert_eq!(
+        doc_res.title.as_deref(),
+        Some("Docusaurus Tier 1.5 Documentation")
+    );
+    assert!(doc_res
+        .html
+        .contains("extracts the complete technical guide"));
+
+    let astro_html = r#"<!doctype html><html><head><title>Astro</title></head><body>
+        <astro-island uid="abc" component-url="/_astro/Article.js" props="{&quot;title&quot;:[0,&quot;Astro Islands Zero-Browser Hydration&quot;],&quot;content&quot;:[0,&quot;Astro islands serialize component props into HTML-escaped JSON attributes using tuple type tags. Unwrapping those tuples directly on Tier 1.5 recovers the full article prose without executing client JavaScript.&quot;]}"></astro-island>
+        <script type="module" src="/_astro/hoisted.js"></script>
+    </body></html>"#;
+    let astro_res = extract_ssr_hydration(astro_html, "https://astro.build/blog/islands")
+        .expect("should hydrate Astro island props");
+    assert_eq!(
+        astro_res.title.as_deref(),
+        Some("Astro Islands Zero-Browser Hydration")
+    );
+    assert!(astro_res
+        .html
+        .contains("Unwrapping those tuples directly on Tier 1.5"));
+}
+
+#[test]
+fn zero_false_negative_waf_and_200_ok_challenge_detection() {
+    let html_hdrs = vec![(
+        "content-type".to_owned(),
+        "text/html; charset=utf-8".to_owned(),
+    )];
+
+    // 1. Vercel Security Checkpoint (header, title, and `/_vercel/security/challenge` 200 OK)
+    assert_eq!(
+        classify_waf(
+            200,
+            &[("x-vercel-mitigated".into(), "challenge".into())],
+            b"<html><body>Checking...</body></html>",
+        ),
+        Some(WafVendor::Vercel)
+    );
+    let vercel_200 = b"<html><head><title>Security Check</title><script src=\"/_vercel/security/challenge/v1.js\"></script></head><body>We're verifying your browser</body></html>";
+    assert_eq!(
+        classify_waf(200, &html_hdrs, vercel_200),
+        Some(WafVendor::Vercel)
+    );
+    assert!(challenge_detected(&html_hdrs, vercel_200));
+    assert_eq!(
+        ContentInput::new(
+            200,
+            &html_hdrs,
+            vercel_200,
+            FetchTier::Http,
+            "https://vercel.test/"
+        )
+        .defect()
+        .map(|e| e.kind),
+        Some(FetchErrorKind::Blocked)
+    );
+
+    // 2. Akamai Edge (`Access Denied` + `Reference #` + `edgesuite` / `akamaiedge` on 200 OK)
+    let akamai_edge_200 = b"<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>Reference #18.a1b2c3d4.1700000000.deadbeef on akamaiedge</p></body></html>";
+    assert_eq!(
+        classify_waf(200, &html_hdrs, akamai_edge_200),
+        Some(WafVendor::Akamai)
+    );
+    assert!(challenge_detected(&html_hdrs, akamai_edge_200));
+    assert_eq!(
+        ContentInput::new(
+            200,
+            &html_hdrs,
+            akamai_edge_200,
+            FetchTier::Http,
+            "https://akamai.test/"
+        )
+        .defect()
+        .map(|e| e.kind),
+        Some(FetchErrorKind::Blocked)
+    );
+
+    // 3. ScrapingCourse Antibot (200 OK)
+    let scrapingcourse_200 = b"<html><head><title>Antibot Challenge</title></head><body><div id=\"antibot-challenge\">Please wait while your request is being verified...</div><script src=\"/antibot-challenge.js\"></script></body></html>";
+    assert!(challenge_detected(&html_hdrs, scrapingcourse_200));
+    assert_eq!(
+        ContentInput::new(
+            200,
+            &html_hdrs,
+            scrapingcourse_200,
+            FetchTier::Http,
+            "https://www.scrapingcourse.com/antibot-challenge"
+        )
+        .defect()
+        .map(|e| e.kind),
+        Some(FetchErrorKind::Blocked)
+    );
+
+    // 4. Anubis PoW Bot-Wall (200 OK)
+    let anubis_200 = b"<html><head><title>Making sure you're not a bot!</title></head><body><script id=\"anubis_challenge\" type=\"application/json\">{\"challenge\":\"abc\"}</script><script src=\"/.within.website/x/cmd/anubis/static/js/main.mjs\"></script><p>Making sure you're not a bot! Protected by Anubis.</p></body></html>";
+    assert!(challenge_detected(&html_hdrs, anubis_200));
+    assert_eq!(
+        ContentInput::new(
+            200,
+            &html_hdrs,
+            anubis_200,
+            FetchTier::Http,
+            "https://git.example.org/"
+        )
+        .defect()
+        .map(|e| e.kind),
+        Some(FetchErrorKind::Blocked)
+    );
+
+    // 5. Cloudflare, DataDome, PerimeterX, AWS WAF, Incapsula 200 OK challenge pages
+    let vendor_200_cases: &[(&str, &[u8], WafVendor)] = &[
+        (
+            "cloudflare turnstile",
+            b"<html><head><title>Just a moment...</title></head><body><div class=\"cf-turnstile\"></div>Checking if the site connection is secure</body></html>",
+            WafVendor::Cloudflare,
+        ),
+        (
+            "datadome",
+            b"<html><body><iframe src=\"https://geo.captcha-delivery.com/captcha/\"></iframe></body></html>",
+            WafVendor::DataDome,
+        ),
+        (
+            "perimeterx",
+            b"<html><body><div id=\"px-captcha\"></div>Press & Hold to confirm you are a human.</body></html>",
+            WafVendor::PerimeterX,
+        ),
+        (
+            "aws waf",
+            b"<html><body><div id=\"aws-waf-captcha\"></div><script src=\"https://token.awswaf.com/challenge.js\"></script></body></html>",
+            WafVendor::AwsWaf,
+        ),
+        (
+            "incapsula",
+            b"<html><body>Request unsuccessful. Incapsula incident ID: 12345678</body></html>",
+            WafVendor::Incapsula,
+        ),
+    ];
+    for (name, body, expected_vendor) in vendor_200_cases {
+        assert_eq!(
+            classify_waf(200, &html_hdrs, body),
+            Some(*expected_vendor),
+            "{name} must classify on 200 OK"
+        );
+        assert!(
+            challenge_detected(&html_hdrs, body),
+            "{name} must trigger challenge_detected on 200 OK"
+        );
+        assert_eq!(
+            ContentInput::new(200, &html_hdrs, body, FetchTier::Http, "https://waf.test/")
+                .defect()
+                .map(|e| e.kind),
+            Some(FetchErrorKind::Blocked),
+            "{name} 200 OK challenge must never pass as valid content"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tier1_zero_browser_pass_through_for_nuxt3_crossref_json_and_waf_escalation() {
+    let mut routes = HashMap::new();
+
+    // 1. Nuxt 3 `__NUXT_DATA__` shell -> Tier 1.5 HTTP (0 browser launches)
+    routes.insert(
+        "/nuxt3".into(),
+        RouteResponse::html(
+            r#"<!doctype html><html><head><title>Nuxt</title></head><body><div id="__nuxt"></div>
+            <script type="application/json" id="__NUXT_DATA__" data-ssr="true">[
+                ["ShallowReactive", 1],
+                {"data": 2, "serverRendered": true},
+                {"home": 3},
+                {"title": 4, "body": 5},
+                "Nuxt 3 Tier 1.5 Hydration",
+                "Nuxt 3 pages embed full structured data in __NUXT_DATA__ flat arrays so RustScrapling resolves them on Tier 1.5 HTTP in milliseconds with zero browser escalations and preserves complete structured prose."
+            ]</script>
+            <script type="module" src="/_nuxt/entry.js"></script>
+            </body></html>"#,
+        ),
+    );
+
+    // 2. CrossRef `application/json` with embedded HTML `<div>` and WAF words in title -> Tier 1 HTTP (0 browser launches)
+    routes.insert(
+        "/crossref/works/10.1038/nature12373".into(),
+        RouteResponse::new(
+            "application/json; charset=utf-8",
+            r#"{"status":"ok","message-type":"work","message":{"DOI":"10.1038/nature12373","title":["Analyzing Cloudflare and Vercel Security Checkpoint Reference #18.a1b2c3d4.1700000000.deadbeef"],"abstract":"<div>Short JATS HTML abstract with <script> mention</div>"}}"#,
+        ),
+    );
+
+    // 3. 200 OK Vercel Security Checkpoint -> MUST escalate to browser
+    routes.insert(
+        "/vercel-200".into(),
+        RouteResponse::html(
+            r#"<html><head><title>Vercel Security Checkpoint</title><script src="/_vercel/security/challenge/c.js"></script></head><body>We're verifying your browser</body></html>"#,
+        ),
+    );
+
+    // 4. 200 OK Anubis PoW -> MUST escalate to browser
+    routes.insert(
+        "/anubis-200".into(),
+        RouteResponse::html(
+            r#"<html><head><title>Making sure you're not a bot!</title></head><body><script id="anubis_challenge" type="application/json">{"difficulty":4}</script><p>Making sure you're not a bot! Protected by Anubis.</p></body></html>"#,
+        ),
+    );
+
+    // 5. 200 OK ScrapingCourse Antibot -> MUST escalate to browser
+    routes.insert(
+        "/scrapingcourse-200".into(),
+        RouteResponse::html(
+            r#"<html><head><title>Antibot Challenge</title></head><body><div id="antibot-challenge">Please wait while your request is being verified...</div></body></html>"#,
+        ),
+    );
+
+    let server = MockServer::new(routes);
+    let (browser, browser_calls) = CountingBrowser::new();
+    let fetcher = Fetcher::new(http_client(), FetchOptions::default()).with_browser(browser);
+
+    // Nuxt 3 hydrates on Tier 1.5 HTTP with 0 browser calls.
+    let nuxt_resp = fetcher
+        .fetch(HttpRequest::get(server.url("/nuxt3")), FetchTier::Auto)
+        .await
+        .expect("Nuxt 3 should hydrate on HTTP");
+    assert_eq!(nuxt_resp.tier, FetchTier::Http);
+    assert!(String::from_utf8_lossy(&nuxt_resp.body).contains("Nuxt 3 Tier 1.5 Hydration"));
+    assert_eq!(
+        nuxt_resp
+            .source
+            .as_ref()
+            .and_then(|s| s.alternate_id.as_deref()),
+        Some("nuxt_data")
+    );
+
+    // CrossRef JSON stays on Tier 1 HTTP with 0 browser calls.
+    let crossref_resp = fetcher
+        .fetch(
+            HttpRequest::get(server.url("/crossref/works/10.1038/nature12373")),
+            FetchTier::Auto,
+        )
+        .await
+        .expect("CrossRef JSON should resolve on Tier 1 HTTP");
+    assert_eq!(crossref_resp.tier, FetchTier::Http);
+    assert!(String::from_utf8_lossy(&crossref_resp.body).contains("10.1038/nature12373"));
+    assert_eq!(
+        browser_calls.load(Ordering::SeqCst),
+        0,
+        "Nuxt 3 and CrossRef JSON must not launch a browser"
+    );
+
+    // 200 OK challenge pages MUST escalate to browser rather than passing as valid HTTP content.
+    for (idx, path) in ["/vercel-200", "/anubis-200", "/scrapingcourse-200"]
+        .into_iter()
+        .enumerate()
+    {
+        let resp = fetcher
+            .fetch(HttpRequest::get(server.url(path)), FetchTier::Auto)
+            .await
+            .unwrap_or_else(|e| panic!("expected browser escalation for {path}: {e:?}"));
+        assert_eq!(
+            resp.tier,
+            FetchTier::Browser,
+            "200 OK challenge {path} must escalate to browser"
+        );
+        assert_eq!(browser_calls.load(Ordering::SeqCst), idx + 1);
+    }
 }
