@@ -3,9 +3,9 @@
 
 use rustscrapling_fetch::limitbreak::PlaybookIndex;
 use rustscrapling_fetch::playbook::{
-    rank_api_candidates, resolve_playbook_request_body, resolve_playbook_url,
-    sanitize_playbook_headers, synthesize_http_playbook, AlternateFormat, ApiEndpointCandidate,
-    LearnedHttpPlaybook,
+    match_playbook_url_fast, rank_api_candidates, resolve_playbook_request_body,
+    resolve_playbook_url, sanitize_playbook_headers, synthesize_http_playbook, AlternateFormat,
+    ApiEndpointCandidate, LearnedHttpPlaybook, LearnedPlaybookIndex,
 };
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -487,4 +487,137 @@ fn playbook_micro_benchmark_synthesis_and_replay_hot_paths() {
     );
 
     assert!(playbook.confidence > 0.7);
+}
+
+#[test]
+fn learned_playbook_index_fast_lookup_and_replay_respects_host_prefix_and_security() {
+    let posts_cand = ApiEndpointCandidate::from_json_sample(
+        "https://example.com/api/v1/posts/12345",
+        r#"{"title":"Rust Playbook Replay","body":"Fast zero-browser HTTP replay for structured JSON endpoints across repeated visits."}"#,
+    );
+    let posts_pb =
+        synthesize_http_playbook("https://example.com/posts/12345", &[posts_cand]).unwrap();
+
+    let prod_cand = ApiEndpointCandidate::from_json_sample(
+        "https://api.shop.example.org/v2/items/widget-99.json",
+        r#"{"title":"Widget 99","description":"High-throughput precision widget with full technical documentation and specs."}"#,
+    );
+    let prod_pb = synthesize_http_playbook(
+        "https://www.shop.example.org/products/widget-99",
+        &[prod_cand],
+    )
+    .unwrap();
+
+    let index = LearnedPlaybookIndex::build(vec![posts_pb.clone(), prod_pb.clone()]);
+    assert_eq!(index.len(), 2);
+    assert!(!index.is_empty());
+
+    // Exact, www-normalized, case-insensitive, and subdomain matches
+    let (m1, url1) = index
+        .resolve_url("https://WWW.EXAMPLE.COM/posts/998877")
+        .expect("case-insensitive www match");
+    assert_eq!(m1.id, posts_pb.id);
+    assert_eq!(url1, "https://example.com/api/v1/posts/998877");
+
+    let (m2, url2) = index
+        .resolve_url("https://m.shop.example.org/products/keyboard-42")
+        .expect("subdomain match");
+    assert_eq!(m2.id, prod_pb.id);
+    assert_eq!(
+        url2,
+        "https://api.shop.example.org/v2/items/keyboard-42.json"
+    );
+
+    // Non-matching prefix, wrong segment count, foreign host, and traversal must return None
+    assert!(index.resolve_url("https://example.com/about/123").is_none());
+    assert!(index
+        .resolve_url("https://example.com/posts/123/extra")
+        .is_none());
+    assert!(index.resolve_url("https://evil.com/posts/123").is_none());
+    assert!(index
+        .resolve_url("https://example.com/posts/..%2Fsecret")
+        .is_none());
+}
+
+#[test]
+fn playbook_index_50k_lookup_benchmark_rung0() {
+    let mut specs = Vec::with_capacity(64);
+    let mut learned = Vec::with_capacity(64);
+    for i in 0..64usize {
+        let host = format!("site{i}.example.org");
+        let cand = ApiEndpointCandidate::from_json_sample(
+            format!("https://{host}/api/v1/posts/1001"),
+            r#"{"title":"Benchmark Post","body":"Substantive benchmark article body for Rung 0 playbook index lookup latency testing."}"#,
+        );
+        let pb = synthesize_http_playbook(&format!("https://{host}/posts/1001"), &[cand])
+            .expect("synthesize bench playbook");
+        specs.push(pb.to_playbook_spec());
+        learned.push(pb);
+    }
+
+    let pb_index = PlaybookIndex::build(specs).expect("build PlaybookIndex");
+    let learned_index = LearnedPlaybookIndex::build(learned);
+
+    let urls: Vec<String> = (0..128usize)
+        .map(|i| {
+            if i % 4 == 0 {
+                format!("https://unmatched{i}.invalid/page/{i}")
+            } else {
+                format!("https://site{}.example.org/posts/{}", i % 64, 5000 + i)
+            }
+        })
+        .collect();
+
+    const LOOKUPS: usize = 50_000;
+
+    // Baseline: PlaybookIndex::match_url (full Url::parse on every call)
+    let t0 = Instant::now();
+    let mut hits_base = 0usize;
+    for i in 0..LOOKUPS {
+        if pb_index.match_url(black_box(&urls[i & 127])).is_some() {
+            hits_base += 1;
+        }
+    }
+    let base_ns = t0.elapsed().as_secs_f64() * 1e9 / LOOKUPS as f64;
+
+    // Optimized: match_playbook_url_fast (zero-alloc ASCII host slice -> PlaybookIndex::match_host)
+    let t1 = Instant::now();
+    let mut hits_fast = 0usize;
+    for i in 0..LOOKUPS {
+        if match_playbook_url_fast(&pb_index, black_box(&urls[i & 127])).is_some() {
+            hits_fast += 1;
+        }
+    }
+    let fast_ns = t1.elapsed().as_secs_f64() * 1e9 / LOOKUPS as f64;
+    assert_eq!(hits_base, hits_fast);
+
+    // Optimized Rung 0 LearnedPlaybookIndex::match_url + resolve_url (50,000 lookups)
+    let t2 = Instant::now();
+    let mut hits_learned_match = 0usize;
+    for i in 0..LOOKUPS {
+        if learned_index.match_url(black_box(&urls[i & 127])).is_some() {
+            hits_learned_match += 1;
+        }
+    }
+    let learned_match_ns = t2.elapsed().as_secs_f64() * 1e9 / LOOKUPS as f64;
+
+    let t3 = Instant::now();
+    let mut hits_learned_resolve = 0usize;
+    for i in 0..LOOKUPS {
+        if let Some((_, resolved)) = learned_index.resolve_url(black_box(&urls[i & 127])) {
+            black_box(resolved);
+            hits_learned_resolve += 1;
+        }
+    }
+    let learned_resolve_ns = t3.elapsed().as_secs_f64() * 1e9 / LOOKUPS as f64;
+    assert_eq!(hits_learned_match, hits_base);
+    assert_eq!(hits_learned_resolve, hits_base);
+
+    eprintln!(
+        "[L5-10 BENCH 50K] PlaybookIndex::match_url(baseline): {base_ns:.1} ns/op | \
+         match_playbook_url_fast: {fast_ns:.1} ns/op ({:.2}x) | \
+         LearnedPlaybookIndex::match_url: {learned_match_ns:.1} ns/op | \
+         LearnedPlaybookIndex::resolve_url: {learned_resolve_ns:.1} ns/op",
+        base_ns / fast_ns.max(0.1)
+    );
 }

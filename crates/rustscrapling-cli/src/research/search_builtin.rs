@@ -1501,14 +1501,14 @@ pub(super) fn detect_block_reason(status: u16, html: &str) -> Option<String> {
 
 /// Default hedge delay before speculatively launching backup built-in search
 /// engines when the primary engine has not yet met candidate quorum (#386).
-pub const DEFAULT_SEARCH_HEDGE_DELAY: Duration = Duration::from_millis(150);
+pub const DEFAULT_SEARCH_HEDGE_DELAY: Duration = Duration::from_millis(100);
 
 /// Default grace window after candidate quorum is reached to let fast sibling
 /// providers finish contributing diverse results before cancelling stragglers (#386).
-pub const DEFAULT_SEARCH_QUORUM_GRACE: Duration = Duration::from_millis(120);
+pub const DEFAULT_SEARCH_QUORUM_GRACE: Duration = Duration::from_millis(80);
 
 /// Default per-provider deadline budget for built-in search engines (#386).
-pub const DEFAULT_SEARCH_PROVIDER_TIMEOUT: Duration = Duration::from_secs(6);
+pub const DEFAULT_SEARCH_PROVIDER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Speculative parallel search policy with quorum early-completion and
 /// per-provider deadline budgets (#386).
@@ -2010,7 +2010,10 @@ pub fn build_search_endpoint_url(
 // ---------------------------------------------------------------------------
 
 /// Default strict per-leg timeout budget for Multi-Engine Swarm legs.
-pub const DEFAULT_SWARM_LEG_TIMEOUT: Duration = Duration::from_secs(4);
+pub const DEFAULT_SWARM_LEG_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Tight grace window after Swarm quorum is reached before cancelling slow stragglers.
+pub const DEFAULT_SWARM_QUORUM_GRACE: Duration = Duration::from_millis(80);
 
 /// Build the request URL for any built-in Web or Knowledge Swarm leg.
 pub fn build_swarm_leg_url(
@@ -2622,14 +2625,16 @@ impl SwarmPolicy {
         } else {
             overall_timeout
                 .min(DEFAULT_SWARM_LEG_TIMEOUT)
-                .max(Duration::from_secs(1))
+                .max(Duration::from_millis(800))
         };
         Self {
             per_leg_timeout,
-            min_unique_hits: limit.clamp(2, 16),
-            min_primary_hits: (limit / 3).clamp(1, 4),
-            quorum_grace: DEFAULT_SEARCH_QUORUM_GRACE,
-            overall_timeout: overall_timeout.max(per_leg_timeout),
+            min_unique_hits: limit.clamp(2, 10),
+            min_primary_hits: (limit / 2).clamp(2, 4),
+            quorum_grace: DEFAULT_SWARM_QUORUM_GRACE,
+            overall_timeout: overall_timeout
+                .min(Duration::from_millis(3500))
+                .max(per_leg_timeout),
         }
     }
 }
@@ -2860,17 +2865,29 @@ where
         }
     }
 
-    // Round-robin interleave across legs so primary/academic + web legs are evenly represented.
+    // Domain-diverse round-robin interleave across legs:
+    // Pass 1 prioritizes unseen hosts across legs so >= 4 unique primary domains
+    // surface immediately; Pass 2 backfills remaining unique URLs in leg order.
     let mut merged_hits: Vec<SearchHit> = Vec::with_capacity(effective_limit);
     let mut seen_merged: HashSet<String> = HashSet::with_capacity(effective_limit);
+    let mut seen_hosts: HashSet<String> = HashSet::with_capacity(effective_limit);
+    let mut overflow: Vec<(SearchHit, String)> = Vec::new();
     loop {
         let mut progressed = false;
         for q in &mut leg_queues {
             while let Some((hit, canon)) = q.pop_front() {
-                if seen_merged.insert(canon) {
+                if !seen_merged.insert(canon.clone()) {
+                    continue;
+                }
+                let host = super::url_select::host_from_canonical(&canon)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| super::url_select::host_of_url(&hit.url));
+                if seen_hosts.insert(host) {
                     merged_hits.push(hit);
                     progressed = true;
                     break;
+                } else {
+                    overflow.push((hit, canon));
                 }
             }
             if merged_hits.len() >= effective_limit {
@@ -2879,6 +2896,14 @@ where
         }
         if !progressed || merged_hits.len() >= effective_limit {
             break;
+        }
+    }
+    if merged_hits.len() < effective_limit {
+        for (hit, _) in overflow {
+            merged_hits.push(hit);
+            if merged_hits.len() >= effective_limit {
+                break;
+            }
         }
     }
 
