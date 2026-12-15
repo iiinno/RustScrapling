@@ -8,6 +8,7 @@
 
 mod actions;
 mod ad_domains;
+pub mod ax_snapshot;
 pub mod backend;
 pub mod cloudflare;
 pub mod init_script;
@@ -28,6 +29,11 @@ pub use actions::{
     ActionError, BrowserAction, ElementState, LoadState, MouseButton, PointerTarget,
 };
 pub use ad_domains::{ad_domains, is_ad_domain, resolve_blocked_domains, AD_DOMAINS};
+pub use ax_snapshot::{
+    build_ax_snapshot, diff_ax_snapshots, parse_cdp_ax_tree, parse_cdp_ax_tree_str, AxDiffEntry,
+    AxDiffKind, AxNodeEntry, AxProperty, AxRefMap, AxSnapshot, AxSnapshotDiff, AxSnapshotOptions,
+    AxValue, RawAxNode, DEFAULT_MAX_LABEL_CHARS,
+};
 pub use backend::{
     default_browser_backend, emit_obscura_deprecation_notice_once,
     format_obscura_deprecation_notice, is_obscura_fallback_enabled, obscura_fallback_allowed,
@@ -51,9 +57,10 @@ pub use options::{
     SUPPORTED_ADDITIONAL_ARGS, UNSUPPORTED_ADDITIONAL_ARGS,
 };
 pub use pre_extract::{
-    PerformedAction, PerformedActionKind, PreExtractOptions, DEFAULT_MAX_EXPAND_CLICKS,
-    DEFAULT_MAX_SCROLL_STEPS, DEFAULT_MAX_UNFOLD_ACCORDIONS, DEFAULT_MAX_UNFOLD_DETAILS,
-    DEFAULT_MAX_UNFOLD_EXPAND_CLICKS, DEFAULT_MAX_UNFOLD_TABS,
+    extract_webmcp_forms, PerformedAction, PerformedActionKind, PreExtractOptions, WebMcpFormTool,
+    WebMcpParam, DEFAULT_MAX_EXPAND_CLICKS, DEFAULT_MAX_SCROLL_STEPS,
+    DEFAULT_MAX_UNFOLD_ACCORDIONS, DEFAULT_MAX_UNFOLD_DETAILS, DEFAULT_MAX_UNFOLD_EXPAND_CLICKS,
+    DEFAULT_MAX_UNFOLD_TABS,
 };
 pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxySecret};
 pub use sandbox::{

@@ -14,6 +14,10 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::ax_snapshot::{
+    build_ax_snapshot, diff_ax_snapshots, parse_cdp_ax_tree, AxRefMap, AxSnapshot, AxSnapshotDiff,
+    AxSnapshotOptions,
+};
 use crate::keys::{self, KeyDescription};
 use crate::proxy::ProxyAuth;
 use crate::transport::Connection;
@@ -2275,6 +2279,114 @@ impl BrowserPage {
                 Err(reason) => waiter.retry(&reason).await?,
             }
         }
+    }
+
+    /// Fetch the raw CDP accessibility tree payload directly over the transport
+    /// without enabling `Runtime`.
+    ///
+    /// Uses `Accessibility.getPartialAXTree` when `backend_node_id` is provided
+    /// and `Accessibility.getFullAXTree` otherwise.
+    pub async fn cdp_ax_tree_raw(
+        &self,
+        backend_node_id: Option<i64>,
+        max_depth: Option<usize>,
+    ) -> Result<Value, BrowserError> {
+        if let Some(id) = backend_node_id {
+            self.raw(
+                "Accessibility.getPartialAXTree",
+                json!({
+                    "backendNodeId": id,
+                    "fetchRelatives": true,
+                }),
+            )
+            .await
+        } else {
+            let params = match max_depth {
+                Some(depth) => json!({ "depth": depth }),
+                None => json!({}),
+            };
+            self.raw("Accessibility.getFullAXTree", params).await
+        }
+    }
+
+    /// Capture a CDP-native pruned AXTree snapshot with stable short refs
+    /// (`e0..eN`).
+    ///
+    /// When `selector` is `Some`, resolves the target element and requests
+    /// `Accessibility.getPartialAXTree` scoped to that node; when `selector` is
+    /// `None` and `options.root_backend_node_id` is `Some`, requests
+    /// `Accessibility.getPartialAXTree` for that backend node; otherwise
+    /// requests `Accessibility.getFullAXTree`.
+    pub async fn cdp_ax_snapshot(
+        &self,
+        selector: Option<&str>,
+        options: &AxSnapshotOptions,
+        prev_refs: Option<&AxRefMap>,
+        timeout_ms: f64,
+    ) -> Result<AxSnapshot, BrowserError> {
+        let mut waiter = Waiter::new(timeout_ms);
+        let (raw, effective_opts) = if let Some(sel) = selector {
+            let result = async {
+                let object = self.actionable(&mut waiter, sel, false, &[]).await?;
+                let described = waiter
+                    .bound(
+                        "describing scoped AXTree root node",
+                        self.raw("DOM.describeNode", json!({ "objectId": object })),
+                    )
+                    .await?;
+                let backend_id = described
+                    .pointer("/node/backendNodeId")
+                    .and_then(Value::as_i64);
+                let raw = waiter
+                    .bound(
+                        "fetching partial CDP AXTree",
+                        self.raw(
+                            "Accessibility.getPartialAXTree",
+                            json!({
+                                "objectId": object,
+                                "fetchRelatives": true,
+                            }),
+                        ),
+                    )
+                    .await?;
+                let mut opts = options.clone();
+                if backend_id.is_some() {
+                    opts.root_backend_node_id = backend_id;
+                }
+                Ok::<(Value, AxSnapshotOptions), BrowserError>((raw, opts))
+            }
+            .await;
+            self.release_objects().await;
+            result?
+        } else {
+            let raw = waiter
+                .bound(
+                    "fetching CDP AXTree",
+                    self.cdp_ax_tree_raw(options.root_backend_node_id, options.max_depth),
+                )
+                .await?;
+            (raw, options.clone())
+        };
+
+        let nodes = parse_cdp_ax_tree(&raw)
+            .map_err(|err| BrowserError::Protocol(format!("invalid CDP AXTree payload: {err}")))?;
+        Ok(build_ax_snapshot(&nodes, &effective_opts, prev_refs))
+    }
+
+    /// Capture a CDP-native AXTree snapshot preserving refs from `prev` and
+    /// return both the new snapshot and its incremental diff.
+    pub async fn cdp_ax_snapshot_diff(
+        &self,
+        selector: Option<&str>,
+        options: &AxSnapshotOptions,
+        prev: &AxSnapshot,
+        timeout_ms: f64,
+    ) -> Result<(AxSnapshot, AxSnapshotDiff), BrowserError> {
+        let next = self
+            .cdp_ax_snapshot(selector, options, Some(&prev.refs), timeout_ms)
+            .await?;
+        let diff = diff_ax_snapshots(prev, &next);
+        Ok((next, diff))
     }
 
     /// Screenshot one element (strict selector or `aria-ref=<ref>`), after
