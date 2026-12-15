@@ -5,7 +5,9 @@
 //! from §4.1 provenance.
 
 pub(crate) mod citations;
+pub(crate) mod conflict;
 mod fetch;
+pub(crate) mod fusion;
 pub(crate) mod query_expand;
 pub(crate) mod runner;
 mod search_builtin;

@@ -2062,3 +2062,264 @@ fn near_duplicate_body_token_jaccard_detects_mirror_reprints() {
         "distinct article should have low Jaccard"
     );
 }
+
+#[test]
+fn query_classifier_distinguishes_short_identifier_vs_long_nl_and_cjk() {
+    use super::fusion::{classify_query, QueryKind};
+
+    let short_id = classify_query("RFC9114 E0382");
+    assert_eq!(short_id.kind, QueryKind::ShortIdentifier);
+    assert!(
+        short_id.alpha >= 0.65 && short_id.alpha <= 0.75,
+        "short identifier query alpha should be ~0.70, got {}",
+        short_id.alpha
+    );
+    assert!(short_id.identifier_ratio >= 0.9);
+    assert!(!short_id.is_cjk);
+
+    let long_nl = classify_query(
+        "how do modern browsers mitigate fingerprinting across different network stacks over time",
+    );
+    assert_eq!(long_nl.kind, QueryKind::LongNaturalLanguage);
+    assert!(
+        long_nl.alpha >= 0.30 && long_nl.alpha <= 0.40,
+        "long NL query alpha should be ~0.35, got {}",
+        long_nl.alpha
+    );
+    assert!(short_id.alpha > long_nl.alpha + 0.25);
+
+    let cjk = classify_query("量子コンピュータ 誤り訂正");
+    assert!(cjk.is_cjk);
+    assert!(cjk.cjk_ratio > 0.8);
+}
+
+#[test]
+fn tmm_fusion_avoids_weakest_link_regression() {
+    use super::fusion::{select_query_adaptive_mmr_urls, FusionMmrConfig};
+
+    // Regression test for the "Weakest Link" pitfall of empirical min-max normalization:
+    // For a long natural-language query where almost no candidate matches many literal terms,
+    // empirical min-max would stretch a weak single-word lexical hit at rank #8 to lex=1.0
+    // and let it overtake a high-ranked authoritative answer at rank #0.
+    // With TMM (Theoretical Min-Max) + low alpha (~0.35), rank #0 stays ahead!
+    let query =
+        "how does distributed consensus handle network partitions during leader election failover";
+    let candidates = vec![
+        AuthorityUrlInput {
+            url: "https://raft.github.io/raft.pdf".into(),
+            title: "In Search of an Understandable Consensus Algorithm".into(),
+            snippet:
+                "Formal specification of Raft replication safety and availability under splits."
+                    .into(),
+            original_rank: 0,
+        },
+        AuthorityUrlInput {
+            url: "https://random-blog.example.com/post-99".into(),
+            title: "My thoughts on failover".into(),
+            snippet: "Brief anecdote mentioning failover once without technical depth.".into(),
+            original_rank: 8,
+        },
+    ];
+    let cfg = FusionMmrConfig {
+        limit: 2,
+        max_per_host: 2,
+        authority_weight: 0.0, // isolate pure TMM convex fusion
+        ..FusionMmrConfig::default()
+    };
+    let selected = select_query_adaptive_mmr_urls(query, candidates, &cfg);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(
+        selected[0].url, "https://raft.github.io/raft.pdf",
+        "TMM fusion must not let weak single-term lexical noise hijack rank #0"
+    );
+
+    // Conversely, for a short identifier query (`alpha ~ 0.70`), an exact identifier match
+    // at rank #3 SHOULD beat an unrelated result at rank #0.
+    let id_query = "RFC9114 QPACK";
+    let id_candidates = vec![
+        AuthorityUrlInput {
+            url: "https://news.example.com/web-trends".into(),
+            title: "General Web Performance Trends".into(),
+            snippet: "Overview of modern web latency and caching.".into(),
+            original_rank: 0,
+        },
+        AuthorityUrlInput {
+            url: "https://datatracker.ietf.org/doc/html/rfc9114".into(),
+            title: "RFC9114 HTTP/3 and QPACK Header Compression".into(),
+            snippet: "Normative RFC9114 specification covering QPACK dynamic tables.".into(),
+            original_rank: 3,
+        },
+    ];
+    let id_selected = select_query_adaptive_mmr_urls(id_query, id_candidates, &cfg);
+    assert_eq!(
+        id_selected[0].url, "https://datatracker.ietf.org/doc/html/rfc9114",
+        "short identifier query should promote exact BM25F match via higher alpha"
+    );
+}
+
+#[test]
+fn mmr_diversity_suppresses_syndicated_mirrors_and_respects_host_cap() {
+    use super::fusion::{select_query_adaptive_mmr_urls, FusionMmrConfig};
+
+    let query = "RustScrapling HTTP3 benchmark";
+    let candidates = vec![
+        AuthorityUrlInput {
+            url: "https://docs.example.org/rustscrapling-http3".into(),
+            title: "RustScrapling HTTP3 Benchmark Results 2026".into(),
+            snippet:
+                "RustScrapling achieves 95% yield with adaptive HTTP3 transport and zero bot walls."
+                    .into(),
+            original_rank: 0,
+        },
+        // Near-identical syndicated mirror on another domain
+        AuthorityUrlInput {
+            url: "https://syndicated-1.example.net/reprint-1".into(),
+            title: "RustScrapling HTTP3 Benchmark Results 2026".into(),
+            snippet:
+                "RustScrapling achieves 95% yield with adaptive HTTP3 transport and zero bot walls."
+                    .into(),
+            original_rank: 1,
+        },
+        // Another near-identical syndicated mirror
+        AuthorityUrlInput {
+            url: "https://syndicated-2.example.net/reprint-2".into(),
+            title: "RustScrapling HTTP3 Benchmark Results 2026".into(),
+            snippet:
+                "RustScrapling achieves 95% yield with adaptive HTTP3 transport and zero bot walls."
+                    .into(),
+            original_rank: 2,
+        },
+        // Distinct complementary angle (architecture / memory)
+        AuthorityUrlInput {
+            url: "https://engineering.example.io/arena-dom-memory".into(),
+            title: "Zero-Copy Arena DOM and Cold Start Latency Analysis".into(),
+            snippet:
+                "RustScrapling benchmark analysis of 3.76ms cold start and slab scheduler memory."
+                    .into(),
+            original_rank: 3,
+        },
+        // Second URL from docs.example.org (within max_per_host = 1 should be deferred)
+        AuthorityUrlInput {
+            url: "https://docs.example.org/rustscrapling-cli-guide".into(),
+            title: "RustScrapling CLI Reference Manual".into(),
+            snippet: "Command line flags for research, spider, and browser fallback.".into(),
+            original_rank: 4,
+        },
+    ];
+
+    let cfg = FusionMmrConfig {
+        limit: 2,
+        max_per_host: 1,
+        mmr_lambda: 0.70,
+        ..FusionMmrConfig::default()
+    };
+    let selected = select_query_adaptive_mmr_urls(query, candidates, &cfg);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(
+        selected[0].url,
+        "https://docs.example.org/rustscrapling-http3"
+    );
+    assert_eq!(
+        selected[1].url, "https://engineering.example.io/arena-dom-memory",
+        "MMR should prefer distinct complementary evidence over syndicated mirrors"
+    );
+}
+
+#[test]
+fn conflict_detector_flags_en_numeric_percent_currency_and_year_conflicts() {
+    use super::conflict::{
+        detect_numeric_conflicts, format_conflicts_markdown, ConflictDetectorConfig,
+        ConflictSourceInput, FactUnit,
+    };
+
+    let sources = vec![
+        ConflictSourceInput {
+            url: "https://source-a.example.org/report",
+            title: Some("AlphaGrid Battery Report"),
+            text: "AlphaGrid battery efficiency reached 42% in lab tests. \
+                   AlphaGrid commercial deployment began in 2023. \
+                   AlphaGrid funding totaled $1.2 billion across three rounds.",
+        },
+        ConflictSourceInput {
+            url: "https://source-b.example.com/analysis",
+            title: Some("AlphaGrid Independent Audit"),
+            text: "AlphaGrid battery efficiency reached 28% in independent field tests. \
+                   AlphaGrid commercial deployment began in 2025. \
+                   AlphaGrid funding totaled $1.9 billion according to filings.",
+        },
+    ];
+
+    let conflicts = detect_numeric_conflicts(&sources, &ConflictDetectorConfig::default());
+    assert!(
+        conflicts.iter().any(|c| c.unit == FactUnit::Percent),
+        "expected percent conflict, got {conflicts:?}"
+    );
+    assert!(
+        conflicts.iter().any(|c| c.unit == FactUnit::Year),
+        "expected year conflict, got {conflicts:?}"
+    );
+    assert!(
+        conflicts.iter().any(|c| c.unit == FactUnit::CurrencyUsd),
+        "expected USD conflict, got {conflicts:?}"
+    );
+
+    let md = format_conflicts_markdown(&conflicts).expect("markdown conflict block");
+    assert!(md.contains("[CONFLICT]"));
+    assert!(md.contains("source-a.example.org"));
+    assert!(md.contains("source-b.example.com"));
+}
+
+#[test]
+fn conflict_detector_flags_jp_numeric_unit_and_year_conflicts() {
+    use super::conflict::{
+        detect_numeric_conflicts, ConflictDetectorConfig, ConflictSourceInput, FactUnit,
+    };
+
+    let sources = vec![
+        ConflictSourceInput {
+            url: "https://jp-news-a.example.jp/article1",
+            title: Some("新型電池プロジェクト発表"),
+            text: "新型電池プロジェクトの総投資額は300億円と発表された。新型電池プロジェクトの量産開始は2026年を予定している。",
+        },
+        ConflictSourceInput {
+            url: "https://jp-news-b.example.jp/article2",
+            title: Some("新型電池プロジェクト解説"),
+            text: "新型電池プロジェクトの総投資額は480億円にのぼる見込みだ。新型電池プロジェクトの量産開始は2028年に延期された。",
+        },
+    ];
+
+    let conflicts = detect_numeric_conflicts(&sources, &ConflictDetectorConfig::default());
+    assert!(
+        conflicts.iter().any(|c| c.unit == FactUnit::CurrencyJpy),
+        "expected JPY conflict, got {conflicts:?}"
+    );
+    assert!(
+        conflicts.iter().any(|c| c.unit == FactUnit::Year),
+        "expected JP year conflict, got {conflicts:?}"
+    );
+}
+
+#[test]
+fn conflict_detector_ignores_within_tolerance_and_unrelated_anchors() {
+    use super::conflict::{detect_numeric_conflicts, ConflictDetectorConfig, ConflictSourceInput};
+
+    let sources = vec![
+        ConflictSourceInput {
+            url: "https://a.example.com/1",
+            title: Some("Project Orion"),
+            text: "Project Orion throughput averaged 100 ms under load. Apples cost $3 USD.",
+        },
+        ConflictSourceInput {
+            url: "https://b.example.com/2",
+            title: Some("Project Orion"),
+            // 104ms vs 100ms is 3.8% (< 10% tolerance); unrelated anchor "Oranges"
+            text: "Project Orion throughput averaged 104 ms under load. Oranges cost $9 USD.",
+        },
+    ];
+
+    let conflicts = detect_numeric_conflicts(&sources, &ConflictDetectorConfig::default());
+    assert!(
+        conflicts.is_empty(),
+        "within-tolerance or unrelated-anchor numbers should not trigger conflicts: {conflicts:?}"
+    );
+}

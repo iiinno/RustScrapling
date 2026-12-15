@@ -547,6 +547,7 @@ pub struct AuthorityUrlInput {
 }
 
 /// Configuration for [`select_authority_diverse_urls`].
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AuthorityRankConfig {
     pub limit: usize,
@@ -592,7 +593,7 @@ fn host_matches_any(bare: &str, domains: &[&str]) -> bool {
     })
 }
 
-fn is_seo_farm_host(bare: &str) -> bool {
+pub(crate) fn is_seo_farm_host(bare: &str) -> bool {
     const FARMS: &[&str] = &[
         "pinterest.com",
         "quora.com",
@@ -654,7 +655,7 @@ pub(crate) fn is_mirror_or_aggregator_host(bare: &str) -> bool {
 
 /// Additional authority bonus for canonical primary-source domains (academic
 /// publishers/preprint archives, official documentation/specs, and code repos).
-fn canonical_authority_boost(bare: &str) -> (f64, Option<&'static str>) {
+pub(crate) fn canonical_authority_boost(bare: &str) -> (f64, Option<&'static str>) {
     const CANONICAL_ACADEMIC: &[&str] = &[
         "arxiv.org",
         "doi.org",
@@ -838,7 +839,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     false
 }
 
-fn looks_like_seo_listicle_title(title: &str) -> bool {
+pub(crate) fn looks_like_seo_listicle_title(title: &str) -> bool {
     const EN: &[&str] = &[
         "top 5 ",
         "top 10 ",
@@ -891,6 +892,7 @@ fn fnv1a_push_char(mut hash: u64, ch: char) -> u64 {
     hash
 }
 
+#[allow(dead_code)]
 fn title_or_slug_token_hashes(url: &str, title: &str) -> Vec<u64> {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     let source = if title.trim().len() >= 12 {
@@ -994,6 +996,7 @@ pub(crate) fn token_hash_jaccard(a: &[u64], b: &[u64]) -> f64 {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn primary_tier_index(tier: PrimarySourceTier) -> usize {
     match tier {
@@ -1009,6 +1012,7 @@ fn primary_tier_index(tier: PrimarySourceTier) -> usize {
 /// Rank and select URLs using Primary-Source Authority weighting, SEO duplicate /
 /// content-farm penalties, and `grove-insight` greedy multi-domain & multi-tier
 /// diversity selection.
+#[allow(dead_code)]
 pub fn select_authority_diverse_urls(
     candidates: Vec<AuthorityUrlInput>,
     config: &AuthorityRankConfig,

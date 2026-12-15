@@ -2347,3 +2347,181 @@ fn bench_loop4_08_citation_extraction_300kb_html() {
     );
     assert!(last_total > 500);
 }
+
+#[test]
+fn adaptive_stopping_triggers_after_two_consecutive_saturated_steps() {
+    let mut tracker = AdaptiveStoppingTracker::new(AdaptiveStoppingConfig {
+        query_terms: vec!["rust".into(), "async".into(), "tokio".into()],
+        critical_terms: Vec::new(),
+        coverage_threshold: 0.80,
+        min_marginal_novelty: 0.15,
+        consecutive_saturated_steps: 2,
+        min_docs: 2,
+    });
+
+    let doc1 = "Rust async runtime benchmarks with Tokio work-stealing scheduler and epoll IO. \
+                Detailed throughput measurements across 64 worker threads and zero-copy buffers.";
+    let d1 = tracker.observe_document(doc1);
+    assert!((d1.coverage - 1.0).abs() < 1e-9);
+    assert!(d1.gap_items.is_empty());
+    assert!(!d1.should_stop, "must not stop on first doc");
+
+    // Near-duplicate mirror #1: low marginal novelty -> consecutive_saturated = 1
+    let doc2 = "Rust async runtime benchmarks with Tokio work-stealing scheduler and epoll IO. \
+                Detailed throughput measurements across 64 worker threads and zero-copy buffers!";
+    let d2 = tracker.observe_document(doc2);
+    assert!(d2.marginal_novelty < 0.15);
+    assert_eq!(d2.consecutive_saturated, 1);
+    assert!(!d2.should_stop, "requires 2 consecutive saturated steps");
+
+    // Near-duplicate mirror #2: low marginal novelty -> consecutive_saturated = 2 -> stop!
+    let doc3 = "Rust async runtime benchmarks with Tokio work-stealing scheduler and epoll IO. \
+                Detailed throughput measurements across 64 worker threads and zero-copy buffers.";
+    let d3 = tracker.observe_document(doc3);
+    assert!(d3.marginal_novelty < 0.15);
+    assert_eq!(d3.consecutive_saturated, 2);
+    assert!(
+        d3.should_stop,
+        "should stop after 2 consecutive saturated steps"
+    );
+    assert!(tracker.should_stop());
+}
+
+#[test]
+fn adaptive_stopping_blocks_premature_stop_while_critical_gap_items_uncovered() {
+    // 5 terms total: 4 covered => coverage = 0.80 (>= threshold),
+    // but critical term "benchmark" is still missing!
+    let mut tracker = AdaptiveStoppingTracker::new(AdaptiveStoppingConfig {
+        query_terms: vec![
+            "rust".into(),
+            "http3".into(),
+            "quic".into(),
+            "tls".into(),
+            "benchmark".into(),
+        ],
+        critical_terms: vec!["benchmark".into()],
+        coverage_threshold: 0.80,
+        min_marginal_novelty: 0.15,
+        consecutive_saturated_steps: 2,
+        min_docs: 2,
+    });
+
+    let base_no_bench = "Rust HTTP3 and QUIC transport with modern TLS 1.3 handshake optimization \
+                         and multiplexed stream flow control for web scraping workloads.";
+    let d1 = tracker.observe_document(base_no_bench);
+    assert!((d1.coverage - 0.80).abs() < 1e-9);
+    assert_eq!(d1.critical_gap_items, vec!["benchmark"]);
+    assert!(!d1.should_stop);
+
+    // Even after 3 identical redundant docs, critical gap prevents premature stopping.
+    for _ in 0..3 {
+        let d = tracker.observe_document(base_no_bench);
+        assert!(
+            !d.should_stop,
+            "must NOT stop while critical gap_items remain uncovered"
+        );
+        assert_eq!(d.critical_gap_items, vec!["benchmark"]);
+        assert_eq!(d.consecutive_saturated, 0);
+    }
+
+    // Once a document covers "benchmark", critical gap clears.
+    let with_bench = "Comprehensive benchmark evaluation of Rust HTTP3 QUIC TLS throughput: \
+                      p50 latency 12ms and p99 latency 48ms across 10k concurrent connections.";
+    let d_cov = tracker.observe_document(with_bench);
+    assert!((d_cov.coverage - 1.0).abs() < 1e-9);
+    assert!(d_cov.critical_gap_items.is_empty());
+    assert!(
+        !d_cov.should_stop,
+        "newly covered doc resets saturation streak"
+    );
+
+    // Two subsequent redundant docs now allow stopping cleanly.
+    let _ = tracker.observe_document(with_bench);
+    let d_stop = tracker.observe_document(with_bench);
+    assert!(d_stop.should_stop);
+}
+
+#[test]
+fn adaptive_stopping_handles_cjk_query_and_resets_on_novel_doc() {
+    let mut tracker = AdaptiveStoppingTracker::from_query("量子コンピュータ 誤り訂正 2026");
+    let d1 = tracker.observe_document(
+        "2026年の量子コンピュータ研究では表面符号による誤り訂正が大幅に前進し論理量子ビットの安定性が向上した。",
+    );
+    assert!((d1.coverage - 1.0).abs() < 1e-9, "coverage={}", d1.coverage);
+    assert!(d1.gap_items.is_empty());
+
+    // 1 redundant doc -> consecutive_saturated = 1
+    let d2 = tracker.observe_document(
+        "2026年の量子コンピュータ研究では表面符号による誤り訂正が大幅に前進し論理量子ビットの安定性が向上した。",
+    );
+    assert_eq!(d2.consecutive_saturated, 1);
+    assert!(!d2.should_stop);
+
+    // 1 genuinely novel doc -> resets consecutive_saturated back to 0!
+    let d3 = tracker.observe_document(
+        "Superconducting transmon cryostats operating at 15 millikelvin face wiring thermal load \
+         bottlenecks that photonic interconnects and cryo-CMOS controllers aim to alleviate.",
+    );
+    assert!(
+        d3.marginal_novelty >= 0.15,
+        "novel doc should have high Hamming novelty: {}",
+        d3.marginal_novelty
+    );
+    assert_eq!(d3.consecutive_saturated, 0);
+    assert!(!d3.should_stop);
+}
+
+#[tokio::test]
+async fn spider_crawl_stops_early_when_adaptive_stopping_saturates() {
+    struct SaturatedMockFetcher;
+    impl Fetcher for SaturatedMockFetcher {
+        fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+            Box::pin(async move {
+                // Every page carries identical body content covering all query terms,
+                // so after 3 sequential fetches (1 initial + 2 consecutive saturated),
+                // adaptive stopping halts the 10-URL crawl early.
+                let body = "<html><body><article><h1>RustScrapling Adaptive Stopping</h1>\
+                    <p>RustScrapling adaptive stopping tracks query coverage and 64-bit SimHash \
+                    saturation across crawled pages to prevent wasted hops on syndicated mirrors.</p>\
+                    </article></body></html>"
+                    .to_owned();
+                Ok(FetchPage {
+                    status: 200,
+                    url: url.to_owned(),
+                    content_type: "text/html".to_owned(),
+                    body,
+                    headers: BTreeMap::new(),
+                })
+            })
+        }
+    }
+
+    let start_urls: Vec<String> = (0..10)
+        .map(|i| format!("https://example.com/page-{i}"))
+        .collect();
+    let spec = CrawlSpec {
+        start_urls,
+        allowed_domains: vec!["example.com".to_owned()],
+        max_pages: 10,
+        max_depth: 0,
+        concurrency: 1,
+        adaptive_stopping: Some(AdaptiveStoppingConfig::from_query(
+            "RustScrapling adaptive stopping",
+        )),
+        ..CrawlSpec::default()
+    };
+
+    let mut visited = 0usize;
+    let summary = crawl(&spec, Arc::new(SaturatedMockFetcher), |_item| {
+        visited += 1;
+        Ok(())
+    })
+    .await
+    .expect("crawl succeeds");
+
+    assert_eq!(
+        visited, 3,
+        "should stop early after 1 initial + 2 saturated docs"
+    );
+    assert_eq!(summary.successful, 3);
+}
