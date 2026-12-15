@@ -500,6 +500,269 @@ impl ConditionalValidatorStore {
     }
 }
 
+/// Binary opt-in / opt-out preference declared by Cloudflare `Content-Signal`
+/// or IETF AIPREF `Content-Usage`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalPreference {
+    Allow,
+    Disallow,
+}
+
+impl SignalPreference {
+    /// Combine two preferences conservatively: an explicit `Disallow` takes
+    /// precedence over `Allow`.
+    #[inline]
+    fn merge_opt(dst: &mut Option<Self>, src: Option<Self>) {
+        match (*dst, src) {
+            (_, None) => {}
+            (Some(Self::Disallow), _) | (_, Some(Self::Disallow)) => {
+                *dst = Some(Self::Disallow);
+            }
+            (None, Some(Self::Allow)) | (Some(Self::Allow), Some(Self::Allow)) => {
+                *dst = Some(Self::Allow);
+            }
+        }
+    }
+}
+
+/// Structured, zero-allocation representation of Cloudflare `Content-Signal`
+/// (`ai-train`, `search`, `ai-input`) and IETF AIPREF `Content-Usage`
+/// (`train-ai`, `train-genai`, `search`, `bots`, `ai-input`/`infer`) directives.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ContentSignals {
+    /// `Content-Signal: ai-train=yes|no` or `Content-Usage: train-ai=y|n`.
+    pub ai_train: Option<SignalPreference>,
+    /// `Content-Signal: search=yes|no` or `Content-Usage: search=y|n`.
+    pub search: Option<SignalPreference>,
+    /// `Content-Signal: ai-input=yes|no` or `Content-Usage: ai-input=y|n` / `infer=y|n`.
+    pub ai_input: Option<SignalPreference>,
+    /// IETF AIPREF `Content-Usage: train-genai=y|n`.
+    pub train_genai: Option<SignalPreference>,
+    /// IETF AIPREF `Content-Usage: bots=y|n`.
+    pub bots: Option<SignalPreference>,
+}
+
+impl ContentSignals {
+    /// Returns `true` when no directive was declared.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ai_train.is_none()
+            && self.search.is_none()
+            && self.ai_input.is_none()
+            && self.train_genai.is_none()
+            && self.bots.is_none()
+    }
+
+    /// Merge `other` into `self` (explicit `Disallow` takes precedence).
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        SignalPreference::merge_opt(&mut self.ai_train, other.ai_train);
+        SignalPreference::merge_opt(&mut self.search, other.search);
+        SignalPreference::merge_opt(&mut self.ai_input, other.ai_input);
+        SignalPreference::merge_opt(&mut self.train_genai, other.train_genai);
+        SignalPreference::merge_opt(&mut self.bots, other.bots);
+    }
+
+    /// Whether grounding / RAG / inference input (`ai-input`) is permitted
+    /// (defaults to `true` unless explicitly disallowed).
+    #[inline]
+    pub fn allows_ai_input(&self) -> bool {
+        self.ai_input != Some(SignalPreference::Disallow)
+    }
+
+    /// Whether model training (`ai-train` / `train-ai` / `train-genai`) is
+    /// permitted (defaults to `true` unless explicitly disallowed).
+    #[inline]
+    pub fn allows_ai_train(&self) -> bool {
+        self.ai_train != Some(SignalPreference::Disallow)
+            && self.train_genai != Some(SignalPreference::Disallow)
+    }
+
+    /// Whether search indexing (`search`) is permitted (defaults to `true`
+    /// unless explicitly disallowed).
+    #[inline]
+    pub fn allows_search(&self) -> bool {
+        self.search != Some(SignalPreference::Disallow)
+    }
+}
+
+#[inline]
+fn parse_signal_bool(raw: &str) -> Option<SignalPreference> {
+    let token = raw
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('"');
+    if token.eq_ignore_ascii_case("yes") || token.eq_ignore_ascii_case("y") {
+        Some(SignalPreference::Allow)
+    } else if token.eq_ignore_ascii_case("no") || token.eq_ignore_ascii_case("n") {
+        Some(SignalPreference::Disallow)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation parser for Cloudflare `Content-Signal` header / `robots.txt`
+/// value (e.g. `"ai-train=no, search=yes, ai-input=yes"`).
+pub fn parse_content_signal_value(raw: &str) -> ContentSignals {
+    let mut out = ContentSignals::default();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        let Some((key_raw, val_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let Some(pref) = parse_signal_bool(val_raw) else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("ai-train") {
+            SignalPreference::merge_opt(&mut out.ai_train, Some(pref));
+        } else if key.eq_ignore_ascii_case("search") {
+            SignalPreference::merge_opt(&mut out.search, Some(pref));
+        } else if key.eq_ignore_ascii_case("ai-input") {
+            SignalPreference::merge_opt(&mut out.ai_input, Some(pref));
+        }
+    }
+    out
+}
+
+/// Zero-allocation parser for IETF AIPREF `Content-Usage` header / `robots.txt`
+/// value (e.g. `"bots=y, train-ai=n, train-genai=n, search=y"`).
+pub fn parse_content_usage_value(raw: &str) -> ContentSignals {
+    let mut out = ContentSignals::default();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        let Some((key_raw, val_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let Some(pref) = parse_signal_bool(val_raw) else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("train-ai") || key.eq_ignore_ascii_case("ai-train") {
+            SignalPreference::merge_opt(&mut out.ai_train, Some(pref));
+        } else if key.eq_ignore_ascii_case("train-genai") {
+            SignalPreference::merge_opt(&mut out.train_genai, Some(pref));
+        } else if key.eq_ignore_ascii_case("search") {
+            SignalPreference::merge_opt(&mut out.search, Some(pref));
+        } else if key.eq_ignore_ascii_case("ai-input") || key.eq_ignore_ascii_case("infer") {
+            SignalPreference::merge_opt(&mut out.ai_input, Some(pref));
+        } else if key.eq_ignore_ascii_case("bots") {
+            SignalPreference::merge_opt(&mut out.bots, Some(pref));
+        }
+    }
+    out
+}
+
+/// Zero-allocation parser extracting and merging Cloudflare `Content-Signal`
+/// and IETF AIPREF `Content-Usage` directives from HTTP response headers.
+pub fn parse_content_signals_from_headers(headers: &[(String, String)]) -> ContentSignals {
+    let mut combined = ContentSignals::default();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-signal") {
+            combined.merge(parse_content_signal_value(value));
+        } else if name.eq_ignore_ascii_case("content-usage") {
+            combined.merge(parse_content_usage_value(value));
+        }
+    }
+    combined
+}
+
+/// Zero-allocation parser extracting `Content-Signal:` and `Content-Usage:`
+/// directives from a `robots.txt` document for `user_agent`.
+///
+/// Honors `User-agent:` group scoping: specific matching `User-agent` groups
+/// take precedence over wildcard `*` groups when both declare signals, while
+/// top-level (pre-group) declarations always apply.
+pub fn parse_content_signals_from_robots_txt(robots_txt: &str, user_agent: &str) -> ContentSignals {
+    let ua_query = user_agent.trim();
+    let mut global_signals = ContentSignals::default();
+    let mut wildcard_signals = ContentSignals::default();
+    let mut specific_signals = ContentSignals::default();
+
+    let mut in_group = false;
+    let mut seen_rule_in_group = false;
+    let mut group_matches_specific = false;
+    let mut group_matches_wildcard = false;
+
+    for raw_line in robots_txt.lines() {
+        let line = raw_line
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((field_raw, value_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let field = field_raw.trim();
+        let value = value_raw.trim();
+
+        if field.eq_ignore_ascii_case("user-agent") {
+            if !in_group || seen_rule_in_group {
+                in_group = true;
+                seen_rule_in_group = false;
+                group_matches_specific = false;
+                group_matches_wildcard = false;
+            }
+            if value == "*" {
+                group_matches_wildcard = true;
+            } else if !ua_query.is_empty()
+                && !value.is_empty()
+                && ua_matches_robots_token(ua_query, value)
+            {
+                group_matches_specific = true;
+            }
+            continue;
+        }
+
+        if in_group {
+            seen_rule_in_group = true;
+        }
+
+        let parsed = if field.eq_ignore_ascii_case("content-signal") {
+            parse_content_signal_value(value)
+        } else if field.eq_ignore_ascii_case("content-usage") {
+            parse_content_usage_value(value)
+        } else {
+            continue;
+        };
+
+        if !in_group {
+            global_signals.merge(parsed);
+        } else {
+            if group_matches_specific {
+                specific_signals.merge(parsed);
+            }
+            if group_matches_wildcard {
+                wildcard_signals.merge(parsed);
+            }
+        }
+    }
+
+    let mut out = global_signals;
+    if !specific_signals.is_empty() {
+        out.merge(specific_signals);
+    } else {
+        out.merge(wildcard_signals);
+    }
+    out
+}
+
+#[inline]
+fn ua_matches_robots_token(user_agent: &str, token: &str) -> bool {
+    let ua = user_agent.as_bytes();
+    let tok = token.as_bytes();
+    if tok.len() > ua.len() {
+        return false;
+    }
+    ua.windows(tok.len()).any(|w| w.eq_ignore_ascii_case(tok))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +867,59 @@ mod tests {
             headers.get("Accept-Encoding").map(String::as_str),
             Some(CONFORMANT_ACCEPT_ENCODING)
         );
+    }
+
+    #[test]
+    fn parses_cloudflare_content_signal_and_aipref_content_usage_headers() {
+        let cf = parse_content_signal_value("ai-train=no, search=yes, ai-input=yes");
+        assert_eq!(cf.ai_train, Some(SignalPreference::Disallow));
+        assert_eq!(cf.search, Some(SignalPreference::Allow));
+        assert_eq!(cf.ai_input, Some(SignalPreference::Allow));
+        assert!(!cf.allows_ai_train());
+        assert!(cf.allows_search());
+        assert!(cf.allows_ai_input());
+
+        let aipref = parse_content_usage_value("bots=y, train-ai=n;p=1, search=y");
+        assert_eq!(aipref.bots, Some(SignalPreference::Allow));
+        assert_eq!(aipref.ai_train, Some(SignalPreference::Disallow));
+        assert_eq!(aipref.search, Some(SignalPreference::Allow));
+        assert!(!aipref.allows_ai_train());
+        assert!(aipref.allows_search());
+        assert!(aipref.allows_ai_input());
+
+        let headers = vec![
+            (
+                "Content-Signal".to_owned(),
+                "search=yes, ai-input=no".to_owned(),
+            ),
+            ("Content-Usage".to_owned(), "train-ai=n, bots=y".to_owned()),
+        ];
+        let combined = parse_content_signals_from_headers(&headers);
+        assert!(combined.allows_search());
+        assert!(!combined.allows_ai_input());
+        assert!(!combined.allows_ai_train());
+        assert_eq!(combined.bots, Some(SignalPreference::Allow));
+    }
+
+    #[test]
+    fn parses_content_signals_from_robots_txt_with_user_agent_scoping() {
+        let robots = r#"
+# Site-wide crawler policy
+User-agent: *
+Content-Signal: ai-train=no, search=yes, ai-input=no
+Content-Usage: train-ai=n
+
+User-agent: RustScrapling
+Content-Signal: ai-train=no, search=yes, ai-input=yes
+"#;
+        let specific = parse_content_signals_from_robots_txt(robots, "RustScrapling/1.0");
+        assert!(!specific.allows_ai_train());
+        assert!(specific.allows_search());
+        assert!(specific.allows_ai_input());
+
+        let fallback = parse_content_signals_from_robots_txt(robots, "OtherBot/2.0");
+        assert!(!fallback.allows_ai_train());
+        assert!(fallback.allows_search());
+        assert!(!fallback.allows_ai_input());
     }
 }

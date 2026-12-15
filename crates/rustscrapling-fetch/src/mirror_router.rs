@@ -33,6 +33,14 @@ use crate::{FetchResponse, FetchTier};
 /// Environment variable pointing to a TOML mirror router configuration file.
 pub const MIRROR_CONFIG_ENV: &str = "RUSTSCRAPLING_MIRROR_CONFIG";
 
+/// Environment variable overriding the `mailto` address sent to Crossref Polite
+/// Pool and Wikimedia compliant User-Agent headers.
+pub const POLITE_MAILTO_ENV: &str = "RUSTSCRAPLING_POLITE_MAILTO";
+
+/// Default non-PII contact address used for Crossref Polite Pool and Wikimedia
+/// User-Agent headers when [`POLITE_MAILTO_ENV`] is unset.
+pub const DEFAULT_POLITE_MAILTO: &str = "polite@rustscrapling.dev";
+
 const DEFAULT_MAX_CONCURRENT: usize = 2;
 const DEFAULT_COOLDOWN_SECS: u64 = 120;
 const DEFAULT_FAILURE_THRESHOLD: u32 = 2;
@@ -51,6 +59,9 @@ pub enum MirrorFormat {
     HnFirebaseJson,
     ArxivAtom,
     GithubJson,
+    CrossrefJson,
+    OpenAlexJson,
+    WikipediaRestJson,
     AtomRss,
     Html,
     RawText,
@@ -68,6 +79,9 @@ impl MirrorFormat {
             Self::HnFirebaseJson => "hn_firebase_json",
             Self::ArxivAtom => "arxiv_atom",
             Self::GithubJson => "github_json",
+            Self::CrossrefJson => "crossref_json",
+            Self::OpenAlexJson => "openalex_json",
+            Self::WikipediaRestJson => "wikipedia_rest_json",
             Self::AtomRss => "atom_rss",
             Self::Html => "html",
             Self::RawText => "raw_text",
@@ -84,6 +98,9 @@ impl MirrorFormat {
             | Self::HnAlgoliaJson
             | Self::HnFirebaseJson
             | Self::GithubJson
+            | Self::CrossrefJson
+            | Self::OpenAlexJson
+            | Self::WikipediaRestJson
             | Self::Json => "application/json",
             Self::ArxivAtom | Self::AtomRss => {
                 "application/atom+xml, application/rss+xml, application/xml, text/xml"
@@ -749,7 +766,7 @@ pub fn builtin_mirror_rules() -> Vec<MirrorRule> {
             format: MirrorFormat::ArxivAtom,
             priority: 10,
             enabled: true,
-            max_concurrent: Some(2),
+            max_concurrent: Some(1),
             match_hosts: Vec::new(),
             match_path_regex: None,
             match_kind: None,
@@ -768,14 +785,81 @@ pub fn builtin_mirror_rules() -> Vec<MirrorRule> {
             match_kind: None,
             headers: BTreeMap::new(),
         },
-        // --- GitHub ---
+        // --- DOI (Tier 0.5: Crossref Polite Pool + OpenAlex free tier fallback) ---
+        MirrorRule {
+            id: "crossref_doi".to_owned(),
+            platform: "doi".to_owned(),
+            template: "https://api.crossref.org/works/{doi}?mailto={polite_mailto}".to_owned(),
+            format: MirrorFormat::CrossrefJson,
+            priority: 10,
+            enabled: true,
+            max_concurrent: Some(2),
+            match_hosts: Vec::new(),
+            match_path_regex: None,
+            match_kind: None,
+            headers: BTreeMap::from([(
+                "User-Agent".to_owned(),
+                rustscrapling_http::WIKIPEDIA_COMPLIANT_USER_AGENT.to_owned(),
+            )]),
+        },
+        MirrorRule {
+            id: "openalex_doi".to_owned(),
+            platform: "doi".to_owned(),
+            template: "https://api.openalex.org/works/https://doi.org/{doi}".to_owned(),
+            format: MirrorFormat::OpenAlexJson,
+            priority: 20,
+            enabled: true,
+            max_concurrent: Some(2),
+            match_hosts: Vec::new(),
+            match_path_regex: None,
+            match_kind: None,
+            headers: BTreeMap::new(),
+        },
+        // --- Wikipedia (Tier 0.5: MediaWiki REST API, avoiding deprecated api.wikimedia.org) ---
+        MirrorRule {
+            id: "wikipedia_rest".to_owned(),
+            platform: "wikipedia".to_owned(),
+            template: "https://{lang}.wikipedia.org/w/rest.php/v1/page/{title}".to_owned(),
+            format: MirrorFormat::WikipediaRestJson,
+            priority: 10,
+            enabled: true,
+            max_concurrent: Some(1),
+            match_hosts: Vec::new(),
+            match_path_regex: None,
+            match_kind: None,
+            headers: BTreeMap::from([(
+                "User-Agent".to_owned(),
+                rustscrapling_http::WIKIPEDIA_COMPLIANT_USER_AGENT.to_owned(),
+            )]),
+        },
+        // --- GitHub (Tier 0.5: REST Raw API primary + raw.githubusercontent.com fallback) ---
         MirrorRule {
             id: "github_raw".to_owned(),
+            platform: "github".to_owned(),
+            template: "https://api.github.com/repos/{owner}/{repo}/contents/{file_path}?ref={ref}"
+                .to_owned(),
+            format: MirrorFormat::RawText,
+            priority: 10,
+            enabled: true,
+            max_concurrent: Some(2),
+            match_hosts: Vec::new(),
+            match_path_regex: None,
+            match_kind: Some("blob".to_owned()),
+            headers: BTreeMap::from([
+                (
+                    "Accept".to_owned(),
+                    "application/vnd.github.raw+json".to_owned(),
+                ),
+                ("X-GitHub-Api-Version".to_owned(), "2022-11-28".to_owned()),
+            ]),
+        },
+        MirrorRule {
+            id: "github_raw_cdn".to_owned(),
             platform: "github".to_owned(),
             template: "https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{file_path}"
                 .to_owned(),
             format: MirrorFormat::RawText,
-            priority: 10,
+            priority: 20,
             enabled: true,
             max_concurrent: Some(4),
             match_hosts: Vec::new(),
@@ -825,6 +909,41 @@ pub fn builtin_mirror_rules() -> Vec<MirrorRule> {
     ]
 }
 
+/// Return the primary-source API politeness pacing profile (`pacer.rs`) for
+/// `raw_url` if its host matches a known Tier 0.5 API endpoint.
+pub fn api_pacing_profile_for_url(raw_url: &str) -> Option<rustscrapling_http::HostPacerConfig> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?;
+    rustscrapling_http::builtin_api_pacing_profile(host)
+}
+
+fn effective_polite_mailto() -> String {
+    std::env::var(POLITE_MAILTO_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+        .unwrap_or_else(|| DEFAULT_POLITE_MAILTO.to_owned())
+}
+
+fn wikipedia_lang_from_host(host_lower: &str) -> Option<&str> {
+    let prefix = host_lower
+        .strip_suffix(".m.wikipedia.org")
+        .or_else(|| host_lower.strip_suffix(".wikipedia.org"))?;
+    if prefix.is_empty()
+        || prefix.contains('.')
+        || matches!(
+            prefix,
+            "www" | "meta" | "commons" | "upload" | "species" | "donate" | "login"
+        )
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    Some(prefix)
+}
+
 fn host_matches(rule: &MirrorRule, host_lower: &str) -> bool {
     if !rule.match_hosts.is_empty() {
         return rule
@@ -849,6 +968,8 @@ fn host_matches(rule: &MirrorRule, host_lower: &str) -> bool {
         "hn" | "hackernews" => host_lower == "news.ycombinator.com",
         "arxiv" => matches!(host_lower, "arxiv.org" | "www.arxiv.org"),
         "github" => matches!(host_lower, "github.com" | "www.github.com"),
+        "doi" => matches!(host_lower, "doi.org" | "www.doi.org" | "dx.doi.org"),
+        "wikipedia" => wikipedia_lang_from_host(host_lower).is_some(),
         _ => false,
     }
 }
@@ -896,6 +1017,8 @@ fn match_rule(
         "arxiv" => extract_arxiv_vars(path, &mut vars).then_some(vars),
         "github" => extract_github_vars(path, compiled.rule.match_kind.as_deref(), &mut vars)
             .then_some(vars),
+        "doi" => extract_doi_vars(path, &mut vars).then_some(vars),
+        "wikipedia" => extract_wikipedia_vars(host_lower, path, &mut vars).then_some(vars),
         _ => Some(vars),
     }
 }
@@ -1037,6 +1160,48 @@ fn extract_github_vars(
     }
 }
 
+fn extract_doi_vars(path: &str, vars: &mut HashMap<String, String>) -> bool {
+    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
+    // Standard DOI starts with `10.<registrant>/<suffix>`.
+    let Some(after_prefix) = trimmed.strip_prefix("10.") else {
+        return false;
+    };
+    let Some((registrant, suffix)) = after_prefix.split_once('/') else {
+        return false;
+    };
+    if registrant.is_empty()
+        || suffix.is_empty()
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    vars.insert("doi".to_owned(), trimmed.to_owned());
+    vars.insert("doi_encoded".to_owned(), percent_encode_query(trimmed));
+    vars.insert("polite_mailto".to_owned(), effective_polite_mailto());
+    true
+}
+
+fn extract_wikipedia_vars(
+    host_lower: &str,
+    path: &str,
+    vars: &mut HashMap<String, String>,
+) -> bool {
+    let Some(lang) = wikipedia_lang_from_host(host_lower) else {
+        return false;
+    };
+    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
+    let Some(title) = trimmed.strip_prefix("wiki/") else {
+        return false;
+    };
+    if title.is_empty() || title.contains("..") || title.starts_with("Special:") {
+        return false;
+    }
+    vars.insert("lang".to_owned(), lang.to_owned());
+    vars.insert("title".to_owned(), title.to_owned());
+    true
+}
+
 fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -1158,6 +1323,27 @@ pub fn render_mirror_payload(
             let val: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
             Ok((
                 render_github_json_html(&val, original_url)?,
+                "text/html; charset=utf-8",
+            ))
+        }
+        MirrorFormat::CrossrefJson => {
+            let val: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+            Ok((
+                render_crossref_json_html(&val, original_url)?,
+                "text/html; charset=utf-8",
+            ))
+        }
+        MirrorFormat::OpenAlexJson => {
+            let val: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+            Ok((
+                render_openalex_json_html(&val, original_url)?,
+                "text/html; charset=utf-8",
+            ))
+        }
+        MirrorFormat::WikipediaRestJson => {
+            let val: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+            Ok((
+                render_wikipedia_rest_json_html(&val, original_url)?,
                 "text/html; charset=utf-8",
             ))
         }
@@ -1654,6 +1840,219 @@ fn render_github_json_html(val: &Value, original_url: &str) -> Result<Vec<u8>, S
     Err("unrecognized github json payload".to_owned())
 }
 
+fn render_crossref_json_html(val: &Value, original_url: &str) -> Result<Vec<u8>, String> {
+    let msg = val.get("message").unwrap_or(val);
+    let title = msg
+        .pointer("/title/0")
+        .and_then(Value::as_str)
+        .or_else(|| msg.get("title").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim();
+    let doi = msg.get("DOI").and_then(Value::as_str).unwrap_or("").trim();
+    if title.is_empty() && doi.is_empty() {
+        return Err("crossref payload missing title and DOI".to_owned());
+    }
+    let display_title = if title.is_empty() { doi } else { title };
+    let mut authors = Vec::new();
+    if let Some(arr) = msg.get("author").and_then(Value::as_array) {
+        for a in arr.iter().take(20) {
+            let given = a.get("given").and_then(Value::as_str).unwrap_or("").trim();
+            let family = a.get("family").and_then(Value::as_str).unwrap_or("").trim();
+            let name = a.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            if !given.is_empty() && !family.is_empty() {
+                authors.push(format!("{given} {family}"));
+            } else if !family.is_empty() {
+                authors.push(family.to_owned());
+            } else if !name.is_empty() {
+                authors.push(name.to_owned());
+            }
+        }
+    }
+    let venue = msg
+        .pointer("/container-title/0")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let year = msg
+        .pointer("/published-print/date-parts/0/0")
+        .or_else(|| msg.pointer("/published-online/date-parts/0/0"))
+        .or_else(|| msg.pointer("/issued/date-parts/0/0"))
+        .and_then(Value::as_i64);
+    let raw_abstract = msg
+        .get("abstract")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let mut body = format!("<article><h1>{}</h1>", escape_html(display_title));
+    if !authors.is_empty() {
+        body.push_str(&format!(
+            "<p>Authors: {}</p>",
+            escape_html(&authors.join(", "))
+        ));
+    }
+    let mut meta = Vec::new();
+    if !venue.is_empty() {
+        meta.push(format!("Venue: {venue}"));
+    }
+    if let Some(y) = year {
+        meta.push(format!("Year: {y}"));
+    }
+    if !doi.is_empty() {
+        meta.push(format!("DOI: {doi}"));
+    }
+    if !meta.is_empty() {
+        body.push_str(&format!("<p>{}</p>", escape_html(&meta.join(" | "))));
+    }
+    if !raw_abstract.is_empty() {
+        let clean_abs = strip_html_tags(&unescape_xml_entities(raw_abstract));
+        if !clean_abs.is_empty() {
+            body.push_str(&format!(
+                "<h2>Abstract</h2><p>{}</p>",
+                escape_html(&clean_abs)
+            ));
+        }
+    }
+    body.push_str(&format!(
+        "<p><a href=\"{}\">DOI Link</a></p></article>",
+        escape_html(original_url)
+    ));
+    Ok(wrap_html_document(display_title, &body))
+}
+
+fn render_openalex_json_html(val: &Value, original_url: &str) -> Result<Vec<u8>, String> {
+    let title = val
+        .get("display_name")
+        .or_else(|| val.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let doi = val.get("doi").and_then(Value::as_str).unwrap_or("").trim();
+    if title.is_empty() && doi.is_empty() {
+        return Err("openalex payload missing display_name and doi".to_owned());
+    }
+    let display_title = if title.is_empty() { doi } else { title };
+    let mut authors = Vec::new();
+    if let Some(arr) = val.get("authorships").and_then(Value::as_array) {
+        for item in arr.iter().take(20) {
+            if let Some(name) = item
+                .pointer("/author/display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                authors.push(name.to_owned());
+            }
+        }
+    }
+    let year = val.get("publication_year").and_then(Value::as_i64);
+    let venue = val
+        .pointer("/primary_location/source/display_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let cited_by = val.get("cited_by_count").and_then(Value::as_u64);
+
+    let mut body = format!("<article><h1>{}</h1>", escape_html(display_title));
+    if !authors.is_empty() {
+        body.push_str(&format!(
+            "<p>Authors: {}</p>",
+            escape_html(&authors.join(", "))
+        ));
+    }
+    let mut meta = Vec::new();
+    if !venue.is_empty() {
+        meta.push(format!("Venue: {venue}"));
+    }
+    if let Some(y) = year {
+        meta.push(format!("Year: {y}"));
+    }
+    if let Some(c) = cited_by {
+        meta.push(format!("Cited by: {c}"));
+    }
+    if !doi.is_empty() {
+        meta.push(format!("DOI: {doi}"));
+    }
+    if !meta.is_empty() {
+        body.push_str(&format!("<p>{}</p>", escape_html(&meta.join(" | "))));
+    }
+    if let Some(inv) = val
+        .get("abstract_inverted_index")
+        .and_then(Value::as_object)
+    {
+        let mut positioned: Vec<(usize, &str)> = Vec::new();
+        for (word, positions) in inv {
+            if let Some(arr) = positions.as_array() {
+                for p in arr {
+                    if let Some(idx) = p.as_u64() {
+                        positioned.push((idx as usize, word.as_str()));
+                    }
+                }
+            }
+        }
+        if !positioned.is_empty() {
+            positioned.sort_unstable_by_key(|(idx, _)| *idx);
+            let reconstructed = positioned
+                .into_iter()
+                .map(|(_, w)| w)
+                .collect::<Vec<_>>()
+                .join(" ");
+            body.push_str(&format!(
+                "<h2>Abstract</h2><p>{}</p>",
+                escape_html(&reconstructed)
+            ));
+        }
+    }
+    body.push_str(&format!(
+        "<p><a href=\"{}\">OpenAlex / DOI Source</a></p></article>",
+        escape_html(original_url)
+    ));
+    Ok(wrap_html_document(display_title, &body))
+}
+
+fn render_wikipedia_rest_json_html(val: &Value, original_url: &str) -> Result<Vec<u8>, String> {
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let source = val
+        .get("source")
+        .or_else(|| val.get("extract"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let html_field = val
+        .get("html")
+        .or_else(|| val.get("extract_html"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if title.is_empty() && source.is_empty() && html_field.is_empty() {
+        return Err("wikipedia rest payload missing title and content".to_owned());
+    }
+    let display_title = if title.is_empty() { "Wikipedia" } else { title };
+    let updated = val
+        .pointer("/latest/timestamp")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mut body = format!("<article><h1>{}</h1>", escape_html(display_title));
+    if !updated.is_empty() {
+        body.push_str(&format!("<p>Last updated: {}</p>", escape_html(updated)));
+    }
+    if !source.is_empty() {
+        body.push_str(&format!("<p>{}</p>", escape_html(source)));
+    } else if !html_field.is_empty() {
+        body.push_str(&strip_tag_block(html_field, "script"));
+    }
+    body.push_str(&format!(
+        "<p><a href=\"{}\">Wikipedia Article</a></p></article>",
+        escape_html(original_url)
+    ));
+    Ok(wrap_html_document(display_title, &body))
+}
+
 pub(crate) fn render_atom_rss_html(xml: &str, mirror_url: &str) -> Result<Vec<u8>, String> {
     let raw_feed_title = extract_xml_tag(xml, "title").unwrap_or_else(|| "Feed".to_owned());
     let feed_title = normalize_ws(&unescape_xml_entities(strip_cdata(&raw_feed_title)));
@@ -1859,10 +2258,19 @@ mod tests {
 
         let gh_blob = router
             .resolve_candidates("https://github.com/iiinno/RustScrapling/blob/main/README.md");
-        assert_eq!(gh_blob.len(), 1);
+        assert_eq!(gh_blob.len(), 2);
         assert_eq!(gh_blob[0].id, "github_raw");
         assert_eq!(
             gh_blob[0].mirror_url,
+            "https://api.github.com/repos/iiinno/RustScrapling/contents/README.md?ref=main"
+        );
+        assert_eq!(
+            gh_blob[0].headers.get("Accept").map(String::as_str),
+            Some("application/vnd.github.raw+json")
+        );
+        assert_eq!(gh_blob[1].id, "github_raw_cdn");
+        assert_eq!(
+            gh_blob[1].mirror_url,
             "https://raw.githubusercontent.com/iiinno/RustScrapling/main/README.md"
         );
 
@@ -2053,5 +2461,118 @@ enabled = false
                 "for {url}"
             );
         }
+    }
+
+    #[test]
+    fn tier05_routes_doi_and_wikipedia_and_maps_pacing_profiles() {
+        let router = MirrorRouter::default();
+
+        // DOI -> Crossref Polite Pool primary + OpenAlex free tier fallback
+        let doi = router.resolve_candidates("https://doi.org/10.1038/s41586-021-03819-2");
+        assert_eq!(doi.len(), 2);
+        assert_eq!(doi[0].id, "crossref_doi");
+        assert!(doi[0]
+            .mirror_url
+            .starts_with("https://api.crossref.org/works/10.1038/s41586-021-03819-2?mailto="));
+        assert!(doi[0]
+            .headers
+            .get("User-Agent")
+            .is_some_and(|ua| ua.contains("mailto:")));
+        assert_eq!(doi[1].id, "openalex_doi");
+        assert_eq!(
+            doi[1].mirror_url,
+            "https://api.openalex.org/works/https://doi.org/10.1038/s41586-021-03819-2"
+        );
+
+        // Wikipedia -> MediaWiki REST API (never deprecated api.wikimedia.org)
+        let wiki =
+            router.resolve_candidates("https://en.wikipedia.org/wiki/Rust_(programming_language)");
+        assert_eq!(wiki.len(), 1);
+        assert_eq!(wiki[0].id, "wikipedia_rest");
+        assert_eq!(
+            wiki[0].mirror_url,
+            "https://en.wikipedia.org/w/rest.php/v1/page/Rust_(programming_language)"
+        );
+        assert!(!wiki[0].mirror_url.contains("api.wikimedia.org"));
+        assert!(wiki[0]
+            .headers
+            .get("User-Agent")
+            .is_some_and(|ua| ua.contains("RustScrapling")));
+
+        // Mobile Wikipedia host maps cleanly to canonical lang REST endpoint.
+        let wiki_m = router.resolve_candidates("https://ja.m.wikipedia.org/wiki/Rust");
+        assert_eq!(wiki_m.len(), 1);
+        assert_eq!(
+            wiki_m[0].mirror_url,
+            "https://ja.wikipedia.org/w/rest.php/v1/page/Rust"
+        );
+
+        // Pacing profiles match Tier 0.5 endpoints.
+        assert_eq!(
+            api_pacing_profile_for_url(&doi[0].mirror_url)
+                .unwrap()
+                .base_interval,
+            rustscrapling_http::CROSSREF_POLITE_INTERVAL
+        );
+        assert_eq!(
+            api_pacing_profile_for_url(&doi[1].mirror_url)
+                .unwrap()
+                .base_interval,
+            rustscrapling_http::OPENALEX_FREE_INTERVAL
+        );
+        assert_eq!(
+            api_pacing_profile_for_url(&wiki[0].mirror_url)
+                .unwrap()
+                .base_interval,
+            rustscrapling_http::WIKIPEDIA_API_INTERVAL
+        );
+        assert_eq!(
+            api_pacing_profile_for_url("https://export.arxiv.org/api/query?id_list=2401.00001")
+                .unwrap()
+                .base_interval,
+            rustscrapling_http::ARXIV_API_INTERVAL
+        );
+    }
+
+    #[test]
+    fn renders_crossref_openalex_and_wikipedia_rest_payloads() {
+        let cr = br#"{"message":{"DOI":"10.1038/test","title":["AlphaFold Protein Structure"],"author":[{"given":"John","family":"Jumper"}],"container-title":["Nature"],"published-print":{"date-parts":[[2021]]},"abstract":"<jats:p>Accurate protein folding.</jats:p>"}}"#;
+        let (cr_html, ct) = render_mirror_payload(
+            MirrorFormat::CrossrefJson,
+            cr,
+            "https://doi.org/10.1038/test",
+            "https://api.crossref.org/works/10.1038/test?mailto=polite@rustscrapling.dev",
+        )
+        .unwrap();
+        assert_eq!(ct, "text/html; charset=utf-8");
+        let cr_str = String::from_utf8(cr_html).unwrap();
+        assert!(cr_str.contains("AlphaFold Protein Structure"));
+        assert!(cr_str.contains("John Jumper"));
+        assert!(cr_str.contains("Accurate protein folding."));
+
+        let oa = br#"{"display_name":"OpenAlex Paper","doi":"https://doi.org/10.1038/test","publication_year":2026,"cited_by_count":42,"authorships":[{"author":{"display_name":"Ada Lovelace"}}],"abstract_inverted_index":{"Fast":[0],"retrieval":[1],"works.":[2]}}"#;
+        let (oa_html, _) = render_mirror_payload(
+            MirrorFormat::OpenAlexJson,
+            oa,
+            "https://doi.org/10.1038/test",
+            "https://api.openalex.org/works/https://doi.org/10.1038/test",
+        )
+        .unwrap();
+        let oa_str = String::from_utf8(oa_html).unwrap();
+        assert!(oa_str.contains("OpenAlex Paper"));
+        assert!(oa_str.contains("Ada Lovelace"));
+        assert!(oa_str.contains("Fast retrieval works."));
+
+        let wp = br#"{"title":"Rust (programming language)","latest":{"timestamp":"2026-12-15T00:00:00Z"},"source":"Rust is a general-purpose programming language emphasizing performance and type safety."}"#;
+        let (wp_html, _) = render_mirror_payload(
+            MirrorFormat::WikipediaRestJson,
+            wp,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+            "https://en.wikipedia.org/w/rest.php/v1/page/Rust_(programming_language)",
+        )
+        .unwrap();
+        let wp_str = String::from_utf8(wp_html).unwrap();
+        assert!(wp_str.contains("Rust (programming language)"));
+        assert!(wp_str.contains("performance and type safety"));
     }
 }

@@ -31,6 +31,7 @@ mod pacer;
 mod quic;
 mod retry_after;
 mod trust;
+mod web_bot_auth;
 
 pub mod fetcher;
 pub mod proxy_rotation;
@@ -46,9 +47,11 @@ pub use conformance::{
     apply_conditional_headers, ensure_accept_encoding, extract_conditional_validators,
     is_h2_forbidden_header_name, is_not_modified, is_supported_accept_encoding,
     is_valid_h2_te_value, parse_cache_control, parse_cache_control_from_pairs,
+    parse_content_signal_value, parse_content_signals_from_headers,
+    parse_content_signals_from_robots_txt, parse_content_usage_value,
     sanitize_header_map_for_http2, sanitize_headers_for_http2, validate_h2_headers_zero_alloc,
-    CacheControlDirectives, ConditionalValidatorStore, ConditionalValidators, H2HeaderViolation,
-    CONFORMANT_ACCEPT_ENCODING,
+    CacheControlDirectives, ConditionalValidatorStore, ConditionalValidators, ContentSignals,
+    H2HeaderViolation, SignalPreference, CONFORMANT_ACCEPT_ENCODING,
 };
 pub(crate) use decode::header_value_to_string;
 pub use decode::{
@@ -65,17 +68,27 @@ pub use fetcher::{
 };
 pub use guard::{normalize_host, DestinationResolver, Resolving, SystemResolver};
 pub use markdown::{
-    detect_native_markdown_source, fetch_llms_txt, has_markdown_content_type,
-    is_markdown_content_type, is_usable_llms_txt, llms_txt_candidates, llms_txt_source_for_url,
-    NativeMarkdownSource, MARKDOWN_ACCEPT_HEADER,
+    detect_alternate_markdown_href, detect_alternate_markdown_url, detect_native_markdown_source,
+    fetch_llms_txt, has_markdown_content_type, is_etag_stripped_by_edge, is_markdown_content_type,
+    is_usable_llms_txt, llms_txt_candidates, llms_txt_source_for_url, parse_agent_markdown,
+    AgentMarkdownDocument, NativeMarkdownSource, MARKDOWN_ACCEPT_HEADER,
 };
 pub use metrics::{TRACE_ENV, TRACE_HEADERS_ENV, TRACE_PROBE_ENV};
-pub use pacer::{HostPacer, HostPacerConfig, HostPacerSnapshot, HostPermit, TryAcquireOutcome};
+pub use pacer::{
+    builtin_api_pacing_profile, HostPacer, HostPacerConfig, HostPacerSnapshot, HostPermit,
+    TryAcquireOutcome, ARXIV_API_INTERVAL, CROSSREF_POLITE_INTERVAL, GITHUB_API_INTERVAL,
+    OPENALEX_FREE_INTERVAL, WIKIPEDIA_API_INTERVAL, WIKIPEDIA_COMPLIANT_USER_AGENT,
+};
 pub use proxy_rotation::{cyclic_rotation, is_proxy_error, PROXY_ERROR_INDICATORS};
 pub use retry_after::{
     now_unix_secs, parse_http_date_unix, parse_retry_after, parse_retry_after_bytes,
     parse_retry_after_from_headers, parse_retry_after_from_pairs, parse_retry_after_value,
     RetryAfterValue, RetryBackoffPolicy,
+};
+pub use web_bot_auth::{
+    encode_base64_standard, format_signature_agent, validate_signature_agent,
+    validate_signature_agent_url, SignedWebBotAuthHeaders, WebBotAuthError, WebBotAuthParams,
+    DEFAULT_SIGNATURE_LABEL, WEB_BOT_AUTH_ALG, WEB_BOT_AUTH_TAG,
 };
 
 pub const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024;
@@ -607,6 +620,18 @@ impl HttpResponse {
     /// Returns `true` when the server answered `304 Not Modified`.
     pub fn is_not_modified(&self) -> bool {
         conformance::is_not_modified(self.status)
+    }
+
+    /// Parse Cloudflare `Content-Signal` and IETF AIPREF `Content-Usage`
+    /// directives from response headers (zero allocations).
+    pub fn content_signals(&self) -> ContentSignals {
+        conformance::parse_content_signals_from_headers(&self.headers)
+    }
+
+    /// Returns `true` when `Content-Type: text/markdown` was delivered without
+    /// `ETag` or `Last-Modified` validators (edge conversion stripped them).
+    pub fn etag_stripped_by_edge(&self) -> bool {
+        markdown::is_etag_stripped_by_edge(&self.headers)
     }
 }
 
