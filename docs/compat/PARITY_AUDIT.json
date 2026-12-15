@@ -9301,6 +9301,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/playbook.rs",
+          "symbol": "is_empty"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/ssr.rs",
           "symbol": "is_empty"
         },
