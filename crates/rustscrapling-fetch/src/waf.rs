@@ -54,6 +54,103 @@ impl WafClassification {
     }
 }
 
+/// Structured classification of a challenge, access-wall, or refusal response (L6-03).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengeKind {
+    /// Interactive human verification (CAPTCHA, Turnstile, Press & Hold, Google `/sorry/`).
+    InteractiveChallenge,
+    /// Authentication or login wall (HTTP 401/407, `WWW-Authenticate`, login/SSO redirect, or password form).
+    AuthRequired,
+    /// Rate-limiting or throttling response (HTTP 429 or `Retry-After` backoff without interactive challenge).
+    RateLimited,
+    /// Geographic or legal access restriction (HTTP 451 or explicit region/country unavailability).
+    GeoBlocked,
+    /// JavaScript-required interstitial or thin JS-gated verification shell.
+    JsRequired,
+}
+
+impl ChallengeKind {
+    /// Canonical snake_case identifier for diagnostics and structured logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InteractiveChallenge => "interactive_challenge",
+            Self::AuthRequired => "auth_required",
+            Self::RateLimited => "rate_limited",
+            Self::GeoBlocked => "geo_blocked",
+            Self::JsRequired => "js_required",
+        }
+    }
+
+    /// Whether a user can legitimately resolve this gate via a headed browser
+    /// session and hand off the authorized cookies via `SessionHandoffJar`.
+    pub const fn hitl_actionable(self) -> bool {
+        matches!(
+            self,
+            Self::InteractiveChallenge | Self::AuthRequired | Self::JsRequired
+        )
+    }
+
+    /// Concise, policy-compliant human-in-the-loop recovery hint for this gate kind.
+    pub const fn default_hitl_hint(self) -> &'static str {
+        match self {
+            Self::InteractiveChallenge => {
+                "Complete the interactive verification in a headed browser and reuse the authorized session via SessionHandoffJar."
+            }
+            Self::AuthRequired => {
+                "Sign in via a headed browser and persist the authorized session cookies with SessionHandoffJar::save_to_path for reuse."
+            }
+            Self::RateLimited => "Honor Retry-After and reduce request rate before retrying.",
+            Self::GeoBlocked => {
+                "Access is restricted in the current geographic region or jurisdiction."
+            }
+            Self::JsRequired => {
+                "Load the page in a JavaScript-capable browser and reuse any resulting authorized session via SessionHandoffJar."
+            }
+        }
+    }
+}
+
+impl fmt::Display for ChallengeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured challenge / access-wall diagnostic with actionable HITL recovery guidance (L6-03).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChallengeDiagnostic {
+    pub kind: ChallengeKind,
+    pub provider_hint: Option<WafVendor>,
+    pub retry_after_secs: Option<u64>,
+    pub hitl_actionable: bool,
+    pub hitl_hint: Cow<'static, str>,
+}
+
+impl ChallengeDiagnostic {
+    /// Construct a zero-allocation [`ChallengeDiagnostic`] using the default HITL hint for `kind`.
+    #[inline]
+    pub const fn new(
+        kind: ChallengeKind,
+        provider_hint: Option<WafVendor>,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            kind,
+            provider_hint,
+            retry_after_secs,
+            hitl_actionable: kind.hitl_actionable(),
+            hitl_hint: Cow::Borrowed(kind.default_hitl_hint()),
+        }
+    }
+
+    /// Override the recovery hint text.
+    pub fn with_hitl_hint(mut self, hint: impl Into<Cow<'static, str>>) -> Self {
+        self.hitl_hint = hint.into();
+        self
+    }
+}
+
 /// Per-vendor Chrome escalation and challenge-settle strategy (#129).
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct WafStrategy {
@@ -242,7 +339,7 @@ pub(crate) fn is_rich_content_html(body: &[u8]) -> bool {
 /// mentions WAF/CAPTCHA keywords) and for generic refusals without recognizable
 /// vendor markers.
 pub fn classify_waf(status: u16, headers: &[(String, String)], body: &[u8]) -> Option<WafVendor> {
-    classify_waf_detailed(status, headers, body).map(|verdict| verdict.vendor)
+    classify_waf_core(status, headers, body).map(|(vendor, _, _)| vendor)
 }
 
 /// Detailed, confidence-gated WAF / bot-wall classification (#393).
@@ -256,17 +353,21 @@ pub fn classify_waf_detailed(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Option<WafClassification> {
-    let body_prefix = &body[..body.len().min(32 * 1024)];
-    let refused_status = matches!(status, 403 | 429 | 503);
-    // HTTP 202 is used by AWS WAF JS challenges, so only non-202 2xx pages are
-    // eligible for the rich-content false-positive guard.
-    let can_be_rich = (200..300).contains(&status) && status != 202;
+    classify_waf_core(status, headers, body)
+        .map(|(vendor, confidence, signals)| WafClassification::new(vendor, confidence, signals))
+}
 
-    // ── Phase 1: High-confidence header/status checks (zero body allocation) ──
+/// Zero-allocation Phase 1: high-confidence header/status WAF checks.
+fn classify_waf_headers(
+    status: u16,
+    headers: &[(String, String)],
+    body_prefix: &[u8],
+) -> Option<(WafVendor, WafConfidence, &'static [&'static str])> {
+    let refused_status = matches!(status, 403 | 429 | 503);
 
     // 1a. Cloudflare
     if has_header_eq(headers, "cf-mitigated", "challenge") {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Cloudflare,
             WafConfidence::High,
             &["header:cf-mitigated=challenge"],
@@ -281,7 +382,7 @@ pub fn classify_waf_detailed(
             || contains_ascii_ci(body_prefix, b"just a moment")
             || contains_ascii_ci(body_prefix, b"cf-turnstile"))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Cloudflare,
             WafConfidence::High,
             &[
@@ -294,7 +395,7 @@ pub fn classify_waf_detailed(
 
     // 2a. DataDome
     if has_header_eq(headers, "x-datadome", "protected") {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::DataDome,
             WafConfidence::High,
             &["header:x-datadome=protected"],
@@ -306,7 +407,7 @@ pub fn classify_waf_detailed(
             || has_header(headers, "x-dd-type")
             || has_set_cookie_containing(headers, "datadome="))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::DataDome,
             WafConfidence::High,
             &["status:refused", "header:datadome"],
@@ -319,7 +420,7 @@ pub fn classify_waf_detailed(
         "x-amzn-waf-action",
         &["challenge", "captcha", "block"],
     ) {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::AwsWaf,
             WafConfidence::High,
             &["header:x-amzn-waf-action"],
@@ -335,7 +436,7 @@ pub fn classify_waf_detailed(
             || has_set_cookie_containing(headers, "_px2=")
             || has_set_cookie_containing(headers, "_px="))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::PerimeterX,
             WafConfidence::High,
             &["status:refused", "header:perimeterx"],
@@ -351,7 +452,7 @@ pub fn classify_waf_detailed(
             || has_set_cookie_containing(headers, "visid_incap_")
             || has_set_cookie_containing(headers, "reese84="))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Incapsula,
             WafConfidence::High,
             &["status:refused", "header:incapsula"],
@@ -359,9 +460,8 @@ pub fn classify_waf_detailed(
     }
 
     // 6a. Akamai Bot Manager / Kona Site Defender
-    let akamai_hdr = has_akamai_headers(headers);
-    if matches!(status, 403 | 429) && akamai_hdr {
-        return Some(WafClassification::new(
+    if matches!(status, 403 | 429) && has_akamai_headers(headers) {
+        return Some((
             WafVendor::Akamai,
             WafConfidence::High,
             &["status:refused", "header:akamai"],
@@ -378,48 +478,57 @@ pub fn classify_waf_detailed(
             && (has_header(headers, "x-vercel-mitigated")
                 || has_set_cookie_containing(headers, "_vc_rcs=")))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Vercel,
             WafConfidence::High,
             &["header:vercel_mitigated"],
         ));
     }
 
-    // ── Phase 2: Zero-alloc fast-miss guards for clean 2xx APIs & rich HTML ──
+    None
+}
 
-    // Clean 2xx JSON APIs (e.g. CrossRef `application/json`) and direct
-    // `text/markdown` without authoritative WAF headers are never HTML
-    // interstitials; exit in O(headers) with zero body scan.
-    if can_be_rich && crate::content::is_non_html_api_or_markdown(headers) {
+/// Phase 2 helper: returns `None` when a 2xx (non-202) response is a clean
+/// non-HTML API/Markdown payload or a rich HTML document, or `Some(cache)` when
+/// body-based challenge heuristics should proceed.
+fn check_thin_content_or_skip(
+    can_be_rich: bool,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<Option<(String, bool)>> {
+    if !can_be_rich {
+        return Some(None);
+    }
+    if crate::content::is_non_html_api_or_markdown(headers) {
         return None;
     }
+    let slice = &body[..body.len().min(AKAMAI_BODY_SCAN_CAP)];
+    let source = utf8_cow(slice);
+    if crate::content::content_text_len_bounded(&source, RICH_CONTENT_TEXT_LIMIT)
+        >= RICH_CONTENT_TEXT_LIMIT
+    {
+        return None;
+    }
+    let (visible, too_long) =
+        crate::content::extract_collapsed_body_text(&source, RICH_CONTENT_TEXT_LIMIT);
+    if is_rich_content_from_collapsed(slice, &visible, too_long) {
+        return None;
+    }
+    Some(Some((visible, too_long)))
+}
 
-    // Lazily extract collapsed visible body text only for thin 2xx HTML pages.
-    // Rich 2xx HTML pages (>= 1,200 meaningful visible chars) short-circuit
-    // with zero heap allocations.
-    let collapsed_cache: Option<(String, bool)> = if can_be_rich {
-        let slice = &body[..body.len().min(AKAMAI_BODY_SCAN_CAP)];
-        let source = utf8_cow(slice);
-        if crate::content::content_text_len_bounded(&source, RICH_CONTENT_TEXT_LIMIT)
-            >= RICH_CONTENT_TEXT_LIMIT
-        {
-            return None;
-        }
-        let (visible, too_long) =
-            crate::content::extract_collapsed_body_text(&source, RICH_CONTENT_TEXT_LIMIT);
-        if is_rich_content_from_collapsed(slice, &visible, too_long) {
-            return None;
-        }
-        Some((visible, too_long))
-    } else {
-        None
-    };
-
-    // ── Phase 3: Medium-confidence body challenge signatures (!rich_content) ──
-
+/// Phase 3: medium-confidence body challenge signatures (called only after the
+/// rich-content fast-miss guard has cleared).
+fn classify_waf_body(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    body_prefix: &[u8],
+    collapsed_cache: Option<&(String, bool)>,
+) -> Option<(WafVendor, WafConfidence, &'static [&'static str])> {
     // 1b. Cloudflare
     if crate::escalate::has_challenge_markers(body) {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Cloudflare,
             WafConfidence::Medium,
             &["body:cloudflare_challenge"],
@@ -433,7 +542,7 @@ pub fn classify_waf_detailed(
                 || contains_ascii_ci(body_prefix, b"interstitial")
                 || contains_ascii_ci(body_prefix, b"captcha")))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::DataDome,
             WafConfidence::Medium,
             &["body:datadome_interstitial"],
@@ -445,7 +554,7 @@ pub fn classify_waf_detailed(
         || contains_ascii_ci(body_prefix, b"token.awswaf.com")
         || (matches!(status, 202 | 403 | 405 | 429) && contains_ascii_ci(body_prefix, b"awswaf"))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::AwsWaf,
             WafConfidence::Medium,
             &["body:aws_waf_challenge"],
@@ -464,7 +573,7 @@ pub fn classify_waf_detailed(
         || (contains_ascii_ci(body_prefix, b"press & hold to confirm you are")
             && (contains_ascii_ci(body_prefix, b"_px") || contains_ascii_ci(body_prefix, b"px-")))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::PerimeterX,
             WafConfidence::Medium,
             &["body:perimeterx_challenge"],
@@ -477,7 +586,7 @@ pub fn classify_waf_detailed(
         || (contains_ascii_ci(body_prefix, b"imperva")
             && contains_ascii_ci(body_prefix, b"incident id"))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Incapsula,
             WafConfidence::Medium,
             &["body:incapsula_interstitial"],
@@ -485,6 +594,7 @@ pub fn classify_waf_detailed(
     }
 
     // 6b. Akamai Edge (`Access Denied` + `Reference #` + `edgesuite`/`akamaiedge`)
+    let akamai_hdr = has_akamai_headers(headers);
     let akamai_prefix_hit = contains_ascii_ci(body_prefix, b"access denied")
         && contains_ascii_ci(body_prefix, b"reference #")
         && (contains_ascii_ci(body_prefix, b"edgesuite")
@@ -492,14 +602,14 @@ pub fn classify_waf_detailed(
             || contains_ascii_ci(body_prefix, b"akamaitechnologies")
             || contains_ascii_ci(body_prefix, b"akamai"));
     let akamai_ref_hit = akamai_prefix_hit
-        || match &collapsed_cache {
+        || match collapsed_cache {
             Some((visible, too_long)) => {
                 is_akamai_error_reference_from_collapsed(visible, *too_long, akamai_hdr)
             }
             None => is_akamai_error_reference_body(body, akamai_hdr),
         };
     if akamai_ref_hit {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Akamai,
             WafConfidence::Medium,
             &["body:akamai_reference_error"],
@@ -518,7 +628,7 @@ pub fn classify_waf_detailed(
                 || contains_ascii_ci(body_prefix, b"security checkpoint")
                 || contains_ascii_ci(body_prefix, b"verifying your browser")))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Vercel,
             WafConfidence::Medium,
             &["body:vercel_security_checkpoint"],
@@ -532,7 +642,7 @@ pub fn classify_waf_detailed(
                 || contains_ascii_ci(body_prefix, b"g-recaptcha")
                 || contains_ascii_ci(body_prefix, b"google")))
     {
-        return Some(WafClassification::new(
+        return Some((
             WafVendor::Google,
             WafConfidence::Medium,
             &["body:google_sorry"],
@@ -540,6 +650,276 @@ pub fn classify_waf_detailed(
     }
 
     None
+}
+
+/// Zero-allocation core WAF classifier returning static signal slices.
+fn classify_waf_core(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<(WafVendor, WafConfidence, &'static [&'static str])> {
+    let body_prefix = &body[..body.len().min(32 * 1024)];
+    if let Some(hit) = classify_waf_headers(status, headers, body_prefix) {
+        return Some(hit);
+    }
+    let can_be_rich = (200..300).contains(&status) && status != 202;
+    let collapsed_cache = check_thin_content_or_skip(can_be_rich, headers, body)?;
+    classify_waf_body(status, headers, body, body_prefix, collapsed_cache.as_ref())
+}
+
+/// Fast, zero-allocation structured classification of challenge-gated,
+/// authenticated, rate-limited, geo-blocked, and JavaScript-required responses (L6-03).
+///
+/// Returns `None` for normal content responses (including 2xx JSON/Markdown APIs
+/// and rich 2xx HTML articles that merely mention CAPTCHA, login, or JavaScript).
+pub fn classify_challenge(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<ChallengeDiagnostic> {
+    let retry_after_secs = crate::rate_limit::parse_retry_after(headers).map(|d| d.as_secs());
+    let body_prefix = &body[..body.len().min(32 * 1024)];
+    let can_be_rich = (200..300).contains(&status) && status != 202;
+
+    // 1. Unambiguous status-code walls (zero body scan).
+    if matches!(status, 401 | 407) {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::AuthRequired,
+            None,
+            retry_after_secs,
+        ));
+    }
+    if status == 451 {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::GeoBlocked,
+            None,
+            retry_after_secs,
+        ));
+    }
+
+    // 2. High-confidence authoritative WAF headers (zero body allocation).
+    if let Some((vendor, _, _)) = classify_waf_headers(status, headers, body_prefix) {
+        let kind =
+            classify_vendor_challenge_kind(vendor, status, headers, body_prefix, retry_after_secs);
+        return Some(ChallengeDiagnostic::new(
+            kind,
+            Some(vendor),
+            retry_after_secs,
+        ));
+    }
+
+    // 3. Explicit HTTP rate limiting / throttling (non-vendor).
+    if status == 429 || (status == 503 && retry_after_secs.is_some()) {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::RateLimited,
+            None,
+            retry_after_secs,
+        ));
+    }
+
+    // 4. Single-pass fast-miss guard for clean 2xx APIs/Markdown & rich 2xx HTML articles.
+    let collapsed_cache = check_thin_content_or_skip(can_be_rich, headers, body)?;
+
+    // 5. Medium-confidence WAF body signatures (reusing `collapsed_cache`).
+    if let Some((vendor, _, _)) =
+        classify_waf_body(status, headers, body, body_prefix, collapsed_cache.as_ref())
+    {
+        let kind =
+            classify_vendor_challenge_kind(vendor, status, headers, body_prefix, retry_after_secs);
+        return Some(ChallengeDiagnostic::new(
+            kind,
+            Some(vendor),
+            retry_after_secs,
+        ));
+    }
+
+    // 6. Non-vendor access-wall scanning on error statuses or thin HTML (zero-alloc).
+    if has_geo_block_markers(body_prefix) {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::GeoBlocked,
+            None,
+            retry_after_secs,
+        ));
+    }
+    if has_generic_interactive_challenge_markers(body_prefix) {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::InteractiveChallenge,
+            None,
+            retry_after_secs,
+        ));
+    }
+    if has_header(headers, "www-authenticate") || has_auth_wall_markers(status, body_prefix) {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::AuthRequired,
+            None,
+            retry_after_secs,
+        ));
+    }
+    if has_generic_js_required_markers(body_prefix) {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::JsRequired,
+            None,
+            retry_after_secs,
+        ));
+    }
+    if matches!(status, 403 | 503) && has_rate_limit_body_markers(body_prefix) {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::RateLimited,
+            None,
+            retry_after_secs,
+        ));
+    }
+
+    None
+}
+
+/// Like [`classify_challenge`], also considering the final URL (e.g. Google
+/// `/sorry/` redirects and thin-content login/SSO gate URLs).
+pub fn classify_challenge_with_url(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &str,
+) -> Option<ChallengeDiagnostic> {
+    if let Some(diag) = classify_challenge(status, headers, body) {
+        return Some(diag);
+    }
+    let retry_after_secs = crate::rate_limit::parse_retry_after(headers).map(|d| d.as_secs());
+    if let Ok(parsed) = url::Url::parse(url) {
+        let path = parsed.path();
+        if starts_with_ascii_ci(path.as_bytes(), b"/sorry/") || path.eq_ignore_ascii_case("/sorry")
+        {
+            return Some(ChallengeDiagnostic::new(
+                ChallengeKind::InteractiveChallenge,
+                Some(WafVendor::Google),
+                retry_after_secs,
+            ));
+        }
+    }
+    let can_be_rich = (200..300).contains(&status) && status != 202;
+    if (!can_be_rich
+        || (!crate::content::is_non_html_api_or_markdown(headers) && !is_rich_content_html(body)))
+        && crate::login_wall::is_login_url(url)
+    {
+        return Some(ChallengeDiagnostic::new(
+            ChallengeKind::AuthRequired,
+            None,
+            retry_after_secs,
+        ));
+    }
+    None
+}
+
+#[inline]
+fn classify_vendor_challenge_kind(
+    vendor: WafVendor,
+    status: u16,
+    headers: &[(String, String)],
+    body_prefix: &[u8],
+    retry_after_secs: Option<u64>,
+) -> ChallengeKind {
+    if vendor == WafVendor::Google
+        || has_header_eq(headers, "x-amzn-waf-action", "captcha")
+        || has_generic_interactive_challenge_markers(body_prefix)
+        || contains_ascii_ci(body_prefix, b"captcha-delivery.com")
+        || contains_ascii_ci(body_prefix, b"px-captcha")
+        || contains_ascii_ci(body_prefix, b"captcha.px-cdn.net")
+        || contains_ascii_ci(body_prefix, b"aws-waf-captcha")
+        || contains_ascii_ci(body_prefix, b"press & hold")
+        || contains_ascii_ci(body_prefix, b"ctype: 'interactive'")
+    {
+        return ChallengeKind::InteractiveChallenge;
+    }
+    if has_geo_block_markers(body_prefix) {
+        return ChallengeKind::GeoBlocked;
+    }
+    let explicit_js_challenge = status == 202
+        || has_header_eq(headers, "cf-mitigated", "challenge")
+        || has_header_eq(headers, "x-amzn-waf-action", "challenge")
+        || has_header_eq(headers, "x-vercel-mitigated", "challenge")
+        || has_header(headers, "x-vercel-challenge-token")
+        || contains_ascii_ci(body_prefix, b"just a moment")
+        || contains_ascii_ci(body_prefix, b"checking your browser")
+        || contains_ascii_ci(body_prefix, b"verifying your browser")
+        || contains_ascii_ci(body_prefix, b"_cf_chl_opt")
+        || contains_ascii_ci(body_prefix, b"ctype: 'non-interactive'")
+        || contains_ascii_ci(body_prefix, b"token.awswaf.com")
+        || has_generic_js_required_markers(body_prefix);
+    if status == 429
+        && !explicit_js_challenge
+        && (retry_after_secs.is_some() || has_rate_limit_body_markers(body_prefix))
+    {
+        return ChallengeKind::RateLimited;
+    }
+    if explicit_js_challenge {
+        return ChallengeKind::JsRequired;
+    }
+    if status == 429 {
+        return ChallengeKind::RateLimited;
+    }
+    ChallengeKind::InteractiveChallenge
+}
+
+#[inline]
+fn has_geo_block_markers(body_prefix: &[u8]) -> bool {
+    contains_ascii_ci(body_prefix, b"not available in your country")
+        || contains_ascii_ci(body_prefix, b"not available in your region")
+        || contains_ascii_ci(body_prefix, b"unavailable in your country")
+        || contains_ascii_ci(body_prefix, b"unavailable in your region")
+        || contains_ascii_ci(body_prefix, b"restricted in your region")
+        || contains_ascii_ci(body_prefix, b"restricted in your country")
+        || contains_ascii_ci(body_prefix, b"not available in this country")
+        || contains_ascii_ci(body_prefix, b"blocked in your country")
+        || contains_ascii_ci(body_prefix, b"outside your country")
+        || contains_ascii_ci(body_prefix, b"geo-blocked")
+        || contains_ascii_ci(body_prefix, b"geoblocked")
+}
+
+#[inline]
+fn has_generic_interactive_challenge_markers(body_prefix: &[u8]) -> bool {
+    contains_ascii_ci(body_prefix, b"cf-turnstile")
+        || contains_ascii_ci(body_prefix, b"g-recaptcha")
+        || contains_ascii_ci(body_prefix, b"h-captcha")
+        || contains_ascii_ci(body_prefix, b"hcaptcha.com")
+        || contains_ascii_ci(body_prefix, b"verify you are human")
+        || contains_ascii_ci(body_prefix, b"are you a robot")
+        || contains_ascii_ci(body_prefix, b"complete the captcha")
+        || contains_ascii_ci(body_prefix, b"solve the captcha")
+        || contains_ascii_ci(body_prefix, b"security check to access")
+}
+
+#[inline]
+fn has_auth_wall_markers(status: u16, body_prefix: &[u8]) -> bool {
+    let has_password_input =
+        contains_ascii_ci(body_prefix, b"<input") && contains_ascii_ci(body_prefix, b"password");
+    if has_password_input {
+        return true;
+    }
+    let has_auth_phrase = contains_ascii_ci(body_prefix, b"login required")
+        || contains_ascii_ci(body_prefix, b"authentication required")
+        || contains_ascii_ci(body_prefix, b"please log in")
+        || contains_ascii_ci(body_prefix, b"please sign in")
+        || contains_ascii_ci(body_prefix, b"sign in to continue")
+        || contains_ascii_ci(body_prefix, b"log in to continue");
+    has_auth_phrase && (status == 403 || contains_ascii_ci(body_prefix, b"<form"))
+}
+
+#[inline]
+fn has_generic_js_required_markers(body_prefix: &[u8]) -> bool {
+    contains_ascii_ci(body_prefix, b"enable javascript")
+        || contains_ascii_ci(body_prefix, b"javascript is required")
+        || contains_ascii_ci(body_prefix, b"requires javascript")
+        || contains_ascii_ci(body_prefix, b"javascript must be enabled")
+        || contains_ascii_ci(body_prefix, b"turn on javascript")
+        || contains_ascii_ci(body_prefix, b"browser does not support javascript")
+}
+
+#[inline]
+fn has_rate_limit_body_markers(body_prefix: &[u8]) -> bool {
+    contains_ascii_ci(body_prefix, b"too many requests")
+        || contains_ascii_ci(body_prefix, b"rate limit exceeded")
+        || contains_ascii_ci(body_prefix, b"rate-limit exceeded")
+        || contains_ascii_ci(body_prefix, b"request limit exceeded")
 }
 
 /// Like [`classify_waf`], also considering the final URL (e.g. Google `/sorry/`
@@ -1227,6 +1607,284 @@ mod tests {
                 !crate::challenge_detected(&h, html.as_bytes()),
                 "normal article '{name}' must not trigger challenge_detected"
             );
+            assert_eq!(
+                classify_challenge(200, &h, html.as_bytes()),
+                None,
+                "normal article '{name}' must not trigger classify_challenge"
+            );
         }
+    }
+
+    #[test]
+    fn classify_challenge_covers_all_five_kinds_and_hitl_hints() {
+        // 1. InteractiveChallenge (Cloudflare Turnstile + Retry-After)
+        let turnstile = classify_challenge(
+            403,
+            &hdrs(&[
+                ("cf-mitigated", "challenge"),
+                ("server", "cloudflare"),
+                ("retry-after", "30"),
+            ]),
+            b"<html><title>Just a moment...</title><div class='cf-turnstile'></div>Verify you are human</html>",
+        )
+        .expect("turnstile must classify");
+        assert_eq!(turnstile.kind, ChallengeKind::InteractiveChallenge);
+        assert_eq!(turnstile.provider_hint, Some(WafVendor::Cloudflare));
+        assert_eq!(turnstile.retry_after_secs, Some(30));
+        assert!(turnstile.hitl_actionable);
+        assert!(turnstile.hitl_hint.contains("SessionHandoffJar"));
+
+        // 2. AuthRequired (HTTP 401 + thin password form)
+        let auth_401 = classify_challenge(
+            401,
+            &hdrs(&[("www-authenticate", "Bearer realm=\"api\"")]),
+            b"Unauthorized",
+        )
+        .expect("401 must classify");
+        assert_eq!(auth_401.kind, ChallengeKind::AuthRequired);
+        assert_eq!(auth_401.provider_hint, None);
+        assert!(auth_401.hitl_actionable);
+
+        let auth_form = classify_challenge(
+            200,
+            &hdrs(&[("content-type", "text/html")]),
+            b"<html><body><form><input type='email'><input type='password'><button>Sign in</button></form></body></html>",
+        )
+        .expect("thin password login form must classify");
+        assert_eq!(auth_form.kind, ChallengeKind::AuthRequired);
+        assert!(auth_form.hitl_actionable);
+
+        // 3. RateLimited (HTTP 429 with Retry-After)
+        let rate_limited = classify_challenge(
+            429,
+            &hdrs(&[("retry-after", "120"), ("content-type", "application/json")]),
+            br#"{"error":"too many requests"}"#,
+        )
+        .expect("429 must classify");
+        assert_eq!(rate_limited.kind, ChallengeKind::RateLimited);
+        assert_eq!(rate_limited.provider_hint, None);
+        assert_eq!(rate_limited.retry_after_secs, Some(120));
+        assert!(!rate_limited.hitl_actionable);
+
+        // 4. GeoBlocked (HTTP 451 + body geo restriction)
+        let geo_451 = classify_challenge(
+            451,
+            &hdrs(&[("content-type", "text/html")]),
+            b"<html><body>Unavailable For Legal Reasons</body></html>",
+        )
+        .expect("451 must classify");
+        assert_eq!(geo_451.kind, ChallengeKind::GeoBlocked);
+        assert!(!geo_451.hitl_actionable);
+
+        let geo_body = classify_challenge(
+            403,
+            &hdrs(&[("content-type", "text/html")]),
+            b"<html><body>Sorry, this content is not available in your country.</body></html>",
+        )
+        .expect("geo-blocked body must classify");
+        assert_eq!(geo_body.kind, ChallengeKind::GeoBlocked);
+        assert!(!geo_body.hitl_actionable);
+
+        // 5. JsRequired (AWS WAF 202 JS challenge + generic noscript gate)
+        let aws_js = classify_challenge(
+            202,
+            &hdrs(&[("x-amzn-waf-action", "challenge")]),
+            b"<html><script src='https://token.awswaf.com/challenge.js'></script></html>",
+        )
+        .expect("aws waf 202 challenge must classify");
+        assert_eq!(aws_js.kind, ChallengeKind::JsRequired);
+        assert_eq!(aws_js.provider_hint, Some(WafVendor::AwsWaf));
+        assert!(aws_js.hitl_actionable);
+
+        let generic_js = classify_challenge(
+            200,
+            &hdrs(&[("content-type", "text/html")]),
+            b"<html><body><noscript>Please enable JavaScript to view this site.</noscript></body></html>",
+        )
+        .expect("thin js-required shell must classify");
+        assert_eq!(generic_js.kind, ChallengeKind::JsRequired);
+        assert_eq!(generic_js.provider_hint, None);
+        assert!(generic_js.hitl_actionable);
+    }
+
+    #[test]
+    fn classify_challenge_with_url_detects_login_and_google_sorry_without_article_false_positives()
+    {
+        let sorry = classify_challenge_with_url(
+            429,
+            &hdrs(&[("retry-after", "60")]),
+            b"<html><body>Please verify</body></html>",
+            "https://www.google.com/sorry/index?continue=https://example.com",
+        )
+        .expect("google /sorry/ must classify");
+        assert_eq!(sorry.kind, ChallengeKind::RateLimited);
+
+        let sorry_200 = classify_challenge_with_url(
+            200,
+            &hdrs(&[("content-type", "text/html")]),
+            b"<html><body>Please verify</body></html>",
+            "https://www.google.com/sorry/index",
+        )
+        .expect("google /sorry/ 200 must classify");
+        assert_eq!(sorry_200.kind, ChallengeKind::InteractiveChallenge);
+        assert_eq!(sorry_200.provider_hint, Some(WafVendor::Google));
+        assert!(sorry_200.hitl_actionable);
+
+        let login_redirect = classify_challenge_with_url(
+            200,
+            &hdrs(&[("content-type", "text/html")]),
+            b"<html><head><title>Account</title></head><body><p>Welcome back</p></body></html>",
+            "https://app.example.com/auth/login?return_to=/dashboard",
+        )
+        .expect("thin login redirect must classify as auth_required");
+        assert_eq!(login_redirect.kind, ChallengeKind::AuthRequired);
+        assert!(login_redirect.hitl_actionable);
+
+        // Rich 200 HTML article on normal URL mentioning geo-block, login, and JS must NOT classify.
+        let rich = "Engineering documentation on HTTP status codes, authentication flows, regional licensing, and progressive enhancement. ".repeat(16);
+        let article = format!(
+            "<html><body><article><h1>Web Platform Guide</h1><p>{rich}</p><p>Sites may show 'Please enable JavaScript', 'not available in your country', or 'Login required' when a session expires.</p></article></body></html>"
+        );
+        assert_eq!(
+            classify_challenge_with_url(
+                200,
+                &hdrs(&[("content-type", "text/html; charset=utf-8")]),
+                article.as_bytes(),
+                "https://docs.example.com/guide",
+            ),
+            None
+        );
+
+        // Clean 200 JSON API response must short-circuit with None.
+        assert_eq!(
+            classify_challenge(
+                200,
+                &hdrs(&[("content-type", "application/json")]),
+                br#"{"message":"Please enable JavaScript or sign in"}"#,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn challenge_diagnostic_json_round_trip() {
+        let diag = ChallengeDiagnostic::new(
+            ChallengeKind::InteractiveChallenge,
+            Some(WafVendor::Cloudflare),
+            Some(45),
+        );
+        let json = serde_json::to_string(&diag).unwrap();
+        let decoded: ChallengeDiagnostic = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, diag);
+        assert_eq!(
+            ChallengeKind::InteractiveChallenge.to_string(),
+            "interactive_challenge"
+        );
+        assert_eq!(ChallengeKind::AuthRequired.to_string(), "auth_required");
+        assert_eq!(ChallengeKind::RateLimited.to_string(), "rate_limited");
+        assert_eq!(ChallengeKind::GeoBlocked.to_string(), "geo_blocked");
+        assert_eq!(ChallengeKind::JsRequired.to_string(), "js_required");
+    }
+
+    #[test]
+    fn bench_10k_challenge_classification() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const N: usize = 10_000;
+        let rich_body = format!(
+            "<html><body><article><h1>Release Notes</h1><p>{}</p></article></body></html>",
+            "RustScrapling provides high-throughput structured web extraction with zero-copy scanning. "
+                .repeat(20)
+        );
+        type BenchCase<'a> = (u16, Vec<(String, String)>, &'a [u8]);
+        let cases: [BenchCase<'_>; 6] = [
+            (
+                403,
+                hdrs(&[("cf-mitigated", "challenge"), ("server", "cloudflare"), ("retry-after", "30")]),
+                b"<html><title>Just a moment...</title><div class='cf-turnstile'></div>Verify you are human</html>",
+            ),
+            (
+                429,
+                hdrs(&[("retry-after", "60"), ("content-type", "application/json")]),
+                br#"{"error":"rate limit exceeded"}"#,
+            ),
+            (
+                401,
+                hdrs(&[("www-authenticate", "Bearer")]),
+                b"Unauthorized",
+            ),
+            (
+                451,
+                hdrs(&[("content-type", "text/html")]),
+                b"<html><body>Not available in your country</body></html>",
+            ),
+            (
+                200,
+                hdrs(&[("content-type", "application/json")]),
+                br#"{"status":"ok","items":[1,2,3]}"#,
+            ),
+            (
+                200,
+                hdrs(&[("content-type", "text/html; charset=utf-8")]),
+                rich_body.as_bytes(),
+            ),
+        ];
+
+        // 1. Allocating classify_waf_detailed (before-style baseline on WAF hits)
+        let start_detailed = Instant::now();
+        let mut detailed_hits = 0usize;
+        for i in 0..N {
+            let (status, headers, body) = &cases[i % cases.len()];
+            if classify_waf_detailed(black_box(*status), black_box(headers), black_box(body))
+                .is_some()
+            {
+                detailed_hits += 1;
+            }
+        }
+        let detailed_elapsed = start_detailed.elapsed();
+
+        // 2. Zero-alloc classify_waf (after refactor)
+        let start_waf = Instant::now();
+        let mut waf_hits = 0usize;
+        for i in 0..N {
+            let (status, headers, body) = &cases[i % cases.len()];
+            if classify_waf(black_box(*status), black_box(headers), black_box(body)).is_some() {
+                waf_hits += 1;
+            }
+        }
+        let waf_elapsed = start_waf.elapsed();
+        assert_eq!(waf_hits, detailed_hits);
+
+        // 3. Zero-alloc structured classify_challenge
+        let start_challenge = Instant::now();
+        let mut challenge_hits = 0usize;
+        for i in 0..N {
+            let (status, headers, body) = &cases[i % cases.len()];
+            if classify_challenge(black_box(*status), black_box(headers), black_box(body)).is_some()
+            {
+                challenge_hits += 1;
+            }
+        }
+        let challenge_elapsed = start_challenge.elapsed();
+        assert!(challenge_hits > waf_hits);
+
+        eprintln!(
+            "\n[L6-03 challenge classification micro-benchmarks (N={N})]\n\
+             | Benchmark | Total (ms) | ns/op | Throughput (ops/s) |\n\
+             |---|---:|---:|---:|\n\
+             | classify_waf_detailed (alloc signals) | {:.3} | {:.1} | {:.0} |\n\
+             | classify_waf (zero-alloc core) | {:.3} | {:.1} | {:.0} |\n\
+             | classify_challenge (structured zero-alloc) | {:.3} | {:.1} | {:.0} |",
+            detailed_elapsed.as_secs_f64() * 1e3,
+            detailed_elapsed.as_nanos() as f64 / N as f64,
+            N as f64 / detailed_elapsed.as_secs_f64(),
+            waf_elapsed.as_secs_f64() * 1e3,
+            waf_elapsed.as_nanos() as f64 / N as f64,
+            N as f64 / waf_elapsed.as_secs_f64(),
+            challenge_elapsed.as_secs_f64() * 1e3,
+            challenge_elapsed.as_nanos() as f64 / N as f64,
+            N as f64 / challenge_elapsed.as_secs_f64(),
+        );
     }
 }

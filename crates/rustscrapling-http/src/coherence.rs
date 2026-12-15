@@ -17,7 +17,11 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -26,6 +30,12 @@ use wreq::IntoEmulation;
 use wreq_util::Emulation;
 
 use crate::{ErrorKind, HttpError, HttpRequest};
+
+/// Schema version for persisted [`SessionHandoffJar`] files (L6-03).
+pub const SESSION_HANDOFF_JAR_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum persisted [`SessionHandoffJar`] file size accepted on load (16 MiB).
+const MAX_PERSISTED_JAR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Exact Chrome document navigation header order.
 ///
@@ -1079,6 +1089,9 @@ struct OriginEntry {
     stored_at: Instant,
     ttl: Duration,
     seq: u64,
+    /// True when every cookie in `cookies` has `cookie.domain == key.host`,
+    /// allowing exact-origin lookups to skip per-cookie domain checks.
+    all_cookies_match_key_host: bool,
 }
 
 impl OriginEntry {
@@ -1088,9 +1101,34 @@ impl OriginEntry {
     }
 
     #[inline]
+    fn remaining_ttl(&self, now: Instant) -> Duration {
+        self.ttl
+            .saturating_sub(now.saturating_duration_since(self.stored_at))
+    }
+
+    #[inline]
     fn has_subdomain_cookies(&self) -> bool {
         self.cookies.iter().any(|c| c.include_subdomains)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedOriginEntry {
+    https: bool,
+    host: String,
+    port: u16,
+    profile: CoherentFingerprintProfile,
+    cookies: Vec<HandoffCookie>,
+    expires_at_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSessionHandoffJar {
+    schema_version: u32,
+    max_origins: usize,
+    max_cookies_per_origin: usize,
+    default_ttl_secs: u64,
+    origins: Vec<PersistedOriginEntry>,
 }
 
 struct JarInner {
@@ -1270,6 +1308,10 @@ impl SessionHandoffJar {
                 existing
                     .cookies
                     .sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+                existing.all_cookies_match_key_host = existing
+                    .cookies
+                    .iter()
+                    .all(|c| c.domain.eq_ignore_ascii_case(&parent_key.host));
                 if existing.has_subdomain_cookies() {
                     inner.subdomain_dot_mask |= host_dot_bit(&parent_key.host);
                 }
@@ -1617,6 +1659,324 @@ impl SessionHandoffJar {
         inner.origins.clear();
         inner.subdomain_dot_mask = 0;
     }
+
+    /// Persist all non-expired sessions in this jar atomically to `path` with
+    /// owner-only (`0600` on Unix) permissions, refusing symlinks.
+    ///
+    /// Designed for Human-in-the-Loop (HITL) session handoff so a user who
+    /// legitimately completes verification or login in their own headed browser
+    /// can reuse that authorized session across CLI invocations.
+    ///
+    /// Returns the number of active origins written.
+    pub fn save_to_path(&self, path: &Path) -> Result<usize, HttpError> {
+        self.save_to_path_at(path, Instant::now(), current_unix_secs())
+    }
+
+    /// Deterministic-clock version of [`Self::save_to_path`].
+    pub fn save_to_path_at(
+        &self,
+        path: &Path,
+        now: Instant,
+        now_unix_secs: u64,
+    ) -> Result<usize, HttpError> {
+        let payload = {
+            let inner = self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut origins = Vec::with_capacity(inner.origins.len());
+            for (key, entry) in &inner.origins {
+                let remaining = entry.remaining_ttl(now);
+                if remaining.is_zero() {
+                    continue;
+                }
+                let active_cookies: Vec<HandoffCookie> = entry
+                    .cookies
+                    .iter()
+                    .filter(|c| !c.is_expired(now_unix_secs))
+                    .cloned()
+                    .collect();
+                if active_cookies.is_empty() {
+                    continue;
+                }
+                let remaining_secs = remaining.as_secs().max(1);
+                origins.push(PersistedOriginEntry {
+                    https: key.https,
+                    host: key.host.clone(),
+                    port: key.port,
+                    profile: entry.profile.clone(),
+                    cookies: active_cookies,
+                    expires_at_unix_secs: now_unix_secs.saturating_add(remaining_secs),
+                });
+            }
+            PersistedSessionHandoffJar {
+                schema_version: SESSION_HANDOFF_JAR_SCHEMA_VERSION,
+                max_origins: inner.max_origins,
+                max_cookies_per_origin: inner.max_cookies_per_origin,
+                default_ttl_secs: inner.default_ttl.as_secs(),
+                origins,
+            }
+        };
+
+        let persisted_count = payload.origins.len();
+        let bytes = serde_json::to_vec(&payload).map_err(|err| {
+            HttpError::new(
+                ErrorKind::InvalidRequest,
+                format!("serializing session handoff jar: {err}"),
+            )
+        })?;
+        write_private_atomic(path, &bytes)?;
+        Ok(persisted_count)
+    }
+
+    /// Load a previously persisted [`SessionHandoffJar`] from `path`, refusing
+    /// symlinks, pruning TTL-expired origins and expired cookies, and enforcing
+    /// domain-scoped cookie matching.
+    pub fn load_from_path(path: &Path) -> Result<Self, HttpError> {
+        Self::load_from_path_at(path, Instant::now(), current_unix_secs())
+    }
+
+    /// Deterministic-clock version of [`Self::load_from_path`].
+    pub fn load_from_path_at(
+        path: &Path,
+        now: Instant,
+        now_unix_secs: u64,
+    ) -> Result<Self, HttpError> {
+        let bytes = read_private_no_follow(path, MAX_PERSISTED_JAR_BYTES)?;
+        let persisted: PersistedSessionHandoffJar =
+            serde_json::from_slice(&bytes).map_err(|err| {
+                HttpError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("parsing session handoff jar {}: {err}", path.display()),
+                )
+            })?;
+        if persisted.schema_version != SESSION_HANDOFF_JAR_SCHEMA_VERSION {
+            return Err(HttpError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "unsupported session handoff jar schema version {} (expected {})",
+                    persisted.schema_version, SESSION_HANDOFF_JAR_SCHEMA_VERSION
+                ),
+            ));
+        }
+
+        let max_origins = persisted.max_origins.max(1);
+        let max_cookies = persisted.max_cookies_per_origin.max(1);
+        let default_ttl = Duration::from_secs(persisted.default_ttl_secs.max(1));
+        let jar = Self::new(max_origins, max_cookies, default_ttl);
+
+        {
+            let mut inner = jar
+                .inner
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for origin in persisted.origins {
+                if origin.expires_at_unix_secs <= now_unix_secs {
+                    continue;
+                }
+                let host = normalize_cookie_domain(&origin.host);
+                if host.is_empty() {
+                    continue;
+                }
+                let remaining_ttl =
+                    Duration::from_secs(origin.expires_at_unix_secs - now_unix_secs);
+                let mut valid_cookies = Vec::with_capacity(origin.cookies.len().min(max_cookies));
+                for mut cookie in origin.cookies {
+                    let trimmed_name = cookie.name.trim();
+                    if trimmed_name.is_empty() || cookie.is_expired(now_unix_secs) {
+                        continue;
+                    }
+                    if trimmed_name.len() != cookie.name.len() {
+                        cookie.name = trimmed_name.to_owned();
+                    }
+                    cookie.domain = normalize_cookie_domain(&cookie.domain);
+                    if cookie.domain.is_empty() {
+                        cookie.domain = host.clone();
+                    }
+                    if !host_matches_domain_suffix(&host, &cookie.domain) {
+                        continue;
+                    }
+                    if !cookie.path.starts_with('/') {
+                        cookie.path = "/".to_owned();
+                    }
+                    upsert_bounded_cookie(&mut valid_cookies, cookie, max_cookies);
+                }
+                if valid_cookies.is_empty() {
+                    continue;
+                }
+                valid_cookies.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+                let key = OriginKey {
+                    https: origin.https,
+                    host,
+                    port: origin.port,
+                };
+                insert_origin_entry(
+                    &mut inner,
+                    key,
+                    origin.profile,
+                    valid_cookies,
+                    now,
+                    remaining_ttl,
+                );
+            }
+        }
+
+        Ok(jar)
+    }
+
+    /// Load a persisted jar from `path` if present, or return [`Self::default`]
+    /// when `path` does not exist.
+    pub fn load_or_default(path: &Path) -> Result<Self, HttpError> {
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            _ => Self::load_from_path(path),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn o_nofollow() -> i32 {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        0o400000
+    } else {
+        0x0100
+    }
+}
+
+fn refuse_symlink(path: &Path) -> Result<(), HttpError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(HttpError::new(
+            ErrorKind::InvalidRequest,
+            format!("refusing symlink session handoff jar {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(HttpError::new(
+            ErrorKind::Transport,
+            format!("inspecting {}: {err}", path.display()),
+        )),
+    }
+}
+
+fn ensure_private_parent(path: &Path) -> Result<(), HttpError> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            let existed = parent.exists();
+            std::fs::create_dir_all(parent).map_err(|err| {
+                HttpError::new(
+                    ErrorKind::Transport,
+                    format!("creating directory {}: {err}", parent.display()),
+                )
+            })?;
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn temporary_sibling(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<(), HttpError> {
+    refuse_symlink(path)?;
+    ensure_private_parent(path)?;
+    let temporary = temporary_sibling(path);
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+            options.custom_flags(o_nofollow());
+        }
+        let mut file = options.open(&temporary).map_err(|err| {
+            HttpError::new(
+                ErrorKind::Transport,
+                format!("creating {}: {err}", temporary.display()),
+            )
+        })?;
+        file.write_all(contents)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| {
+                HttpError::new(
+                    ErrorKind::Transport,
+                    format!("writing {}: {err}", temporary.display()),
+                )
+            })?;
+        refuse_symlink(path)?;
+        std::fs::rename(&temporary, path).map_err(|err| {
+            HttpError::new(
+                ErrorKind::Transport,
+                format!("replacing {}: {err}", path.display()),
+            )
+        })
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn read_private_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, HttpError> {
+    refuse_symlink(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(o_nofollow());
+    }
+    let file = options.open(path).map_err(|err| {
+        HttpError::new(
+            ErrorKind::Transport,
+            format!("opening {}: {err}", path.display()),
+        )
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        HttpError::new(
+            ErrorKind::Transport,
+            format!("inspecting {}: {err}", path.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(HttpError::new(
+            ErrorKind::InvalidRequest,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            HttpError::new(
+                ErrorKind::Transport,
+                format!("reading {}: {err}", path.display()),
+            )
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(HttpError::new(
+            ErrorKind::BodyTooLarge,
+            format!(
+                "{} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
 }
 
 #[inline]
@@ -1694,6 +2054,9 @@ fn insert_origin_entry(
         }
     }
     let has_sub = cookies.iter().any(|c| c.include_subdomains);
+    let all_cookies_match_key_host = cookies
+        .iter()
+        .all(|c| c.domain.eq_ignore_ascii_case(&key.host));
     let bit = if has_sub { host_dot_bit(&key.host) } else { 0 };
     inner.next_seq = inner.next_seq.wrapping_add(1);
     let seq = inner.next_seq;
@@ -1705,6 +2068,7 @@ fn insert_origin_entry(
             stored_at: now,
             ttl,
             seq,
+            all_cookies_match_key_host,
         },
     );
     if evicted || (replaced.is_some() && !has_sub) {
@@ -1726,6 +2090,27 @@ fn format_cookie_header_inner(
     now_unix_secs: u64,
     out: &mut String,
 ) -> usize {
+    // Fast path: when no subdomain cookies exist anywhere in the jar, skip
+    // `count_dots(host)` entirely and probe only the exact origin key.
+    if inner.subdomain_dot_mask == 0 {
+        let exact = OriginKeyRef { https, host, port };
+        let Some(entry) = inner.origins.get(&exact as &dyn OriginLookup) else {
+            return 0;
+        };
+        if entry.is_expired(now) || entry.cookies.is_empty() {
+            return 0;
+        }
+        return write_sorted_entry_cookies(
+            entry,
+            https,
+            host,
+            req_path,
+            now_unix_secs,
+            entry.all_cookies_match_key_host,
+            out,
+        );
+    }
+
     let host_dots = count_dots(host);
     let ancestor_mask = if host_dots >= 2 {
         ((1u32 << host_dots.min(31)) - 1) & !1u32
@@ -1746,7 +2131,15 @@ fn format_cookie_header_inner(
         if entry.is_expired(now) || entry.cookies.is_empty() {
             return 0;
         }
-        return write_sorted_entry_cookies(entry, https, host, req_path, now_unix_secs, out);
+        return write_sorted_entry_cookies(
+            entry,
+            https,
+            host,
+            req_path,
+            now_unix_secs,
+            entry.all_cookies_match_key_host,
+            out,
+        );
     }
 
     // General path: check exact origin and matching ancestor dot levels.
@@ -1791,7 +2184,15 @@ fn format_cookie_header_inner(
     match (exact_entry, ancestor_count) {
         (None, 0) => return 0,
         (Some(entry), 0) => {
-            return write_sorted_entry_cookies(entry, https, host, req_path, now_unix_secs, out);
+            return write_sorted_entry_cookies(
+                entry,
+                https,
+                host,
+                req_path,
+                now_unix_secs,
+                entry.all_cookies_match_key_host,
+                out,
+            );
         }
         (None, 1) => {
             if let Some(entry) = ancestor_entries[0] {
@@ -1801,6 +2202,7 @@ fn format_cookie_header_inner(
                     host,
                     req_path,
                     now_unix_secs,
+                    false,
                     out,
                 );
             }
@@ -1909,11 +2311,19 @@ fn write_sorted_entry_cookies(
     host: &str,
     req_path: &str,
     now_unix_secs: u64,
+    skip_domain_check: bool,
     out: &mut String,
 ) -> usize {
     let mut count = 0usize;
     for cookie in &entry.cookies {
-        if cookie.matches_request(https, host, req_path, now_unix_secs) {
+        let matched = if skip_domain_check {
+            !cookie.is_expired(now_unix_secs)
+                && (!cookie.secure || https)
+                && path_matches_cookie_path(req_path, &cookie.path)
+        } else {
+            cookie.matches_request(https, host, req_path, now_unix_secs)
+        };
+        if matched {
             if count > 0 {
                 out.push_str("; ");
             }
@@ -1967,6 +2377,9 @@ fn lookup_entry_zero_alloc<'a>(
         if !entry.is_expired(now) {
             return Some(entry);
         }
+    }
+    if inner.subdomain_dot_mask == 0 {
+        return None;
     }
     let host_dots = count_dots(host);
     if host_dots < 2 {
