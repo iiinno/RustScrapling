@@ -3,24 +3,130 @@
 //! `Runtime.enable` at all (D-007). Explicit evaluation uses only the
 //! `Runtime.evaluate` command response, which needs no enabled domain.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chromiumoxide_types::Command as CdpCommand;
 use futures_util::stream::{SplitSink, StreamExt};
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 type Writer = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
-type Pending = HashMap<u64, oneshot::Sender<Result<Value, BrowserError>>>;
+type PendingTx = oneshot::Sender<Result<Value, BrowserError>>;
+
+/// Maximum retained capacity of the reusable outgoing CDP frame buffer.
+/// Oversized payloads (e.g. large `InitScript` injections) shrink back after
+/// sending so Peak RSS never stays inflated.
+const MAX_RETAINED_FRAME_BUF_BYTES: usize = 64 * 1024;
+const DEFAULT_FRAME_BUF_CAP: usize = 512;
+
+/// Compact, zero-hash pending-request table for in-flight CDP commands.
+/// Typical concurrency is 1–8 commands; linear scan over contiguous `u64` keys
+/// with `swap_remove` avoids SipHash and hash-table reallocation overhead.
+struct PendingMap {
+    entries: Vec<(u64, PendingTx)>,
+}
+
+impl PendingMap {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u64, tx: PendingTx) {
+        self.entries.push((id, tx));
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u64) -> Option<PendingTx> {
+        let pos = self.entries.iter().position(|(k, _)| *k == id)?;
+        Some(self.entries.swap_remove(pos).1)
+    }
+
+    fn drain(&mut self) -> std::vec::Drain<'_, (u64, PendingTx)> {
+        self.entries.drain(..)
+    }
+}
+
+/// Reusable scratch buffer for outgoing CDP WebSocket JSON-RPC frames.
+/// Eliminates per-command `Vec` growth reallocations while bounding retained
+/// capacity so Peak RSS stays lean after large payloads.
+pub(crate) struct CdpFrameBuffer {
+    buf: Vec<u8>,
+}
+
+impl Default for CdpFrameBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CdpFrameBuffer {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(DEFAULT_FRAME_BUF_CAP),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Shrink the retained buffer back to a modest baseline if a single large
+    /// frame (e.g. `InitScript` or large eval) expanded it past 64 KiB.
+    #[inline]
+    pub(crate) fn shrink_if_oversized(&mut self) {
+        if self.buf.capacity() > MAX_RETAINED_FRAME_BUF_BYTES {
+            self.buf.clear();
+            self.buf.shrink_to(4096);
+        }
+    }
+
+    /// Format a CDP command with pre-serialized `params_json` into the reusable
+    /// buffer and return the valid UTF-8 JSON slice.
+    #[inline]
+    pub(crate) fn format_raw_params(
+        &mut self,
+        id: u64,
+        method: &str,
+        params_json: &str,
+        session_id: Option<&str>,
+    ) -> &str {
+        format_cdp_command_raw_params_into(&mut self.buf, id, method, params_json, session_id);
+        // SAFETY: `format_cdp_command_raw_params_into` only writes valid UTF-8
+        // (`&str` slices, ASCII literals, ASCII digits, and `serde_json` output).
+        std::str::from_utf8(&self.buf).unwrap_or_default()
+    }
+
+    /// Format a CDP command with any `Serialize` params into the reusable
+    /// buffer and return the valid UTF-8 JSON slice.
+    #[inline]
+    pub(crate) fn format_params<P: Serialize + ?Sized>(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: &P,
+        session_id: Option<&str>,
+    ) -> Result<&str, BrowserError> {
+        format_cdp_command_params_into(&mut self.buf, id, method, params, session_id)?;
+        std::str::from_utf8(&self.buf).map_err(|e| BrowserError::Protocol(e.to_string()))
+    }
+}
+
+struct WriterState {
+    sink: Writer,
+    frame_buf: CdpFrameBuffer,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserError {
@@ -216,6 +322,21 @@ pub(crate) fn is_unused_event_method(method: &str) -> bool {
             | "webSocketClosed"
             | "webSocketWillSendHandshakeRequest"
             | "webSocketHandshakeResponseReceived"
+            | "signedExchangeReceived"
+            | "subresourceWebBundleMetadataReceived"
+            | "subresourceWebBundleMetadataError"
+            | "subresourceWebBundleInnerResponseParsed"
+            | "subresourceWebBundleInnerResponseError"
+            | "directTCPSocketCreated"
+            | "directTCPSocketOpened"
+            | "directTCPSocketAborted"
+            | "directTCPSocketClosed"
+            | "directUDPSocketCreated"
+            | "directUDPSocketOpened"
+            | "directUDPSocketAborted"
+            | "directUDPSocketClosed"
+            | "directUDPSocketChunkSent"
+            | "directUDPSocketChunkReceived"
     )
 }
 
@@ -250,8 +371,54 @@ pub(crate) enum ParsedFrame {
     Ignored,
 }
 
+/// Zero-allocation fast path for compact empty-result CDP responses such as
+/// `{"id":42,"result":{}}` (emitted by `Page.enable`, `Network.enable`,
+/// `Page.stopLoading`, `Fetch.failRequest`, `Fetch.continueRequest`, etc.).
+/// Avoids invoking `serde_json::from_str` and allocating a JSON DOM map.
+#[inline]
+fn try_parse_empty_result_response(text: &str) -> Option<ResponseFrame> {
+    let bytes = text.as_bytes();
+    let rest = bytes.strip_prefix(br#"{"id":"#)?;
+    let mut id: u64 = 0;
+    let mut digits = 0usize;
+    while digits < rest.len() {
+        let b = rest[digits];
+        if b.is_ascii_digit() {
+            id = id.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+            digits += 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let tail = &rest[digits..];
+    if tail == br#","result":{}}"# {
+        return Some(ResponseFrame {
+            id,
+            result: Some(Value::Object(serde_json::Map::new())),
+            error: None,
+        });
+    }
+    // Also handle session-scoped empty responses: `{"id":42,"result":{},"sessionId":"..."}`
+    if let Some(after) = tail.strip_prefix(br#","result":{},"sessionId":""#) {
+        if let Some(sid) = after.strip_suffix(br#""}"#) {
+            if !sid.contains(&b'"') && !sid.contains(&b'\\') {
+                return Some(ResponseFrame {
+                    id,
+                    result: Some(Value::Object(serde_json::Map::new())),
+                    error: None,
+                });
+            }
+        }
+    }
+    None
+}
+
 /// Two-stage CDP frame parser: classifies the frame head without allocation,
 /// drops unused events and unsubscribed events before invoking `serde_json`,
+/// fast-paths empty `{}` command responses with zero JSON DOM parsing,
 /// and deserializes responses vs events directly into their specialized types.
 #[inline]
 pub(crate) fn parse_incoming_frame(
@@ -260,9 +427,14 @@ pub(crate) fn parse_incoming_frame(
     trace_on: bool,
 ) -> Option<ParsedFrame> {
     match classify_frame_head(text) {
-        FrameHead::Response => serde_json::from_str::<ResponseFrame>(text)
-            .ok()
-            .map(ParsedFrame::Response),
+        FrameHead::Response => {
+            if let Some(empty_resp) = try_parse_empty_result_response(text) {
+                return Some(ParsedFrame::Response(empty_resp));
+            }
+            serde_json::from_str::<ResponseFrame>(text)
+                .ok()
+                .map(ParsedFrame::Response)
+        }
         FrameHead::Event(method) => {
             if is_unused_event_method(method) {
                 return Some(ParsedFrame::Ignored);
@@ -345,6 +517,93 @@ fn push_u64_ascii_str(out: &mut String, mut n: u64) {
     out.push_str(digits);
 }
 
+/// Reusable-buffer CDP JSON command framing when `params_json` is already valid
+/// JSON (e.g. pre-serialized `InitScript` params or `{}`). Clears and reuses
+/// `buf`, avoiding repeated heap allocations across commands.
+pub(crate) fn format_cdp_command_raw_params_into(
+    buf: &mut Vec<u8>,
+    id: u64,
+    method: &str,
+    params_json: &str,
+    session_id: Option<&str>,
+) {
+    buf.clear();
+    if is_plain_json_token(method) && session_id.is_none_or(is_plain_json_token) {
+        let needed = 48 + method.len() + params_json.len() + session_id.map_or(0, |s| s.len() + 16);
+        buf.reserve(needed);
+        buf.extend_from_slice(br#"{"id":"#);
+        push_u64_ascii_bytes(buf, id);
+        buf.extend_from_slice(br#","method":""#);
+        buf.extend_from_slice(method.as_bytes());
+        buf.extend_from_slice(br#"","params":"#);
+        buf.extend_from_slice(params_json.as_bytes());
+        if let Some(sid) = session_id {
+            buf.extend_from_slice(br#","sessionId":""#);
+            buf.extend_from_slice(sid.as_bytes());
+            buf.push(b'"');
+        }
+        buf.push(b'}');
+        return;
+    }
+    let needed = 64 + method.len() + params_json.len() + session_id.map_or(0, |s| s.len() + 20);
+    buf.reserve(needed);
+    buf.extend_from_slice(br#"{"id":"#);
+    push_u64_ascii_bytes(buf, id);
+    buf.extend_from_slice(br#","method":"#);
+    if serde_json::to_writer(&mut *buf, method).is_err() {
+        buf.extend_from_slice(br#""""#);
+    }
+    buf.extend_from_slice(br#","params":"#);
+    buf.extend_from_slice(params_json.as_bytes());
+    if let Some(sid) = session_id {
+        buf.extend_from_slice(br#","sessionId":"#);
+        if serde_json::to_writer(&mut *buf, sid).is_err() {
+            buf.extend_from_slice(br#""""#);
+        }
+    }
+    buf.push(b'}');
+}
+
+/// Reusable-buffer CDP JSON command framing for any `Serialize` params struct
+/// without building an intermediate `serde_json::Value` map.
+pub(crate) fn format_cdp_command_params_into<P: Serialize + ?Sized>(
+    buf: &mut Vec<u8>,
+    id: u64,
+    method: &str,
+    params: &P,
+    session_id: Option<&str>,
+) -> Result<(), BrowserError> {
+    buf.clear();
+    if is_plain_json_token(method) && session_id.is_none_or(is_plain_json_token) {
+        let needed = 128 + method.len() + session_id.map_or(0, |s| s.len() + 16);
+        buf.reserve(needed);
+        buf.extend_from_slice(br#"{"id":"#);
+        push_u64_ascii_bytes(buf, id);
+        buf.extend_from_slice(br#","method":""#);
+        buf.extend_from_slice(method.as_bytes());
+        buf.extend_from_slice(br#"","params":"#);
+        serde_json::to_writer(&mut *buf, params)
+            .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        if let Some(sid) = session_id {
+            buf.extend_from_slice(br#","sessionId":""#);
+            buf.extend_from_slice(sid.as_bytes());
+            buf.push(b'"');
+        }
+        buf.push(b'}');
+        return Ok(());
+    }
+    serde_json::to_writer(
+        buf,
+        &OutgoingCommand {
+            id,
+            method,
+            params,
+            session_id,
+        },
+    )
+    .map_err(|e| BrowserError::Protocol(e.to_string()))
+}
+
 /// Fast-path CDP JSON command framing when `params_json` is already valid JSON
 /// (e.g. pre-serialized `InitScript` params or `{}`). Avoids constructing an
 /// intermediate `serde_json::Value` tree and pre-sizes the output buffer.
@@ -371,20 +630,11 @@ pub(crate) fn format_cdp_command_raw_params(
         out.push('}');
         return out;
     }
-    let cap = 64 + method.len() + params_json.len() + session_id.map_or(0, |s| s.len() + 20);
-    let mut out = String::with_capacity(cap);
-    out.push_str(r#"{"id":"#);
-    push_u64_ascii_str(&mut out, id);
-    out.push_str(r#","method":"#);
-    out.push_str(&serde_json::to_string(method).unwrap_or_else(|_| r#""""#.to_owned()));
-    out.push_str(r#","params":"#);
-    out.push_str(params_json);
-    if let Some(sid) = session_id {
-        out.push_str(r#","sessionId":"#);
-        out.push_str(&serde_json::to_string(sid).unwrap_or_else(|_| r#""""#.to_owned()));
-    }
-    out.push('}');
-    out
+    let mut buf = Vec::with_capacity(
+        64 + method.len() + params_json.len() + session_id.map_or(0, |s| s.len() + 20),
+    );
+    format_cdp_command_raw_params_into(&mut buf, id, method, params_json, session_id);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Fast-path CDP JSON command framing for any `Serialize` params struct without
@@ -395,39 +645,17 @@ pub(crate) fn format_cdp_command_params<P: Serialize + ?Sized>(
     params: &P,
     session_id: Option<&str>,
 ) -> Result<String, BrowserError> {
-    if is_plain_json_token(method) && session_id.is_none_or(is_plain_json_token) {
-        let mut buf =
-            Vec::with_capacity(128 + method.len() + session_id.map_or(0, |s| s.len() + 16));
-        buf.extend_from_slice(br#"{"id":"#);
-        push_u64_ascii_bytes(&mut buf, id);
-        buf.extend_from_slice(br#","method":""#);
-        buf.extend_from_slice(method.as_bytes());
-        buf.extend_from_slice(br#"","params":"#);
-        serde_json::to_writer(&mut buf, params)
-            .map_err(|e| BrowserError::Protocol(e.to_string()))?;
-        if let Some(sid) = session_id {
-            buf.extend_from_slice(br#","sessionId":""#);
-            buf.extend_from_slice(sid.as_bytes());
-            buf.push(b'"');
-        }
-        buf.push(b'}');
-        return String::from_utf8(buf).map_err(|e| BrowserError::Protocol(e.to_string()));
-    }
-    serde_json::to_string(&OutgoingCommand {
-        id,
-        method,
-        params,
-        session_id,
-    })
-    .map_err(|e| BrowserError::Protocol(e.to_string()))
+    let mut buf = Vec::with_capacity(128 + method.len() + session_id.map_or(0, |s| s.len() + 16));
+    format_cdp_command_params_into(&mut buf, id, method, params, session_id)?;
+    String::from_utf8(buf).map_err(|e| BrowserError::Protocol(e.to_string()))
 }
 
 pub(crate) struct Connection {
-    writer: Mutex<Writer>,
-    pending: Mutex<Pending>,
+    writer: Mutex<WriterState>,
+    pending: StdMutex<PendingMap>,
     next_id: AtomicU64,
     events: broadcast::Sender<CdpEvent>,
-    history: Mutex<Vec<String>>,
+    history: StdMutex<Vec<String>>,
     /// Set when the WebSocket's reader ends: the browser exited, crashed or
     /// was killed, and every later command would fail.
     closed: Arc<AtomicBool>,
@@ -457,11 +685,14 @@ impl Connection {
         let (writer, mut reader) = websocket.split();
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let this = Arc::new(Self {
-            writer: Mutex::new(writer),
-            pending: Mutex::new(HashMap::new()),
+            writer: Mutex::new(WriterState {
+                sink: writer,
+                frame_buf: CdpFrameBuffer::new(),
+            }),
+            pending: StdMutex::new(PendingMap::new()),
             next_id: AtomicU64::new(0),
             events,
-            history: Mutex::new(Vec::new()),
+            history: StdMutex::new(Vec::new()),
             closed: Arc::new(AtomicBool::new(false)),
         });
         let weak = Arc::downgrade(&this);
@@ -484,11 +715,18 @@ impl Connection {
                         if trace_on {
                             trace(format_args!("recv id={}", resp.id));
                         }
-                        if let Some(sender) = this.pending.lock().await.remove(&resp.id) {
+                        let sender = this
+                            .pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(resp.id);
+                        if let Some(sender) = sender {
                             let outcome = if let Some(error) = resp.error {
                                 Err(BrowserError::Protocol(error.to_string()))
                             } else {
-                                Ok(resp.result.unwrap_or_else(|| json!({})))
+                                Ok(resp
+                                    .result
+                                    .unwrap_or_else(|| Value::Object(serde_json::Map::new())))
                             };
                             let _ = sender.send(outcome);
                         }
@@ -509,7 +747,12 @@ impl Connection {
             }
             closed.store(true, Ordering::SeqCst);
             if let Some(this) = weak.upgrade() {
-                for (_, sender) in this.pending.lock().await.drain() {
+                for (_, sender) in this
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain()
+                {
                     let _ = sender.send(Err(BrowserError::Disconnected));
                 }
             }
@@ -527,7 +770,10 @@ impl Connection {
     }
 
     pub async fn history(&self) -> Vec<String> {
-        self.history.lock().await.clone()
+        self.history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub async fn send_typed<C: CdpCommand>(
@@ -536,9 +782,9 @@ impl Connection {
         session_id: Option<&str>,
     ) -> Result<C::Response, BrowserError> {
         let method = command.identifier();
-        let params =
-            serde_json::to_value(command).map_err(|e| BrowserError::Protocol(e.to_string()))?;
-        let result = self.send(&method, params, session_id).await?;
+        let result = self
+            .send_params(&method, &command, session_id, Duration::from_secs(20))
+            .await?;
         C::response_from_value(result).map_err(|e| BrowserError::Protocol(e.to_string()))
     }
 
@@ -552,6 +798,35 @@ impl Connection {
             .await
     }
 
+    #[inline]
+    fn register_pending(
+        &self,
+        id: u64,
+        method: &str,
+    ) -> oneshot::Receiver<Result<Value, BrowserError>> {
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, sender);
+        if trace_enabled() {
+            trace(format_args!("send id={id} method={method}"));
+        }
+        self.history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(method.to_owned());
+        receiver
+    }
+
+    #[inline]
+    fn remove_pending(&self, id: u64) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+    }
+
     /// Dispatch a CDP command without waiting for its response, returning
     /// its request id and response channel. Callers that abandon waiting
     /// before a response arrives should call [`Self::cancel_pending`].
@@ -563,27 +838,30 @@ impl Connection {
         write_timeout: Duration,
     ) -> Result<(u64, oneshot::Receiver<Result<Value, BrowserError>>), BrowserError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let (sender, receiver) = oneshot::channel();
-        self.pending.lock().await.insert(id, sender);
-        if trace_enabled() {
-            trace(format_args!("send id={id} method={method}"));
-        }
-        self.history.lock().await.push(method.to_owned());
-        let payload = format_cdp_command_params(id, method, &params, session_id)?;
-        let data = Message::Text(payload.into());
+        let receiver = self.register_pending(id, method);
         let deadline = tokio::time::Instant::now() + write_timeout;
-        match tokio::time::timeout_at(deadline, async move {
-            self.writer.lock().await.send(data).await
+        match tokio::time::timeout_at(deadline, async {
+            let mut state = self.writer.lock().await;
+            let frame_str = state
+                .frame_buf
+                .format_params(id, method, &params, session_id)?;
+            let data = Message::text(frame_str);
+            state.frame_buf.shrink_if_oversized();
+            state
+                .sink
+                .send(data)
+                .await
+                .map_err(|e| BrowserError::Io(e.to_string()))
         })
         .await
         {
             Ok(Ok(())) => Ok((id, receiver)),
             Ok(Err(error)) => {
-                self.pending.lock().await.remove(&id);
-                Err(BrowserError::Io(error.to_string()))
+                self.remove_pending(id);
+                Err(error)
             }
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                self.remove_pending(id);
                 Err(BrowserError::Timeout(method.into()))
             }
         }
@@ -592,7 +870,7 @@ impl Connection {
     /// Remove an abandoned pending CDP command so it does not linger in the
     /// pending map when a caller exits early (e.g. early content-ready nav).
     pub async fn cancel_pending(&self, id: u64) {
-        self.pending.lock().await.remove(&id);
+        self.remove_pending(id);
     }
 
     /// Use an explicit response timeout for optional body capture. Unlike
@@ -609,8 +887,9 @@ impl Connection {
             .await
     }
 
-    /// Fast-path typed command send: serializes `params` directly into the CDP
-    /// JSON frame without constructing an intermediate `serde_json::Value`.
+    /// Fast-path typed command send: serializes `params` directly into the
+    /// reusable CDP frame buffer without constructing an intermediate
+    /// `serde_json::Value`.
     pub async fn send_params<P: Serialize + ?Sized>(
         &self,
         method: &str,
@@ -619,12 +898,45 @@ impl Connection {
         response_timeout: Duration,
     ) -> Result<Value, BrowserError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let payload = format_cdp_command_params(id, method, params, session_id)?;
-        self.send_framed(id, method, payload, response_timeout)
-            .await
+        let receiver = self.register_pending(id, method);
+        let deadline = tokio::time::Instant::now() + response_timeout;
+        match tokio::time::timeout_at(deadline, async {
+            let mut state = self.writer.lock().await;
+            let frame_str = state
+                .frame_buf
+                .format_params(id, method, params, session_id)?;
+            let data = Message::text(frame_str);
+            state.frame_buf.shrink_if_oversized();
+            state
+                .sink
+                .send(data)
+                .await
+                .map_err(|e| BrowserError::Io(e.to_string()))
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.remove_pending(id);
+                return Err(error);
+            }
+            Err(_) => {
+                self.remove_pending(id);
+                return Err(BrowserError::Timeout(method.into()));
+            }
+        }
+        match tokio::time::timeout_at(deadline, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(BrowserError::Disconnected),
+            Err(_) => {
+                self.remove_pending(id);
+                Err(BrowserError::Timeout(method.into()))
+            }
+        }
     }
 
-    /// Fast-path command send for pre-serialized JSON params (e.g. `InitScript`).
+    /// Fast-path command send for pre-serialized JSON params (e.g. `InitScript`),
+    /// reusing the connection's frame scratch buffer.
     pub async fn send_raw_params(
         &self,
         method: &str,
@@ -633,38 +945,30 @@ impl Connection {
         response_timeout: Duration,
     ) -> Result<Value, BrowserError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let payload = format_cdp_command_raw_params(id, method, params_json, session_id);
-        self.send_framed(id, method, payload, response_timeout)
-            .await
-    }
-
-    async fn send_framed(
-        &self,
-        id: u64,
-        method: &str,
-        payload: String,
-        response_timeout: Duration,
-    ) -> Result<Value, BrowserError> {
-        let (sender, receiver) = oneshot::channel();
-        self.pending.lock().await.insert(id, sender);
-        if trace_enabled() {
-            trace(format_args!("send id={id} method={method}"));
-        }
-        self.history.lock().await.push(method.to_owned());
-        let data = Message::Text(payload.into());
+        let receiver = self.register_pending(id, method);
         let deadline = tokio::time::Instant::now() + response_timeout;
-        match tokio::time::timeout_at(deadline, async move {
-            self.writer.lock().await.send(data).await
+        match tokio::time::timeout_at(deadline, async {
+            let mut state = self.writer.lock().await;
+            let frame_str = state
+                .frame_buf
+                .format_raw_params(id, method, params_json, session_id);
+            let data = Message::text(frame_str);
+            state.frame_buf.shrink_if_oversized();
+            state
+                .sink
+                .send(data)
+                .await
+                .map_err(|e| BrowserError::Io(e.to_string()))
         })
         .await
         {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                self.pending.lock().await.remove(&id);
-                return Err(BrowserError::Io(error.to_string()));
+                self.remove_pending(id);
+                return Err(error);
             }
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                self.remove_pending(id);
                 return Err(BrowserError::Timeout(method.into()));
             }
         }
@@ -672,7 +976,7 @@ impl Connection {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(BrowserError::Disconnected),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                self.remove_pending(id);
                 Err(BrowserError::Timeout(method.into()))
             }
         }
@@ -682,6 +986,7 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn unused_event_fast_filter_matches_noisy_cdp_events() {
@@ -973,5 +1278,156 @@ mod tests {
         );
         assert_eq!(after_hits, 50_000);
         assert_eq!(after_unsub_hits, 20_000);
+    }
+
+    #[test]
+    fn empty_result_response_fast_path_parses_compact_and_session_scoped() {
+        let simple = try_parse_empty_result_response(r#"{"id":42,"result":{}}"#).unwrap();
+        assert_eq!(simple.id, 42);
+        assert_eq!(simple.result, Some(json!({})));
+        assert!(simple.error.is_none());
+
+        let scoped =
+            try_parse_empty_result_response(r#"{"id":9001,"result":{},"sessionId":"S-123"}"#)
+                .unwrap();
+        assert_eq!(scoped.id, 9001);
+        assert_eq!(scoped.result, Some(json!({})));
+
+        // Non-empty results and errors fall back to serde_json.
+        assert!(try_parse_empty_result_response(r#"{"id":42,"result":{"ok":true}}"#).is_none());
+        assert!(try_parse_empty_result_response(r#"{"id":42,"error":{"code":-32000}}"#).is_none());
+    }
+
+    #[test]
+    fn cdp_frame_buffer_reuses_capacity_and_shrinks_after_oversized_payload() {
+        let mut frame_buf = CdpFrameBuffer::new();
+        let f1 = frame_buf
+            .format_params(
+                1,
+                "Page.navigate",
+                &json!({"url": "https://example.test/"}),
+                Some("S1"),
+            )
+            .unwrap()
+            .to_owned();
+        let cap_after_small = frame_buf.capacity();
+        let f2 = frame_buf
+            .format_raw_params(2, "Page.enable", "{}", Some("S1"))
+            .to_owned();
+        assert_eq!(frame_buf.capacity(), cap_after_small);
+        assert_eq!(serde_json::from_str::<Value>(&f1).unwrap()["id"], 1);
+        assert_eq!(serde_json::from_str::<Value>(&f2).unwrap()["id"], 2);
+
+        // Oversized payload expands temporarily, then shrinks back to cap Peak RSS.
+        let huge_params = format!(
+            r#"{{"source":"{}"}}"#,
+            "x".repeat(MAX_RETAINED_FRAME_BUF_BYTES + 1024)
+        );
+        let _ = frame_buf.format_raw_params(
+            3,
+            "Page.addScriptToEvaluateOnNewDocument",
+            &huge_params,
+            Some("S1"),
+        );
+        assert!(frame_buf.capacity() > MAX_RETAINED_FRAME_BUF_BYTES);
+        frame_buf.shrink_if_oversized();
+        assert!(frame_buf.capacity() <= MAX_RETAINED_FRAME_BUF_BYTES);
+    }
+
+    #[test]
+    fn pending_map_insert_remove_and_drain() {
+        let mut map = PendingMap::new();
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        let (tx3, _rx3) = oneshot::channel();
+        map.insert(10, tx1);
+        map.insert(20, tx2);
+        map.insert(30, tx3);
+        assert!(map.remove(20).is_some());
+        assert!(map.remove(20).is_none());
+        let remaining: Vec<u64> = map.drain().map(|(id, _)| id).collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&10));
+        assert!(remaining.contains(&30));
+    }
+
+    /// Release micro-benchmark: reusable `CdpFrameBuffer` vs per-command allocation
+    /// across 50,000 JSON-RPC command framings + empty-result response fast path.
+    /// Run with:
+    ///   ./scripts/cargo-safe test --release -p rustscrapling-browser --lib bench_cdp_frame_buffer_reuse -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_cdp_frame_buffer_reuse() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let params = json!({
+            "expression": "document.readyState",
+            "returnByValue": true,
+            "contextId": 7
+        });
+        let iters = 50_000usize;
+
+        let t0 = Instant::now();
+        let mut bytes_alloc = 0usize;
+        for i in 0..iters {
+            let s = format_cdp_command_params(
+                black_box(i as u64 + 1),
+                black_box("Runtime.evaluate"),
+                black_box(&params),
+                black_box(Some("S1")),
+            )
+            .unwrap();
+            bytes_alloc += s.len();
+        }
+        let alloc_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let mut frame_buf = CdpFrameBuffer::new();
+        let t1 = Instant::now();
+        let mut bytes_reuse = 0usize;
+        for i in 0..iters {
+            let s = frame_buf
+                .format_params(
+                    black_box(i as u64 + 1),
+                    black_box("Runtime.evaluate"),
+                    black_box(&params),
+                    black_box(Some("S1")),
+                )
+                .unwrap();
+            bytes_reuse += s.len();
+        }
+        let reuse_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // Empty-result response fast path vs serde_json::from_str.
+        const EMPTY_FRAME: &str = r#"{"id":42,"result":{}}"#;
+        let t2 = Instant::now();
+        let mut serde_sum = 0u64;
+        for _ in 0..iters {
+            let r: ResponseFrame = serde_json::from_str(black_box(EMPTY_FRAME)).unwrap();
+            serde_sum += r.id;
+        }
+        let serde_resp_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        let t3 = Instant::now();
+        let mut fast_sum = 0u64;
+        for _ in 0..iters {
+            let r = try_parse_empty_result_response(black_box(EMPTY_FRAME)).unwrap();
+            fast_sum += r.id;
+        }
+        let fast_resp_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+        println!("=== bench_cdp_frame_buffer_reuse (50,000 ops, release) ===");
+        println!("Command framing (per-call alloc):   {alloc_ms:.3} ms (bytes={bytes_alloc})");
+        println!(
+            "Command framing (reusable buffer):  {reuse_ms:.3} ms ({:.2}x speedup, bytes={bytes_reuse})",
+            alloc_ms / reuse_ms
+        );
+        println!("Empty response (serde_json):        {serde_resp_ms:.3} ms (sum={serde_sum})");
+        println!(
+            "Empty response (zero-alloc fast):   {fast_resp_ms:.3} ms ({:.2}x speedup, sum={fast_sum})",
+            serde_resp_ms / fast_resp_ms
+        );
+        assert_eq!(bytes_alloc, bytes_reuse);
+        assert_eq!(serde_sum, fast_sum);
     }
 }

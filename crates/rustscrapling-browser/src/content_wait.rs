@@ -15,6 +15,8 @@ use std::time::Duration;
 
 /// Hard upper bound for an active thin page wait, well inside the 30 s budget (#98).
 pub(crate) const MAX_ACTIVE_CONTENT_WAIT_MS: u64 = 18_000;
+const MAX_ACTIVE_CONTENT_WAIT: Duration = Duration::from_millis(MAX_ACTIVE_CONTENT_WAIT_MS);
+const CONTENT_WAIT_BASE: Duration = Duration::from_millis(CONTENT_WAIT_MS);
 /// Grace period after the base 8 s wait while recent DOM/network activity settles.
 pub(crate) const ACTIVE_EXTENSION_GRACE: Duration = Duration::from_millis(2_500);
 /// Minimum non-whitespace rendered text on an embedded-Turnstile landing page
@@ -34,8 +36,8 @@ pub const CHROME_RICH_FAST_EXIT_TEXT: u64 = 400;
 /// microtask/fetch right after `load` are still caught.
 pub const CHROME_SPA_HYDRATION_GRACE: Duration = Duration::from_millis(600);
 /// Tighter post-load poll cadence for direct Chrome sessions so stabilized
-/// pages exit within ~120 ms instead of waiting a full 300 ms Obscura tick.
-pub const CHROME_CONTENT_POLL: Duration = Duration::from_millis(120);
+/// pages exit within ~80 ms instead of waiting a full 300 ms Obscura tick.
+pub const CHROME_CONTENT_POLL: Duration = Duration::from_millis(80);
 
 /// Pure verdict from [`evaluate_content_readiness`] describing whether
 /// post-load content wait should exit immediately or continue polling.
@@ -79,7 +81,7 @@ pub fn evaluate_content_readiness(
     in_flight: bool,
     quiet: Duration,
 ) -> FastExitVerdict {
-    if elapsed.as_millis() >= MAX_ACTIVE_CONTENT_WAIT_MS as u128 {
+    if elapsed >= MAX_ACTIVE_CONTENT_WAIT {
         return FastExitVerdict::ExitBudget;
     }
 
@@ -111,14 +113,14 @@ pub fn evaluate_content_readiness(
         if quiet >= quiet_exit {
             return FastExitVerdict::ExitSettled;
         }
-        if elapsed.as_millis() >= CONTENT_WAIT_MS as u128 && quiet >= ACTIVE_EXTENSION_GRACE {
+        if elapsed >= CONTENT_WAIT_BASE && quiet >= ACTIVE_EXTENSION_GRACE {
             return FastExitVerdict::ExitBudget;
         }
         return FastExitVerdict::WaitHydration;
     }
 
     // Obscura / Conservative: preserve the full D-048 base floor.
-    if elapsed.as_millis() < caps.content_wait_base_ms as u128 {
+    if elapsed < Duration::from_millis(caps.content_wait_base_ms) {
         return FastExitVerdict::WaitBaseFloor;
     }
     if in_flight {
@@ -154,7 +156,17 @@ pub struct PageActivity {
     pub nodes: Option<u64>,
 }
 
-const ACTIVITY_SNAPSHOT_EXPRESSION: &str = "(() => {   const m = document.querySelector('main, [role=main]');   const t = (m || document.body || {}).innerText || '';   const text = t.replace(/\\s+/g, '').length;   const nodes = document.getElementsByTagName('*').length;   return [text, nodes]; })()";
+const ACTIVITY_SNAPSHOT_EXPRESSION: &str = "(() => { \
+  const m = document.querySelector('main, [role=main]'); \
+  const t = (m || document.body || {}).innerText || ''; \
+  let text = 0; \
+  for (let i = 0; i < t.length; i++) { \
+    const ch = t.charCodeAt(i); \
+    if (ch > 32 && ch !== 160 && ch !== 12288 && ++text >= 1024) break; \
+  } \
+  const nodes = document.getElementsByTagName('*').length; \
+  return [text, nodes]; \
+})()";
 
 /// Snapshot main-region non-whitespace text length and DOM element count.
 /// Uses an anonymous isolated world on backends that support it (Chrome) to

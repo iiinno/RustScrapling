@@ -108,14 +108,14 @@ pub const RICH_STABLE_FAST_EXIT_TEXT_MIN: u64 = 1_200;
 pub const RICH_STABLE_FAST_EXIT_PROBES: u32 = 2;
 
 /// First post-commit readiness probe grace for direct Chrome sessions (vs 750 ms
-/// on Obscura/External), letting clean rich pages exit in <1.5 s even when slow
+/// on Obscura/External), letting clean rich pages exit in <1 s even when slow
 /// third-party subresources delay `Page.loadEventFired`.
-pub const CHROME_READY_LOAD_GRACE: Duration = Duration::from_millis(350);
+pub const CHROME_READY_LOAD_GRACE: Duration = Duration::from_millis(250);
 
 /// Post-commit readiness poll cadence for direct Chrome sessions (vs 400 ms on
-/// Obscura/External), cutting stability confirmation from ~1.2 s to ~200 ms on
-/// rich idle pages.
-pub const CHROME_READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Obscura/External), cutting stability confirmation on rich idle pages without
+/// polling waste.
+pub const CHROME_READY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Returns the layout-free readiness probe JavaScript expression.
 pub const fn probe_expression() -> &'static str {
@@ -172,8 +172,11 @@ pub(crate) fn classify_probe_result(result: Result<Value, BrowserError>) -> Prob
 }
 
 /// Layout-free readiness probe (#85): walks DOM text nodes directly instead of
-/// reading `innerText`, so polling every 500 ms never forces synchronous CSS
-/// style recalculation or layout reflow on engines like Obscura.
+/// reading `innerText`, so polling never forces synchronous CSS style
+/// recalculation or layout reflow on engines like Obscura. Uses a zero-regex
+/// charCode counter and stops walking once 8,192 non-whitespace chars are
+/// confirmed (well above all readiness thresholds) to avoid wasted DOM scans
+/// on large pages.
 pub(crate) const PROBE_EXPRESSION: &str = "(() => {\
   const href = String(location.href || '');\
   const state = String(document.readyState || '');\
@@ -184,13 +187,21 @@ pub(crate) const PROBE_EXPRESSION: &str = "(() => {\
     const skip = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, HEAD: 1 };\
     const stack = [root];\
     let visited = 0;\
-    while (stack.length && visited < 25000) {\
+    while (stack.length && visited < 25000 && len < 8192) {\
       visited++;\
       const n = stack.pop();\
       if (!n) continue;\
       if (n.nodeType === 3) {\
         const v = n.nodeValue;\
-        if (v) len += v.replace(/\\s+/g, '').length;\
+        if (v) {\
+          for (let j = 0; j < v.length; j++) {\
+            const ch = v.charCodeAt(j);\
+            if (ch > 32 && ch !== 160 && ch !== 12288) {\
+              len++;\
+              if (len >= 8192) break;\
+            }\
+          }\
+        }\
       } else if (n.nodeType === 1) {\
         const tag = String(n.tagName || '').toUpperCase();\
         if (skip[tag] || n.hidden) continue;\
@@ -250,7 +261,15 @@ fn starts_with_ascii_ci(slice: &[u8], needle_lower: &[u8]) -> bool {
 #[inline]
 fn is_challenge_probe(href: &str, title: &str) -> bool {
     // Single-pass ASCII-case-insensitive href marker scan (min marker len = 13).
-    let hb = href.as_bytes();
+    // Skip `https://` or `http://` prefix so the loop doesn't scan scheme slashes.
+    let raw_hb = href.as_bytes();
+    let hb = if let Some(rest) = raw_hb.strip_prefix(b"https://") {
+        rest
+    } else if let Some(rest) = raw_hb.strip_prefix(b"http://") {
+        rest
+    } else {
+        raw_hb
+    };
     if hb.len() >= 13 {
         let limit = hb.len() - 13;
         let mut i = 0;
@@ -368,10 +387,61 @@ pub enum PostCommitReadiness {
     StableLoading,
 }
 
+/// Small-string inline buffer for `NavReadinessTracker::loading_href` so URLs
+/// up to 128 bytes compare via SIMD `memcmp` and store via `memcpy` with zero
+/// heap allocation and zero hashing overhead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InlineHref {
+    buf: [u8; 128],
+    len: usize,
+    overflow: Option<String>,
+}
+
+impl Default for InlineHref {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            buf: [0u8; 128],
+            len: 0,
+            overflow: None,
+        }
+    }
+}
+
+impl InlineHref {
+    #[inline]
+    fn eq_str(&self, s: &str) -> bool {
+        if let Some(ref ov) = self.overflow {
+            ov == s
+        } else {
+            &self.buf[..self.len] == s.as_bytes()
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        if bytes.len() <= self.buf.len() {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.len = bytes.len();
+            self.overflow = None;
+        } else {
+            self.len = 0;
+            match &mut self.overflow {
+                Some(ov) => {
+                    ov.clear();
+                    ov.push_str(s);
+                }
+                None => self.overflow = Some(s.to_owned()),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NavReadinessTracker {
     consecutive_interactive: bool,
-    loading_href: String,
+    loading_href: InlineHref,
     stable_loading_anchor_len: u64,
     stable_loading_streak: u32,
     growing_loading_active: bool,
@@ -407,15 +477,14 @@ impl NavReadinessTracker {
             self.reset_stable_loading();
             return false;
         }
-        let same_href = self.stable_loading_streak > 0 && self.loading_href == href;
+        let same_href = self.stable_loading_streak > 0 && self.loading_href.eq_str(href);
         if same_href
             && Self::is_within_stability_tolerance(self.stable_loading_anchor_len, text_len)
         {
             self.stable_loading_streak = self.stable_loading_streak.saturating_add(1);
         } else {
             if !same_href {
-                self.loading_href.clear();
-                self.loading_href.push_str(href);
+                self.loading_href.set(href);
                 self.growing_loading_active = false;
             }
             self.stable_loading_anchor_len = text_len;
@@ -626,16 +695,25 @@ impl NavReadinessTracker {
     }
 }
 
+#[inline]
 fn is_usable_target_href(
     href: &str,
     target_url: &str,
     prior_url: Option<&str>,
     title: &str,
 ) -> bool {
-    if href.is_empty()
-        || href.eq_ignore_ascii_case("about:blank")
-        || href.starts_with("chrome-error://")
+    let bytes = href.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    if (first == b'a' || first == b'A')
+        && bytes.len() == 11
+        && href.eq_ignore_ascii_case("about:blank")
     {
+        return false;
+    }
+    if first == b'c' && href.starts_with("chrome-error://") {
         return false;
     }
     // On a reused tab, never mistake the previous page for the new navigation.
