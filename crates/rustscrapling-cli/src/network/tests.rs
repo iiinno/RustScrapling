@@ -1503,3 +1503,187 @@ fn l6_01_cloudflare_jsd_beacon_on_solved_200_page_is_not_bot_wall() {
         "https://www.scrapingcourse.com/cloudflare-challenge",
     ));
 }
+
+#[test]
+fn l7_05_persisted_handoff_jar_auto_loads_and_replays_matching_cookies() {
+    use rustscrapling_http::{
+        HandoffCookie, HttpClient, HttpOptions, HttpRequest, SessionHandoffJar,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let root = std::env::temp_dir().join(format!("rs-l7-05-persisted-jar-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let jar_path = root.join("handoff_jar.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let cookie_line = req_str
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+            .unwrap_or("cookie: <none>");
+        let body = format!("<html><body><p>{cookie_line}</p></body></html>");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    let target_url = format!("http://{addr}/protected/page");
+    let saved_jar = SessionHandoffJar::default();
+    saved_jar
+        .ingest_browser_cookies(
+            &target_url,
+            None,
+            vec![HandoffCookie::new(
+                "hitl_sess",
+                "authorized_tok_464",
+                "127.0.0.1",
+            )],
+            Some(Duration::from_secs(600)),
+        )
+        .expect("ingest cookie");
+    saved_jar.save_to_path(&jar_path).expect("save 0600 jar");
+
+    let loaded = execute::load_persisted_handoff_jar(Some(&jar_path));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let client = HttpClient::new(HttpOptions::default())
+        .expect("http client")
+        .with_handoff_jar(loaded);
+    let resp = rt
+        .block_on(client.request(HttpRequest::get(&target_url)))
+        .expect("http request");
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains("hitl_sess=authorized_tok_464"), "body={body}");
+
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn l7_05_challenge_diagnostic_hitl_actionable_emits_auth_handoff_hint() {
+    let url = "https://portal.example.com/account";
+    let auth_headers = vec![("Content-Type".into(), "text/html".into())];
+    let auth_body = b"<html><body><h1>Sign in required</h1></body></html>";
+
+    let (diag, hint) = execute::hitl_handoff_hint_for_response(401, &auth_headers, auth_body, url)
+        .expect("401 should be HITL actionable");
+    assert!(diag.hitl_actionable);
+    assert!(
+        hint.contains("rscr auth handoff https://portal.example.com/account"),
+        "hint={hint}"
+    );
+
+    let err_json = json!({
+        "schema_version": 1,
+        "error": {
+            "kind": "blocked",
+            "message": "HTTP 401 Unauthorized",
+            "hint": "original hint"
+        }
+    })
+    .to_string();
+    let enriched =
+        execute::enrich_error_with_hitl_hint(err_json, 401, &auth_headers, auth_body, url);
+    let parsed: Value = serde_json::from_str(&enriched).expect("valid error json");
+    assert!(parsed["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("rscr auth handoff https://portal.example.com/account"));
+    assert_eq!(parsed["error"]["challenge"]["hitl_actionable"], true);
+    assert_eq!(
+        parsed["error"]["challenge"]["hitl_command"],
+        "rscr auth handoff https://portal.example.com/account"
+    );
+
+    // Non-HITL-actionable responses (451 GeoBlocked, 429 RateLimited) must NOT emit auth handoff hints.
+    let geo_body = b"<html><body>Unavailable for legal reasons</body></html>";
+    assert!(
+        execute::hitl_handoff_hint_for_response(451, &auth_headers, geo_body, url).is_none(),
+        "451 geo-block must not suggest auth handoff"
+    );
+    let rl_headers = vec![
+        ("Content-Type".into(), "text/plain".into()),
+        ("Retry-After".into(), "60".into()),
+    ];
+    assert!(
+        execute::hitl_handoff_hint_for_response(429, &rl_headers, b"Too Many Requests", url)
+            .is_none(),
+        "429 rate-limit must not suggest auth handoff"
+    );
+}
+
+#[test]
+fn l7_05_domain_path_predictor_plans_per_segment_and_token_budget_parses() {
+    use crate::domain_ledger::{
+        BackendObservation, DomainLedger, FetchBackend, OutcomeKind, RenderingType,
+    };
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        opts: RequestOptions,
+    }
+    let parsed = Wrapper::parse_from(["test", "--token-budget", "512"]).opts;
+    assert_eq!(parsed.output_controls.token_budget, Some(512));
+    assert!(parsed.output_controls.is_active());
+
+    let mut ledger = DomainLedger::default();
+    let t0 = 1_700_000_000u64;
+    ledger.record_observation(
+        "https://docs.example.org/guide/page1",
+        BackendObservation {
+            backend: FetchBackend::Http,
+            outcome: OutcomeKind::EffectiveSuccess,
+            latency_ms: 85,
+            meaningful_chars: 3_000,
+            timestamp_secs: t0,
+        },
+    );
+    ledger.record_observation(
+        "https://docs.example.org/playground/page1",
+        BackendObservation {
+            backend: FetchBackend::NativeChrome,
+            outcome: OutcomeKind::EffectiveSuccess,
+            latency_ms: 600,
+            meaningful_chars: 2_500,
+            timestamp_secs: t0,
+        },
+    );
+
+    let (_, guide_pred) = execute::plan_backend_and_prediction_with_ledger(
+        &ledger,
+        "https://docs.example.org/guide/page2",
+        &parsed,
+        FetchTier::Auto,
+        t0 + 10,
+    );
+    assert_eq!(
+        guide_pred.map(|p| p.rendering_type),
+        Some(RenderingType::Http)
+    );
+
+    let (_, playground_pred) = execute::plan_backend_and_prediction_with_ledger(
+        &ledger,
+        "https://docs.example.org/playground/page2",
+        &parsed,
+        FetchTier::Auto,
+        t0 + 10,
+    );
+    assert_eq!(
+        playground_pred.map(|p| p.rendering_type),
+        Some(RenderingType::Browser)
+    );
+}

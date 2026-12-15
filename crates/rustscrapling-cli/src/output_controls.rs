@@ -50,6 +50,7 @@ const OPTIONAL_HTTP_RESPONSE_KEYS: &[&str] = &[
     "archive_timestamp",
     "archive_date",
     "archive_url",
+    "token_budget",
 ];
 
 #[derive(Clone, Debug, Default, Args)]
@@ -72,6 +73,9 @@ pub struct OutputControlArgs {
     /// Wrap extracted content in explicit untrusted-data boundary markers (escaping marker collisions).
     #[arg(long)]
     pub wrap_untrusted: bool,
+    /// Cap extracted content to at most N estimated tokens, preserving heading, paragraph, and sentence boundaries (0 = unlimited).
+    #[arg(long, value_name = "TOKENS")]
+    pub token_budget: Option<usize>,
 }
 
 impl OutputControlArgs {
@@ -84,6 +88,7 @@ impl OutputControlArgs {
             || self.charts
             || self.fields.is_some()
             || self.wrap_untrusted
+            || self.token_budget.is_some()
     }
 
     /// Returns `true` when `--fields` explicitly requests `links`.
@@ -907,6 +912,49 @@ pub fn apply(
                 "html": "",
             });
         }
+        if let Some(budget) = args.token_budget {
+            if budget > 0 {
+                let current_md = document
+                    .pointer("/content/markdown")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let current_text = document
+                    .pointer("/content/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let md_res = truncate_to_token_budget(&current_md, budget);
+                let text_res = if current_text == current_md {
+                    md_res.clone()
+                } else {
+                    truncate_to_token_budget(&current_text, budget)
+                };
+                if let Some(content_obj) =
+                    document.get_mut("content").and_then(Value::as_object_mut)
+                {
+                    if content_obj.contains_key("markdown") {
+                        content_obj.insert("markdown".to_owned(), Value::String(md_res.text));
+                    }
+                    if content_obj.contains_key("text") {
+                        content_obj.insert("text".to_owned(), Value::String(text_res.text));
+                    }
+                }
+                let any_truncated = md_res.truncated || text_res.truncated;
+                if any_truncated {
+                    document["truncated"] = json!(true);
+                }
+                let kept_tokens = estimate_tokens(&current_md)
+                    .saturating_sub(md_res.omitted_tokens)
+                    .min(budget);
+                document["token_budget"] = json!({
+                    "budget": budget,
+                    "kept_tokens": kept_tokens,
+                    "omitted_tokens": md_res.omitted_tokens,
+                    "truncated": any_truncated,
+                });
+            }
+        }
     }
 
     if args.wrap_untrusted && formatted_override.is_none() {
@@ -1381,6 +1429,280 @@ pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateRe
     }
 }
 
+/// Find the largest valid UTF-8 byte offset `<= input.len()` such that
+/// `estimate_tokens(&input[..cut]) <= token_budget`.
+fn byte_offset_for_token_budget(input: &str, token_budget: usize) -> usize {
+    if token_budget == 0 || estimate_tokens(input) <= token_budget {
+        return input.len();
+    }
+    if input.is_ascii() {
+        return (token_budget.saturating_mul(4)).min(input.len());
+    }
+    // Binary search on UTF-8 byte offsets snapped to char boundaries.
+    let mut low = 0usize;
+    let mut high = input.len();
+    while low < high {
+        let mut mid = low + (high - low).div_ceil(2);
+        while mid < high && !input.is_char_boundary(mid) {
+            mid += 1;
+        }
+        if mid == high {
+            // Fall back to the previous char boundary below `high`.
+            let mut prev = high.saturating_sub(1);
+            while prev > low && !input.is_char_boundary(prev) {
+                prev -= 1;
+            }
+            if prev <= low {
+                break;
+            }
+            mid = prev;
+        }
+        if estimate_tokens(&input[..mid]) <= token_budget {
+            low = mid;
+        } else {
+            let mut next_high = mid.saturating_sub(1);
+            while next_high > low && !input.is_char_boundary(next_high) {
+                next_high -= 1;
+            }
+            high = next_high;
+        }
+    }
+    low
+}
+
+/// Find the last sentence-ending boundary byte offset `<= raw_cut_byte` within
+/// `slice = &input[..raw_cut_byte]`, avoiding mid-sentence truncation.
+fn last_sentence_boundary(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut best: Option<usize> = None;
+    for (idx, ch) in slice.char_indices() {
+        let end = idx + ch.len_utf8();
+        match ch {
+            '。' | '！' | '？' => {
+                best = Some(end);
+            }
+            '.' | '!' | '?' => {
+                // Treat ASCII sentence punctuation as a boundary only when
+                // followed by whitespace, newline, or end of slice (avoids
+                // decimals like `3.14` or domains like `docs.rs`).
+                let followed_by_break = match bytes.get(end) {
+                    None => true,
+                    Some(&b) => b.is_ascii_whitespace() || b == b')' || b == b'"' || b == b'\'',
+                };
+                if followed_by_break {
+                    let mut boundary = end;
+                    if matches!(bytes.get(boundary), Some(b')' | b'"' | b'\'')) {
+                        boundary += 1;
+                    }
+                    best = Some(boundary);
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+/// Structure-aware token-budget truncation for `--token-budget <N>` (L7-05).
+///
+/// Caps extracted Markdown/text directly in estimated tokens (`estimate_tokens`)
+/// while preserving heading (`# ...`), paragraph (`\n\n`), and sentence
+/// boundaries cleanly without mid-sentence truncation, broken code fences,
+/// sliced tables, or split Markdown links.
+pub fn truncate_to_token_budget(input: &str, token_budget: usize) -> SmartTruncateResult {
+    let original_chars = count_utf8_chars(input);
+    if token_budget == 0 || estimate_tokens(input) <= token_budget {
+        return SmartTruncateResult {
+            text: input.to_owned(),
+            truncated: false,
+            original_chars,
+            kept_chars: original_chars,
+            omitted_chars: 0,
+            omitted_tokens: 0,
+            closed_code_fence: false,
+        };
+    }
+
+    let raw_cut_byte = byte_offset_for_token_budget(input, token_budget);
+
+    #[derive(Clone, Copy)]
+    struct FenceState {
+        ch: char,
+        len: usize,
+        open_line_start: usize,
+        open_line_end: usize,
+    }
+
+    let mut active_fence: Option<FenceState> = None;
+    let mut last_section_cut: Option<usize> = None;
+    let mut last_paragraph_cut: Option<usize> = None;
+    let mut prev_line_blank = false;
+    let mut prev_line_start: usize = 0;
+    let mut prev_line_text: &str = "";
+    let mut prev_prev_line_start: usize = 0;
+    let mut prev_prev_line_text: &str = "";
+
+    let mut cut_line_start = 0usize;
+    let mut cut_line_end = input.len();
+    let mut cut_line_text = "";
+    let mut in_fence_at_cut: Option<FenceState> = None;
+
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let next_nl = input[pos..].find('\n').map(|rel| pos + rel);
+        let line_end = next_nl.unwrap_or(bytes.len());
+        let line_with_nl_end = next_nl.map(|nl| nl + 1).unwrap_or(bytes.len());
+        let line = if line_end > pos && bytes[line_end - 1] == b'\r' {
+            &input[pos..line_end - 1]
+        } else {
+            &input[pos..line_end]
+        };
+
+        let crosses_cut = raw_cut_byte >= pos && raw_cut_byte <= line_with_nl_end;
+
+        if active_fence.is_none() && pos > 0 && pos <= raw_cut_byte {
+            if is_atx_heading(line) {
+                last_section_cut = Some(pos);
+            }
+            if prev_line_blank && !line.trim().is_empty() {
+                last_paragraph_cut = Some(pos);
+            }
+        }
+
+        let mut closed_on_this_line = false;
+        if let Some(fence) = active_fence {
+            if is_fence_closer(line, fence.ch, fence.len) {
+                closed_on_this_line = true;
+                active_fence = None;
+            }
+        } else if let Some((ch, len)) = parse_fence_opener(line) {
+            active_fence = Some(FenceState {
+                ch,
+                len,
+                open_line_start: pos,
+                open_line_end: line_with_nl_end,
+            });
+        }
+
+        if crosses_cut {
+            cut_line_start = pos;
+            cut_line_end = line_end;
+            cut_line_text = line;
+            in_fence_at_cut = if closed_on_this_line {
+                None
+            } else {
+                active_fence
+            };
+            break;
+        }
+
+        prev_prev_line_start = prev_line_start;
+        prev_prev_line_text = prev_line_text;
+        prev_line_start = pos;
+        prev_line_text = line;
+        prev_line_blank = line.trim().is_empty();
+        pos = line_with_nl_end;
+    }
+
+    let min_structural_cut = raw_cut_byte * 55 / 100;
+    let min_sentence_cut = raw_cut_byte * 50 / 100;
+    let mut final_cut_byte = raw_cut_byte;
+    let mut closed_code_fence = false;
+    let mut closing_fence: Option<(char, usize)> = None;
+
+    if let Some(fence) = in_fence_at_cut {
+        if raw_cut_byte <= fence.open_line_end || cut_line_start <= fence.open_line_end {
+            final_cut_byte = fence.open_line_start;
+        } else {
+            final_cut_byte = cut_line_start;
+            closed_code_fence = true;
+            closing_fence = Some((fence.ch, fence.len));
+        }
+    } else if is_table_row(cut_line_text) || is_table_separator(cut_line_text) {
+        if raw_cut_byte < cut_line_end {
+            final_cut_byte = cut_line_start;
+            if is_table_separator(prev_line_text) && is_table_row(prev_prev_line_text) {
+                final_cut_byte = prev_prev_line_start;
+            }
+        }
+    } else if let Some(sec_cut) = last_section_cut.filter(|&c| c >= min_structural_cut && c > 0) {
+        final_cut_byte = sec_cut;
+    } else if let Some(para_cut) = last_paragraph_cut.filter(|&c| c >= min_structural_cut && c > 0)
+    {
+        final_cut_byte = para_cut;
+    } else if let Some(sent_cut) =
+        last_sentence_boundary(&input[..raw_cut_byte]).filter(|&c| c >= min_sentence_cut && c > 0)
+    {
+        final_cut_byte = sent_cut;
+    } else {
+        let rel_offset = raw_cut_byte
+            .saturating_sub(cut_line_start)
+            .min(cut_line_text.len());
+        let adjusted_rel = adjust_cut_out_of_markdown_link(cut_line_text, rel_offset);
+        final_cut_byte = cut_line_start + adjusted_rel;
+        if adjusted_rel == rel_offset
+            && final_cut_byte > cut_line_start
+            && final_cut_byte < bytes.len()
+        {
+            let before_is_ascii_word = bytes[final_cut_byte - 1].is_ascii_alphanumeric();
+            let after_is_ascii_word = bytes[final_cut_byte].is_ascii_alphanumeric();
+            if before_is_ascii_word && after_is_ascii_word {
+                if let Some(ws_rel) = cut_line_text[..rel_offset].rfind(|c: char| c.is_whitespace())
+                {
+                    if rel_offset - ws_rel <= 40 {
+                        final_cut_byte = cut_line_start + ws_rel;
+                    }
+                }
+            }
+        }
+    }
+
+    if final_cut_byte == 0 && raw_cut_byte > 0 {
+        final_cut_byte = raw_cut_byte;
+        closed_code_fence = false;
+        closing_fence = None;
+    }
+
+    let kept_body = input[..final_cut_byte].trim_end_matches(['\n', '\r', ' ', '\t']);
+    let kept_chars = count_utf8_chars(kept_body);
+    let omitted_slice = &input[final_cut_byte..];
+    let omitted_chars = original_chars.saturating_sub(kept_chars);
+    let omitted_tokens = estimate_tokens(omitted_slice).max(usize::from(omitted_chars > 0));
+
+    let extra_fence = closing_fence.map_or(0, |(_, len)| len + 1);
+    let mut text = String::with_capacity(kept_body.len() + extra_fence + 120);
+    text.push_str(kept_body);
+    if let Some((ch, len)) = closing_fence {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        for _ in 0..len {
+            text.push(ch);
+        }
+    }
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str("[... truncated ");
+    write_thousands(&mut text, omitted_chars);
+    text.push_str(" chars (~");
+    write_thousands(&mut text, omitted_tokens);
+    text.push_str(" tokens) to fit --token-budget ");
+    write_thousands(&mut text, token_budget);
+    text.push_str("; pass --token-budget 0 for full output]");
+
+    SmartTruncateResult {
+        text,
+        truncated: true,
+        original_chars,
+        kept_chars,
+        omitted_chars,
+        omitted_tokens,
+        closed_code_fence,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1661,6 +1983,77 @@ Second section begins here with additional details that exceed the budget.
         assert_eq!(format_thousands(1_000), "1,000");
         assert_eq!(format_thousands(12_400), "12,400");
         assert_eq!(format_thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn l7_05_token_budget_preserves_heading_paragraph_and_sentence_boundaries() {
+        // 1. Heading boundary preference.
+        let md_headings = "\
+# Overview
+
+RustScrapling extracts clean Markdown for agents.
+
+## Deep Dive
+
+This second section contains lots of extra words that push the document well beyond the requested token budget for testing.
+";
+        let res = truncate_to_token_budget(md_headings, 25);
+        assert!(res.truncated);
+        assert!(res.text.contains("# Overview"));
+        assert!(res
+            .text
+            .contains("RustScrapling extracts clean Markdown for agents."));
+        assert!(
+            !res.text.contains("## Deep Dive"),
+            "should snap before heading boundary:\n{}",
+            res.text
+        );
+        assert!(res.text.contains("--token-budget 25"));
+
+        // 2. Sentence boundary preference (never mid-sentence when a sentence fits).
+        let prose = "First complete sentence ends cleanly here. Second complete sentence also ends cleanly here. Third sentence is intentionally long enough to overflow the token budget mid-sentence.";
+        let res_sent = truncate_to_token_budget(prose, 28);
+        assert!(res_sent.truncated);
+        assert!(res_sent.text.starts_with(
+            "First complete sentence ends cleanly here. Second complete sentence also ends cleanly here.\n\n[... truncated"
+        ), "unexpected sentence cut:\n{}", res_sent.text);
+
+        // 3. CJK sentence boundary and zero = unlimited.
+        let cjk = "最初の文章はここで終わります。二番目の文章もここで綺麗に終わります。三番目の文章はとても長くてトークン予算を確実に超過します。";
+        let unlimited = truncate_to_token_budget(cjk, 0);
+        assert!(!unlimited.truncated);
+        assert_eq!(unlimited.text, cjk);
+
+        let cut_cjk = truncate_to_token_budget(cjk, 25);
+        assert!(cut_cjk.truncated);
+        assert!(cut_cjk.text.contains("最初の文章はここで終わります。"));
+        assert!(cut_cjk.omitted_tokens >= 1);
+
+        // 4. apply() wires --token-budget into document JSON + truncated flag.
+        let mut doc = json!({
+            "schema_version": 1,
+            "url": "https://example.com/guide",
+            "status": 200,
+            "tier": "http",
+            "content": {
+                "markdown": prose,
+                "text": prose,
+                "html": "<p>ignored</p>",
+            },
+            "truncated": false,
+        });
+        let args = OutputControlArgs {
+            token_budget: Some(28),
+            ..Default::default()
+        };
+        assert!(args.is_active());
+        let override_out = apply(&mut doc, &args, OutputFormat::Json, None).unwrap();
+        assert!(override_out.is_none());
+        assert_eq!(doc["truncated"], true);
+        assert_eq!(doc["token_budget"]["budget"], 28);
+        assert_eq!(doc["token_budget"]["truncated"], true);
+        let kept_md = doc["content"]["markdown"].as_str().unwrap();
+        assert!(kept_md.contains("--token-budget 28"));
     }
 
     #[test]

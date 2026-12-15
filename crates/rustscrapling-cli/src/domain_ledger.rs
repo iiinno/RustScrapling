@@ -1283,6 +1283,22 @@ pub fn choose_optimal_backend(
 /// Returns `Cow::Borrowed` on already-normalized lowercase domains (zero allocation).
 #[inline]
 pub fn normalize_domain(domain_or_url: &str) -> Cow<'_, str> {
+    let (host, _) = extract_host_and_first_segment(domain_or_url);
+    host
+}
+
+/// Maximum byte length retained for a first path segment key in [`RenderingTypePredictor`].
+const MAX_FIRST_SEGMENT_BYTES: usize = 64;
+
+/// Extract `(normalized_host, first_path_segment)` from a URL or host string.
+///
+/// Returns `Cow::Borrowed` for already-lowercase hosts and a borrowed `&str`
+/// slice for the first non-empty path segment (e.g. `docs.rs/tokio/latest` ->
+/// `("docs.rs", "tokio")`, `github.com/issues/123` -> `("github.com", "issues")`,
+/// `example.com/` -> `("example.com", "")`). **Zero heap allocations** on
+/// already-lowercase URLs.
+#[inline]
+pub fn extract_host_and_first_segment(domain_or_url: &str) -> (Cow<'_, str>, &str) {
     let trimmed = domain_or_url.trim();
     let bytes = trimmed.as_bytes();
     let without_scheme = if bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
@@ -1314,10 +1330,368 @@ pub fn normalize_domain(domain_or_url: &str) -> Cow<'_, str> {
         }
     };
     let host = host.trim_end_matches('.');
-    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+    let host_cow = if host.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(host.to_ascii_lowercase())
     } else {
         Cow::Borrowed(host)
+    };
+
+    let mut first_segment = "";
+    if authority_end < ws_bytes.len() && ws_bytes[authority_end] == b'/' {
+        let after_slash = &without_scheme[authority_end + 1..];
+        let trimmed_path = after_slash.trim_start_matches('/');
+        let seg_end = trimmed_path
+            .as_bytes()
+            .iter()
+            .position(|&b| b == b'/' || b == b'?' || b == b'#')
+            .unwrap_or(trimmed_path.len());
+        let raw_seg = &trimmed_path[..seg_end];
+        if raw_seg.len() <= MAX_FIRST_SEGMENT_BYTES {
+            first_segment = raw_seg;
+        } else {
+            let mut cut = MAX_FIRST_SEGMENT_BYTES;
+            while cut > 0 && !raw_seg.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            first_segment = &raw_seg[..cut];
+        }
+    }
+
+    (host_cow, first_segment)
+}
+
+/// High-level rendering tier predicted by [`RenderingTypePredictor`] (L7-05).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RenderingType {
+    /// Direct HTTP response without JS execution.
+    Http = 0,
+    /// Tier 1.5 zero-browser SSR hydration (`__NEXT_DATA__`, JSON-LD, etc.).
+    Tier15 = 1,
+    /// Full browser rendering (Native Chrome / CDP).
+    Browser = 2,
+}
+
+impl RenderingType {
+    pub const COUNT: usize = 3;
+    pub const ALL: [Self; Self::COUNT] = [Self::Http, Self::Tier15, Self::Browser];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn from_fetch_backend(backend: FetchBackend) -> Self {
+        match backend {
+            FetchBackend::Http => Self::Http,
+            FetchBackend::Tier15Ssr => Self::Tier15,
+            FetchBackend::NativeChrome | FetchBackend::Obscura => Self::Browser,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub const fn to_fetch_backend(self) -> FetchBackend {
+        match self {
+            Self::Http => FetchBackend::Http,
+            Self::Tier15 => FetchBackend::Tier15Ssr,
+            Self::Browser => FetchBackend::NativeChrome,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Tier15 => "tier15",
+            Self::Browser => "browser",
+        }
+    }
+}
+
+/// Configuration for the domain + first-path-segment [`RenderingTypePredictor`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PredictorConfig {
+    /// EWMA smoothing factor (`0.40` default).
+    pub ewma_alpha: f64,
+    /// Initial confidence assigned on the first observed success (`0.75` default)
+    /// so 2nd+ pages on the same `(host, first_path_segment)` skip wasted tier fallbacks.
+    pub initial_success_score: f64,
+    /// Minimum time-decayed EWMA confidence required to emit a prediction (`0.65` default).
+    pub min_confidence: f64,
+    /// Exponential half-life in seconds for decaying stale entries (`1800` = 30 min default).
+    pub stale_half_life_secs: u64,
+    /// Hard TTL in seconds after which stale entries return `None` (`86_400` = 24h default).
+    pub max_ttl_secs: u64,
+    /// Bounded entry capacity (`8_192` default).
+    pub max_entries: usize,
+}
+
+impl Default for PredictorConfig {
+    fn default() -> Self {
+        Self {
+            ewma_alpha: 0.40,
+            initial_success_score: 0.75,
+            min_confidence: 0.65,
+            stale_half_life_secs: 1_800,
+            max_ttl_secs: 86_400,
+            max_entries: 8_192,
+        }
+    }
+}
+
+/// Per-`(host, first_path_segment)` EWMA confidence state.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct RenderingTypeEntry {
+    pub scores: [f64; RenderingType::COUNT],
+    pub observations: u64,
+    pub last_updated_secs: u64,
+}
+
+/// Actionable rendering-tier prediction returned by [`RenderingTypePredictor::predict`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RenderingPrediction {
+    pub rendering_type: RenderingType,
+    pub confidence: f64,
+    pub observations: u64,
+    pub matched_segment: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PredictorKey {
+    host: String,
+    segment: String,
+}
+
+trait PredictorKeyLookup {
+    fn key_parts(&self) -> (&str, &str);
+}
+
+impl PredictorKeyLookup for PredictorKey {
+    #[inline]
+    fn key_parts(&self) -> (&str, &str) {
+        (self.host.as_str(), self.segment.as_str())
+    }
+}
+
+struct PredictorKeyRef<'a> {
+    host: &'a str,
+    segment: &'a str,
+}
+
+impl PredictorKeyLookup for PredictorKeyRef<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, &str) {
+        (self.host, self.segment)
+    }
+}
+
+impl PartialEq for dyn PredictorKeyLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let (ah, as_) = self.key_parts();
+        let (bh, bs) = other.key_parts();
+        as_ == bs && ah == bh
+    }
+}
+
+impl Eq for dyn PredictorKeyLookup + '_ {}
+
+impl std::hash::Hash for dyn PredictorKeyLookup + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (h, s) = self.key_parts();
+        state.write(h.as_bytes());
+        state.write_u8(0xff);
+        state.write(s.as_bytes());
+    }
+}
+
+impl std::hash::Hash for PredictorKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn PredictorKeyLookup).hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PredictorKeyLookup + 'a> for PredictorKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn PredictorKeyLookup + 'a) {
+        self
+    }
+}
+
+/// Lightweight, zero-allocation-lookup rendering-tier predictor keyed by
+/// `(host, first_path_segment)` (e.g. `docs.rs/tokio` vs `github.com/issues`)
+/// using EWMA confidence with exponential stale-entry decay (L7-05).
+#[derive(Clone, Debug)]
+pub struct RenderingTypePredictor {
+    entries: HashMap<PredictorKey, RenderingTypeEntry>,
+    pub config: PredictorConfig,
+}
+
+impl Default for RenderingTypePredictor {
+    fn default() -> Self {
+        Self::new(PredictorConfig::default())
+    }
+}
+
+impl RenderingTypePredictor {
+    pub fn new(config: PredictorConfig) -> Self {
+        Self {
+            entries: HashMap::new(),
+            config,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Zero-allocation lookup predicting the best [`RenderingType`] for `url_or_host`
+    /// at `now_secs`, applying exponential stale-entry decay.
+    #[inline]
+    pub fn predict(&self, url_or_host: &str, now_secs: u64) -> Option<RenderingPrediction> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let (host, segment) = extract_host_and_first_segment(url_or_host);
+        if host.is_empty() {
+            return None;
+        }
+        let lookup = PredictorKeyRef {
+            host: host.as_ref(),
+            segment,
+        };
+        let entry = self.entries.get(&lookup as &dyn PredictorKeyLookup)?;
+        let age = now_secs.saturating_sub(entry.last_updated_secs);
+        if age >= self.config.max_ttl_secs {
+            return None;
+        }
+        let decay = if age == 0 {
+            1.0
+        } else {
+            let hl = self.config.stale_half_life_secs.max(1) as f64;
+            (-(age as f64) / hl).exp2()
+        };
+
+        let mut best_type = RenderingType::Http;
+        let mut raw_best = 0.0f64;
+        for rt in RenderingType::ALL {
+            let s = entry.scores[rt.index()];
+            if s > raw_best {
+                raw_best = s;
+                best_type = rt;
+            }
+        }
+        let best_score = raw_best * decay;
+        if best_score >= self.config.min_confidence {
+            Some(RenderingPrediction {
+                rendering_type: best_type,
+                confidence: best_score,
+                observations: entry.observations,
+                matched_segment: !segment.is_empty(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Record an observed rendering outcome for `(host, first_path_segment)`,
+    /// decaying any prior stale EWMA scores before applying the new sample.
+    pub fn record(
+        &mut self,
+        url_or_host: &str,
+        rendering_type: RenderingType,
+        success: bool,
+        now_secs: u64,
+    ) {
+        let (host, segment) = extract_host_and_first_segment(url_or_host);
+        if host.is_empty() {
+            return;
+        }
+        let alpha = self.config.ewma_alpha.clamp(0.05, 1.0);
+        let init_score = self.config.initial_success_score.clamp(0.1, 1.0);
+        let hl = self.config.stale_half_life_secs.max(1) as f64;
+        let max_ttl = self.config.max_ttl_secs;
+
+        let apply_update = |entry: &mut RenderingTypeEntry| {
+            let age = now_secs.saturating_sub(entry.last_updated_secs);
+            if entry.observations > 0 {
+                if age >= max_ttl {
+                    entry.scores = [0.0; RenderingType::COUNT];
+                } else if age > 0 {
+                    let decay = (-(age as f64) / hl).exp2();
+                    for s in &mut entry.scores {
+                        *s *= decay;
+                    }
+                }
+            }
+            let idx = rendering_type.index();
+            if success {
+                if entry.observations == 0 || entry.scores[idx] < 1e-6 {
+                    entry.scores[idx] = init_score;
+                } else {
+                    entry.scores[idx] = alpha * 1.0 + (1.0 - alpha) * entry.scores[idx];
+                }
+                // Dampen competing tiers slightly so a newly winning tier takes over cleanly.
+                for (i, s) in entry.scores.iter_mut().enumerate() {
+                    if i != idx {
+                        *s *= 1.0 - alpha * 0.5;
+                    }
+                }
+            } else {
+                entry.scores[idx] *= 1.0 - alpha;
+            }
+            entry.observations = entry.observations.saturating_add(1);
+            entry.last_updated_secs = entry.last_updated_secs.max(now_secs);
+        };
+
+        let lookup = PredictorKeyRef {
+            host: host.as_ref(),
+            segment,
+        };
+        if let Some(existing) = self.entries.get_mut(&lookup as &dyn PredictorKeyLookup) {
+            apply_update(existing);
+            return;
+        }
+        if self.entries.len() >= self.config.max_entries.max(1) {
+            self.evict_oldest();
+        }
+        let mut entry = RenderingTypeEntry::default();
+        apply_update(&mut entry);
+        self.entries.insert(
+            PredictorKey {
+                host: host.into_owned(),
+                segment: segment.to_owned(),
+            },
+            entry,
+        );
+    }
+
+    /// Remove entries whose age exceeds `max_ttl_secs`. Returns the number pruned.
+    #[allow(dead_code)]
+    pub fn prune_stale(&mut self, now_secs: u64) -> usize {
+        let before = self.entries.len();
+        let max_ttl = self.config.max_ttl_secs;
+        self.entries
+            .retain(|_, entry| now_secs.saturating_sub(entry.last_updated_secs) < max_ttl);
+        before - self.entries.len()
+    }
+
+    fn evict_oldest(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_updated_secs)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest {
+            self.entries.remove(&k);
+        }
     }
 }
 
@@ -1325,6 +1699,7 @@ pub fn normalize_domain(domain_or_url: &str) -> Cow<'_, str> {
 #[derive(Clone, Debug)]
 pub struct DomainLedger {
     domains: HashMap<String, DomainBanditState>,
+    pub predictor: RenderingTypePredictor,
     pub config: GraduationConfig,
     pub max_domains: usize,
 }
@@ -1341,9 +1716,34 @@ impl DomainLedger {
     pub fn new(config: GraduationConfig) -> Self {
         Self {
             domains: HashMap::new(),
+            predictor: RenderingTypePredictor::default(),
             config,
             max_domains: Self::DEFAULT_MAX_DOMAINS,
         }
+    }
+
+    /// Zero-allocation `(host, first_path_segment)` rendering-type prediction.
+    #[inline]
+    pub fn predict_rendering_type(
+        &self,
+        url_or_host: &str,
+        now_secs: u64,
+    ) -> Option<RenderingPrediction> {
+        self.predictor.predict(url_or_host, now_secs)
+    }
+
+    /// Record a rendering outcome into the `(host, first_path_segment)` predictor.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn record_rendering_outcome(
+        &mut self,
+        url_or_host: &str,
+        rendering_type: RenderingType,
+        success: bool,
+        now_secs: u64,
+    ) {
+        self.predictor
+            .record(url_or_host, rendering_type, success, now_secs);
     }
 
     #[allow(dead_code)]
@@ -1395,12 +1795,19 @@ impl DomainLedger {
         }
     }
 
-    /// Record a fetch observation for `domain_or_url` and update its bandit / graduation state.
+    /// Record a fetch observation for `domain_or_url` and update its bandit / graduation state
+    /// as well as the `(host, first_path_segment)` [`RenderingTypePredictor`].
     pub fn record_observation(
         &mut self,
         domain_or_url: &str,
         obs: BackendObservation,
     ) -> GraduationDecision {
+        self.predictor.record(
+            domain_or_url,
+            RenderingType::from_fetch_backend(obs.backend),
+            obs.outcome.is_effective_success(),
+            obs.timestamp_secs,
+        );
         let key = normalize_domain(domain_or_url);
         if key.is_empty() {
             let mut empty = DomainBanditState::default();
@@ -2197,5 +2604,170 @@ mod tests {
         );
         assert_eq!(sel.primary, FetchBackend::Obscura);
         assert_eq!(sel.fallbacks().count(), 0);
+    }
+
+    #[test]
+    fn l7_05_rendering_type_predictor_keys_by_host_and_first_path_segment_with_decay() {
+        assert_eq!(
+            extract_host_and_first_segment("https://docs.rs/tokio/latest/tokio/"),
+            (Cow::Borrowed("docs.rs"), "tokio")
+        );
+        assert_eq!(
+            extract_host_and_first_segment("https://github.com/issues/464?sort=new#top"),
+            (Cow::Borrowed("github.com"), "issues")
+        );
+        assert_eq!(
+            extract_host_and_first_segment("https://EXAMPLE.COM:443/"),
+            (Cow::Owned("example.com".to_owned()), "")
+        );
+
+        let mut pred = RenderingTypePredictor::default();
+        let t0 = 1_700_000_000u64;
+
+        // Same host, two distinct path segments: /docs works on HTTP, /app needs Browser.
+        pred.record(
+            "https://site.example/docs/intro",
+            RenderingType::Http,
+            true,
+            t0,
+        );
+        pred.record(
+            "https://site.example/app/home",
+            RenderingType::Http,
+            false,
+            t0,
+        );
+        pred.record(
+            "https://site.example/app/home",
+            RenderingType::Browser,
+            true,
+            t0,
+        );
+
+        // 2nd page on /docs predicts Http; 2nd page on /app predicts Browser!
+        let p_docs = pred
+            .predict("https://site.example/docs/getting-started", t0 + 5)
+            .expect("docs segment prediction");
+        assert_eq!(p_docs.rendering_type, RenderingType::Http);
+        assert!(p_docs.matched_segment);
+        assert!(p_docs.confidence >= pred.config.min_confidence);
+
+        let p_app = pred
+            .predict("https://site.example/app/settings", t0 + 5)
+            .expect("app segment prediction");
+        assert_eq!(p_app.rendering_type, RenderingType::Browser);
+        assert!(p_app.matched_segment);
+        assert!(p_app.confidence >= pred.config.min_confidence);
+
+        // Unseen segment on the same host returns None (no cross-segment pollution).
+        assert!(pred
+            .predict("https://site.example/pricing/enterprise", t0 + 5)
+            .is_none());
+
+        // Tier15 outcome is tracked independently.
+        pred.record(
+            "https://shop.example/products/123",
+            RenderingType::Tier15,
+            true,
+            t0,
+        );
+        let p_shop = pred
+            .predict("https://shop.example/products/456", t0 + 1)
+            .expect("tier15 prediction");
+        assert_eq!(p_shop.rendering_type, RenderingType::Tier15);
+
+        // Stale entries decay cleanly below min_confidence after ~1 half-life (1800s)
+        // and expire completely at max_ttl_secs.
+        assert!(pred
+            .predict("https://site.example/app/settings", t0 + 3_600)
+            .is_none());
+        assert_eq!(pred.prune_stale(t0 + 90_000), 3);
+        assert_eq!(pred.entry_count(), 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_l7_05_rendering_type_predictor() {
+        const N: usize = 100_000;
+        let t0 = 1_700_000_000u64;
+        let urls: Vec<String> = (0..256)
+            .map(|i| {
+                format!(
+                    "https://site-{}.example.test/seg-{}/page-{}",
+                    i % 32,
+                    i % 8,
+                    i
+                )
+            })
+            .collect();
+
+        // Build zero-alloc RenderingTypePredictor AND a baseline allocating HashMap<(String, String), RenderingTypeEntry>.
+        let mut pred = RenderingTypePredictor::default();
+        let mut naive_map: HashMap<(String, String), RenderingTypeEntry> = HashMap::new();
+        for (i, u) in urls.iter().enumerate() {
+            let rt = RenderingType::ALL[i % RenderingType::COUNT];
+            pred.record(u, rt, true, t0);
+            let (h, s) = extract_host_and_first_segment(u);
+            let mut entry = RenderingTypeEntry::default();
+            entry.scores[rt.index()] = 0.75;
+            entry.observations = 1;
+            entry.last_updated_secs = t0;
+            naive_map.insert((h.into_owned(), s.to_owned()), entry);
+        }
+
+        // Before (allocating tuple key lookup + identical decay & best-tier scoring)
+        let hl = pred.config.stale_half_life_secs.max(1) as f64;
+        let t_before = Instant::now();
+        let mut acc_before = 0usize;
+        for i in 0..N {
+            let u = &urls[i & 255];
+            let now = t0 + (i as u64 % 30);
+            let (h, s) = extract_host_and_first_segment(u);
+            if let Some(entry) = naive_map.get(&(h.into_owned(), s.to_owned())) {
+                let age = now.saturating_sub(entry.last_updated_secs);
+                let decay = if age == 0 {
+                    1.0
+                } else {
+                    (-(age as f64) / hl).exp2()
+                };
+                let mut best_idx = 0usize;
+                let mut raw_best = 0.0f64;
+                for rt in RenderingType::ALL {
+                    let score = entry.scores[rt.index()];
+                    if score > raw_best {
+                        raw_best = score;
+                        best_idx = rt.index();
+                    }
+                }
+                if raw_best * decay >= pred.config.min_confidence {
+                    acc_before = acc_before.wrapping_add(best_idx);
+                }
+            }
+        }
+        black_box(acc_before);
+        let before_elapsed = t_before.elapsed();
+
+        // After (zero-alloc RenderingTypePredictor::predict)
+        let t_after = Instant::now();
+        let mut acc_after = 0usize;
+        for i in 0..N {
+            let u = &urls[i & 255];
+            if let Some(p) = pred.predict(u, t0 + (i as u64 % 30)) {
+                acc_after = acc_after.wrapping_add(p.rendering_type.index());
+            }
+        }
+        black_box(acc_after);
+        let after_elapsed = t_after.elapsed();
+
+        let before_ns = before_elapsed.as_nanos() as f64 / N as f64;
+        let after_ns = after_elapsed.as_nanos() as f64 / N as f64;
+        println!(
+            "\nBENCH RenderingTypePredictor (N = {N}): before(alloc) = {:.1} ns/op ({:.3} ms) | after(zero-alloc) = {:.1} ns/op ({:.3} ms) | speedup = {:.2}x",
+            before_ns,
+            before_elapsed.as_secs_f64() * 1_000.0,
+            after_ns,
+            after_elapsed.as_secs_f64() * 1_000.0,
+            before_ns / after_ns.max(0.1),
+        );
     }
 }

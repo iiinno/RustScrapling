@@ -132,7 +132,7 @@ Extract, Select & Playbooks:
   playbook  Auto-API distill, HAR-to-API adapter (`playbook adapter`), and plugins (`playbook list|run`)
 
 Auth & Daemon:
-  auth      Dedicated login browser profiles, domain grants, and encrypted Auth Vault (`auth vault`)
+  auth      Dedicated login browser profiles, HITL session handoff (`auth handoff`), grants, and Auth Vault (`auth vault`)
   daemon    Shared fetch daemon, sessions (`daemon session`), network log, and tier learning
 
 AI, Setup & Diagnostics:
@@ -146,7 +146,7 @@ Options:
 {options}
 AI agent defaults:
   JSON stdout (`schema_version: 1`); stderr JSON errors include `body_excerpt` on 4xx/5xx.
-  Flags: `--md`, `--format json|md|text|html`, `--outline`, `--section Q`, `--query Q`, `--fields K`, `--max-chars N`, `-o FILE`, `--wrap-untrusted`, `--stdin`.
+  Flags: `--md`, `--format json|md|text|html`, `--outline`, `--section Q`, `--query Q`, `--fields K`, `--max-chars N`, `--token-budget N`, `-o FILE`, `--wrap-untrusted`, `--stdin`.
   Exit codes: 0 ok | 1 other | 2 invalid args | 3 transient/retryable | 4 blocked/WAF | 5 auth | 6 empty/render.
   Guide: `rscr skills get --compact`.
 ";
