@@ -36,7 +36,8 @@ pub use coherence::{
     check_header_coherence_zero_alloc, infer_ua_mobile, infer_ua_platform, parse_ua_token_major,
     validate_header_coherence, validate_request_coherence, BrowserFamily, CoherenceMismatch,
     CoherentFingerprintProfile, HandoffCookie, HeaderCoherenceIssue, HeaderCoherenceReport,
-    PlatformMetadata, SessionHandoffJar,
+    PlatformMetadata, SessionHandoffJar, CHROME_ACCEPT_ENCODING, CHROME_NAVIGATION_ACCEPT,
+    CHROME_NAVIGATION_HEADER_ORDER,
 };
 pub(crate) use decode::header_value_to_string;
 pub use decode::{
@@ -808,18 +809,22 @@ impl HttpClient {
     /// Zero-allocation pre-flight check verifying that `request` headers are
     /// coherent with this client's TLS impersonation profile.
     pub fn validate_coherence(&self, request: &HttpRequest) -> Result<(), CoherenceMismatch> {
-        if let Some(profile) = self.coherent_profile() {
-            profile.check_request_zero_alloc(request)
-        } else {
-            check_header_coherence_zero_alloc(
-                request
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
-                None,
-                None,
-            )
+        if let Some(ref profile) = self.coherent_profile {
+            return profile.check_request_zero_alloc(request);
         }
+        if let Some(name) = self.options.impersonate.as_deref() {
+            if let Ok(profile) = CoherentFingerprintProfile::from_impersonate_arc(name) {
+                return profile.check_request_zero_alloc(request);
+            }
+        }
+        check_header_coherence_zero_alloc(
+            request
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            None,
+            None,
+        )
     }
 
     /// Explicitly execute `request` with any matching [`SessionHandoffJar`]
@@ -835,18 +840,21 @@ impl HttpClient {
         let mut handoff_applied = false;
         if let Some(ref jar) = self.handoff_jar {
             if let Ok(parsed) = Url::parse(&request.url) {
-                if jar.has_active_session(&parsed) {
-                    handoff_applied = jar.apply_to_request(&mut request)?;
-                }
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                handoff_applied =
+                    jar.apply_to_request_with_url(&mut request, &parsed, Instant::now(), now_unix)?;
             }
         }
         if !handoff_applied {
             if let Some(ref profile) = self.coherent_profile {
-                for (name, value) in profile.to_header_pairs() {
+                profile.for_each_identity_header(|name, value| {
                     if !request.headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
                         request.headers.insert(name.to_owned(), value.to_owned());
                     }
-                }
+                });
             }
         }
         Ok(request)
@@ -1532,13 +1540,21 @@ impl HttpClient {
                         )
                         .with_status(status));
                     }
-                    let initial_cap = content_length
-                        .map(|len| {
-                            len.min(self.options.max_body_bytes as u64).min(1024 * 1024) as usize
-                        })
-                        .unwrap_or_else(|| self.options.max_body_bytes.min(64 * 1024));
-                    let mut body = Vec::with_capacity(initial_cap);
+                    let mut body: Vec<u8> = if let Some(len) = content_length {
+                        if len == 0 {
+                            Vec::new()
+                        } else {
+                            Vec::with_capacity(
+                                len.min(self.options.max_body_bytes as u64)
+                                    .min(decode::MAX_PRESIZED_BODY_CAP as u64)
+                                    as usize,
+                            )
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     let mut stream = response.bytes_stream();
+                    let mut first_deferred: Option<bytes::Bytes> = None;
                     while let Some(chunk) =
                         tokio::time::timeout_at(deadline, stream.next())
                             .await
@@ -1546,6 +1562,48 @@ impl HttpClient {
                     {
                         let chunk = chunk
                             .map_err(|error| HttpError::from_wreq(error).with_status(status))?;
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        if body.is_empty() && first_deferred.is_none() {
+                            if chunk.len() > self.options.max_body_bytes {
+                                return Err(HttpError::new(
+                                    ErrorKind::BodyTooLarge,
+                                    "response exceeded configured body limit",
+                                )
+                                .with_status(status));
+                            }
+                            if content_length.is_none() {
+                                // Defer allocation until we know whether the response is
+                                // single-chunk (zero-copy `Vec::from`) or multi-chunk
+                                // (pre-sized decompression buffer).
+                                first_deferred = Some(chunk);
+                                continue;
+                            }
+                            if content_length == Some(chunk.len() as u64) {
+                                body = Vec::from(chunk);
+                                continue;
+                            }
+                        }
+                        if let Some(first) = first_deferred.take() {
+                            let combined = first.len().saturating_add(chunk.len());
+                            if combined > self.options.max_body_bytes {
+                                return Err(HttpError::new(
+                                    ErrorKind::BodyTooLarge,
+                                    "response exceeded configured body limit",
+                                )
+                                .with_status(status));
+                            }
+                            let cap = decode::pre_sized_stream_capacity(
+                                combined,
+                                self.options.max_body_bytes,
+                            )
+                            .max(combined);
+                            body = Vec::with_capacity(cap);
+                            body.extend_from_slice(&first);
+                            body.extend_from_slice(&chunk);
+                            continue;
+                        }
                         if chunk.len() > self.options.max_body_bytes.saturating_sub(body.len()) {
                             return Err(HttpError::new(
                                 ErrorKind::BodyTooLarge,
@@ -1554,6 +1612,9 @@ impl HttpClient {
                             .with_status(status));
                         }
                         body.extend_from_slice(&chunk);
+                    }
+                    if let Some(first) = first_deferred {
+                        body = Vec::from(first);
                     }
                     if let Some(trace) = &self.trace {
                         trace.request(metrics::Attempt {
@@ -1735,29 +1796,39 @@ fn canonical_header_order(profile_key: &str) -> &'static [&'static str] {
     }
 }
 
-pub(crate) fn resolve_impersonate_profile(profile: &str) -> Result<(String, Profile), HttpError> {
+pub(crate) fn resolve_impersonate_profile_ref(
+    profile: &str,
+) -> Result<(Cow<'_, str>, Profile), HttpError> {
     let trimmed = profile.trim();
-    let mut normalized = String::with_capacity(trimmed.len());
-    for b in trimmed.bytes() {
-        if b != b'_' && b != b'-' {
-            normalized.push(b.to_ascii_lowercase() as char);
+    let needs_norm = trimmed
+        .bytes()
+        .any(|b| b == b'_' || b == b'-' || b.is_ascii_uppercase());
+    let normalized: Cow<'_, str> = if needs_norm {
+        let mut s = String::with_capacity(trimmed.len());
+        for b in trimmed.bytes() {
+            if b != b'_' && b != b'-' {
+                s.push(b.to_ascii_lowercase() as char);
+            }
         }
-    }
-    let key = match normalized.as_str() {
-        "chrome" => "chrome149",
-        "firefox" => "firefox151",
-        "safari" => "safari26",
-        "edge" => "edge148",
-        "opera" => "opera130",
-        other => other,
+        Cow::Owned(s)
+    } else {
+        Cow::Borrowed(trimmed)
     };
-    let Some(&wreq_profile) = profile_map().get(key) else {
+    let canonical: Cow<'_, str> = match normalized.as_ref() {
+        "chrome" => Cow::Borrowed("chrome149"),
+        "firefox" => Cow::Borrowed("firefox151"),
+        "safari" => Cow::Borrowed("safari26"),
+        "edge" => Cow::Borrowed("edge148"),
+        "opera" => Cow::Borrowed("opera130"),
+        _ => normalized,
+    };
+    let Some(&wreq_profile) = profile_map().get(canonical.as_ref()) else {
         return Err(HttpError::new(
             ErrorKind::InvalidRequest,
-            format!("unsupported impersonate profile: {key}"),
+            format!("unsupported impersonate profile: {canonical}"),
         ));
     };
-    Ok((key.to_owned(), wreq_profile))
+    Ok((canonical, wreq_profile))
 }
 
 fn emulation(
@@ -1765,7 +1836,7 @@ fn emulation(
     headers: bool,
     protocol: Protocol,
 ) -> Result<wreq::Emulation, HttpError> {
-    let (key, profile) = resolve_impersonate_profile(profile)?;
+    let (key, profile) = resolve_impersonate_profile_ref(profile)?;
 
     let mut emu = Emulation::builder()
         .profile(profile)
@@ -1793,11 +1864,12 @@ fn emulation(
     }
 
     // `wreq-util` populates `default_headers` in a hash-ordered `HeaderMap` but
-    // leaves `orig_headers` empty. Preserve canonical browser header order when
-    // browser headers are enabled (only headers present on a request are sent).
-    if headers && emu.orig_headers.is_empty() {
+    // leaves `orig_headers` empty (or unaligned with navigation order). Enforce
+    // exact canonical browser header order whenever browser headers are enabled
+    // (only headers present on a request are emitted on the wire).
+    if headers {
         let mut order = OrigHeaderMap::new();
-        for name in canonical_header_order(&key) {
+        for name in canonical_header_order(key.as_ref()) {
             order.insert(*name);
         }
         emu.orig_headers = order;

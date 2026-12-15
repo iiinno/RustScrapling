@@ -21,10 +21,41 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
+use wreq::header::{HeaderMap, HeaderName, HeaderValue};
 use wreq::IntoEmulation;
 use wreq_util::Emulation;
 
 use crate::{ErrorKind, HttpError, HttpRequest};
+
+/// Exact Chrome document navigation header order.
+///
+/// Optional contextual headers (`referer`, `priority`, `cookie`) follow in
+/// [`crate::canonical_header_order`].
+pub const CHROME_NAVIGATION_HEADER_ORDER: [&str; 12] = [
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "accept",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-user",
+    "sec-fetch-dest",
+    "accept-encoding",
+    "accept-language",
+];
+
+/// Canonical Chrome document navigation `Accept` header value.
+pub const CHROME_NAVIGATION_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+/// Canonical Chrome / Firefox `Accept-Encoding` header value.
+pub const CHROME_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
+const FIREFOX_NAVIGATION_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const SAFARI_NAVIGATION_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const SAFARI_ACCEPT_ENCODING: &str = "gzip, deflate, br";
 
 /// Single header coherence contradiction detected by [`validate_header_coherence`].
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -206,8 +237,9 @@ pub struct CoherentFingerprintProfile {
     pub platform: PlatformMetadata,
 }
 
-fn profile_cache() -> &'static RwLock<HashMap<String, CoherentFingerprintProfile>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, CoherentFingerprintProfile>>> = OnceLock::new();
+fn profile_cache() -> &'static RwLock<HashMap<String, Arc<CoherentFingerprintProfile>>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Arc<CoherentFingerprintProfile>>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -216,11 +248,17 @@ impl CoherentFingerprintProfile {
     /// impersonation profile name (e.g. `"chrome"`, `"chrome_149"`, `"edge"`,
     /// `"firefox"`, `"safari"`).
     pub fn from_impersonate(profile: &str) -> Result<Self, HttpError> {
-        let (canonical_key, wreq_profile) = crate::resolve_impersonate_profile(profile)?;
+        Self::from_impersonate_arc(profile).map(|arc| (*arc).clone())
+    }
+
+    /// Cached `Arc`-backed variant of [`Self::from_impersonate`] that avoids
+    /// cloning the profile's header `String`s on hot lookup paths.
+    pub fn from_impersonate_arc(profile: &str) -> Result<Arc<Self>, HttpError> {
+        let (canonical_key, wreq_profile) = crate::resolve_impersonate_profile_ref(profile)?;
 
         if let Ok(guard) = profile_cache().read() {
-            if let Some(cached) = guard.get(&canonical_key) {
-                return Ok(cached.clone());
+            if let Some(cached) = guard.get(canonical_key.as_ref()) {
+                return Ok(Arc::clone(cached));
             }
         }
 
@@ -239,13 +277,13 @@ impl CoherentFingerprintProfile {
                 .map(str::to_owned)
         };
 
-        let family = BrowserFamily::from_profile_key(&canonical_key);
+        let family = BrowserFamily::from_profile_key(canonical_key.as_ref());
         let raw_ua = header_str("user-agent").unwrap_or_else(|| {
-            synthesize_fallback_ua(family, extract_trailing_version(&canonical_key))
+            synthesize_fallback_ua(family, extract_trailing_version(canonical_key.as_ref()))
         });
 
         let major_version = extract_ua_major_for_family(&raw_ua, family)
-            .or_else(|| extract_trailing_version(&canonical_key));
+            .or_else(|| extract_trailing_version(canonical_key.as_ref()));
 
         let accept_language =
             header_str("accept-language").unwrap_or_else(|| "en-US,en;q=0.9".to_owned());
@@ -285,8 +323,9 @@ impl CoherentFingerprintProfile {
             .unwrap_or("en-US")
             .to_owned();
 
-        let derived = Self {
-            impersonate_profile: canonical_key.clone(),
+        let key_owned = canonical_key.into_owned();
+        let derived = Arc::new(Self {
+            impersonate_profile: key_owned.clone(),
             family,
             major_version,
             user_agent: raw_ua,
@@ -301,10 +340,10 @@ impl CoherentFingerprintProfile {
                 mobile,
                 locale,
             },
-        };
+        });
 
         if let Ok(mut guard) = profile_cache().write() {
-            guard.insert(canonical_key, derived.clone());
+            guard.insert(key_owned, Arc::clone(&derived));
         }
 
         Ok(derived)
@@ -373,19 +412,170 @@ impl CoherentFingerprintProfile {
         self
     }
 
-    /// Return a zero-String-allocation view of this profile's coherent headers.
+    /// Zero-allocation iterator over this profile's coherent identity headers
+    /// in canonical browser wire order.
+    #[inline]
+    pub fn for_each_identity_header<'a, F>(&'a self, mut emit: F)
+    where
+        F: FnMut(&'static str, &'a str),
+    {
+        if self.family.is_chromium() {
+            if let Some(ref ch_ua) = self.sec_ch_ua {
+                emit("sec-ch-ua", ch_ua.as_str());
+            }
+            if let Some(ref ch_mobile) = self.sec_ch_ua_mobile {
+                emit("sec-ch-ua-mobile", ch_mobile.as_str());
+            }
+            if let Some(ref ch_platform) = self.sec_ch_ua_platform {
+                emit("sec-ch-ua-platform", ch_platform.as_str());
+            }
+        }
+        emit("user-agent", self.user_agent.as_str());
+        emit("accept-language", self.accept_language.as_str());
+    }
+
+    /// Zero-allocation fast path emitting full document navigation headers in
+    /// exact canonical browser order without duplicates.
+    ///
+    /// For Chromium families (Chrome, Edge, Opera), emits the exact 12-header
+    /// [`CHROME_NAVIGATION_HEADER_ORDER`]: `sec-ch-ua`, `sec-ch-ua-mobile`,
+    /// `sec-ch-ua-platform`, `upgrade-insecure-requests`, `user-agent`,
+    /// `accept`, `sec-fetch-site`, `sec-fetch-mode`, `sec-fetch-user`,
+    /// `sec-fetch-dest`, `accept-encoding`, `accept-language`.
+    /// For Firefox and Safari, emits their native navigation order with zero
+    /// `sec-ch-ua*` client-hint leakage.
+    #[inline]
+    pub fn apply_navigation_headers<'a, F>(&'a self, mut emit: F)
+    where
+        F: FnMut(&'static str, &'a str),
+    {
+        match self.family {
+            BrowserFamily::Firefox => {
+                emit("user-agent", self.user_agent.as_str());
+                emit("accept", FIREFOX_NAVIGATION_ACCEPT);
+                emit("accept-language", self.accept_language.as_str());
+                emit("accept-encoding", CHROME_ACCEPT_ENCODING);
+                emit("upgrade-insecure-requests", "1");
+                emit("sec-fetch-dest", "document");
+                emit("sec-fetch-mode", "navigate");
+                emit("sec-fetch-site", "none");
+                emit("sec-fetch-user", "?1");
+            }
+            BrowserFamily::Safari => {
+                emit("sec-fetch-dest", "document");
+                emit("user-agent", self.user_agent.as_str());
+                emit("accept", SAFARI_NAVIGATION_ACCEPT);
+                emit("sec-fetch-site", "none");
+                emit("sec-fetch-mode", "navigate");
+                emit("accept-language", self.accept_language.as_str());
+                emit("accept-encoding", SAFARI_ACCEPT_ENCODING);
+            }
+            BrowserFamily::Chrome
+            | BrowserFamily::Edge
+            | BrowserFamily::Opera
+            | BrowserFamily::Other => {
+                if let Some(ref ch_ua) = self.sec_ch_ua {
+                    emit("sec-ch-ua", ch_ua.as_str());
+                }
+                if let Some(ref ch_mobile) = self.sec_ch_ua_mobile {
+                    emit("sec-ch-ua-mobile", ch_mobile.as_str());
+                }
+                if let Some(ref ch_platform) = self.sec_ch_ua_platform {
+                    emit("sec-ch-ua-platform", ch_platform.as_str());
+                }
+                emit("upgrade-insecure-requests", "1");
+                emit("user-agent", self.user_agent.as_str());
+                emit("accept", CHROME_NAVIGATION_ACCEPT);
+                emit("sec-fetch-site", "none");
+                emit("sec-fetch-mode", "navigate");
+                emit("sec-fetch-user", "?1");
+                emit("sec-fetch-dest", "document");
+                emit("accept-encoding", CHROME_ACCEPT_ENCODING);
+                emit("accept-language", self.accept_language.as_str());
+            }
+        }
+    }
+
+    /// Apply canonical browser navigation headers into a [`HeaderMap`] without
+    /// duplicating existing caller headers (e.g. an explicit `Accept` override)
+    /// and stripping `sec-ch-ua*` headers for non-Chromium families.
+    pub fn apply_navigation_headers_to_map(&self, headers: &mut HeaderMap) {
+        if !self.family.is_chromium() {
+            headers.remove(HeaderName::from_static("sec-ch-ua"));
+            headers.remove(HeaderName::from_static("sec-ch-ua-mobile"));
+            headers.remove(HeaderName::from_static("sec-ch-ua-platform"));
+        }
+        self.apply_navigation_headers(|name, value| {
+            let header_name = HeaderName::from_static(name);
+            if !headers.contains_key(&header_name) {
+                if let Ok(header_val) = HeaderValue::from_str(value) {
+                    headers.insert(header_name, header_val);
+                }
+            }
+        });
+    }
+
+    /// Apply canonical browser navigation headers to an [`HttpRequest`],
+    /// removing case-insensitive duplicates of identity headers, preserving
+    /// explicit caller `Accept` overrides, and stripping `sec-ch-ua*` for
+    /// non-Chromium families.
+    pub fn apply_navigation_headers_to_request(&self, request: &mut HttpRequest) {
+        self.apply_to_headers(&mut request.headers);
+        let mut has_accept = false;
+        let mut has_accept_encoding = false;
+        let mut has_upgrade = false;
+        let mut has_fetch_site = false;
+        let mut has_fetch_mode = false;
+        let mut has_fetch_user = false;
+        let mut has_fetch_dest = false;
+        for key in request.headers.keys() {
+            if key.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            } else if key.eq_ignore_ascii_case("accept-encoding") {
+                has_accept_encoding = true;
+            } else if key.eq_ignore_ascii_case("upgrade-insecure-requests") {
+                has_upgrade = true;
+            } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                has_fetch_site = true;
+            } else if key.eq_ignore_ascii_case("sec-fetch-mode") {
+                has_fetch_mode = true;
+            } else if key.eq_ignore_ascii_case("sec-fetch-user") {
+                has_fetch_user = true;
+            } else if key.eq_ignore_ascii_case("sec-fetch-dest") {
+                has_fetch_dest = true;
+            }
+        }
+        self.apply_navigation_headers(|name, value| {
+            let should_insert = match name {
+                "accept" => !has_accept,
+                "accept-encoding" => !has_accept_encoding,
+                "upgrade-insecure-requests" => !has_upgrade,
+                "sec-fetch-site" => !has_fetch_site,
+                "sec-fetch-mode" => !has_fetch_mode,
+                "sec-fetch-user" => !has_fetch_user,
+                "sec-fetch-dest" => !has_fetch_dest,
+                _ => false, // Identity headers already applied above.
+            };
+            if should_insert {
+                request.headers.insert(name.to_owned(), value.to_owned());
+            }
+        });
+    }
+
+    /// Return a zero-String-allocation view of this profile's coherent headers
+    /// in canonical browser wire order.
     pub fn to_header_pairs(&self) -> Vec<(&'static str, &str)> {
         let mut pairs = Vec::with_capacity(5);
-        pairs.push(("User-Agent", self.user_agent.as_str()));
         if let Some(ref ch_ua) = self.sec_ch_ua {
             pairs.push(("Sec-CH-UA", ch_ua.as_str()));
-        }
-        if let Some(ref ch_platform) = self.sec_ch_ua_platform {
-            pairs.push(("Sec-CH-UA-Platform", ch_platform.as_str()));
         }
         if let Some(ref ch_mobile) = self.sec_ch_ua_mobile {
             pairs.push(("Sec-CH-UA-Mobile", ch_mobile.as_str()));
         }
+        if let Some(ref ch_platform) = self.sec_ch_ua_platform {
+            pairs.push(("Sec-CH-UA-Platform", ch_platform.as_str()));
+        }
+        pairs.push(("User-Agent", self.user_agent.as_str()));
         pairs.push(("Accept-Language", self.accept_language.as_str()));
         pairs
     }
@@ -394,23 +584,25 @@ impl CoherentFingerprintProfile {
     /// any case-insensitive duplicates and stripping `Sec-CH-UA*` headers for
     /// non-Chromium families.
     pub fn apply_to_headers(&self, headers: &mut BTreeMap<String, String>) {
-        headers.retain(|k, _| {
-            !k.eq_ignore_ascii_case("user-agent")
-                && !k.eq_ignore_ascii_case("sec-ch-ua")
-                && !k.eq_ignore_ascii_case("sec-ch-ua-platform")
-                && !k.eq_ignore_ascii_case("sec-ch-ua-mobile")
-                && !k.eq_ignore_ascii_case("accept-language")
-        });
-        headers.insert("User-Agent".to_owned(), self.user_agent.clone());
+        if !headers.is_empty() {
+            headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("user-agent")
+                    && !k.eq_ignore_ascii_case("sec-ch-ua")
+                    && !k.eq_ignore_ascii_case("sec-ch-ua-platform")
+                    && !k.eq_ignore_ascii_case("sec-ch-ua-mobile")
+                    && !k.eq_ignore_ascii_case("accept-language")
+            });
+        }
         if let Some(ref ch_ua) = self.sec_ch_ua {
             headers.insert("Sec-CH-UA".to_owned(), ch_ua.clone());
-        }
-        if let Some(ref ch_platform) = self.sec_ch_ua_platform {
-            headers.insert("Sec-CH-UA-Platform".to_owned(), ch_platform.clone());
         }
         if let Some(ref ch_mobile) = self.sec_ch_ua_mobile {
             headers.insert("Sec-CH-UA-Mobile".to_owned(), ch_mobile.clone());
         }
+        if let Some(ref ch_platform) = self.sec_ch_ua_platform {
+            headers.insert("Sec-CH-UA-Platform".to_owned(), ch_platform.clone());
+        }
+        headers.insert("User-Agent".to_owned(), self.user_agent.clone());
         headers.insert("Accept-Language".to_owned(), self.accept_language.clone());
     }
 
@@ -437,82 +629,124 @@ impl CoherentFingerprintProfile {
             if trimmed.is_empty() {
                 continue;
             }
-            if ua.is_none() && k.eq_ignore_ascii_case("user-agent") {
-                ua = Some(trimmed);
-            } else if sec_ch_ua.is_none() && k.eq_ignore_ascii_case("sec-ch-ua") {
-                sec_ch_ua = Some(trimmed);
-            } else if sec_ch_ua_platform.is_none() && k.eq_ignore_ascii_case("sec-ch-ua-platform") {
-                sec_ch_ua_platform = Some(trimmed);
-            } else if sec_ch_ua_mobile.is_none() && k.eq_ignore_ascii_case("sec-ch-ua-mobile") {
-                sec_ch_ua_mobile = Some(trimmed);
-            } else if accept_language.is_none() && k.eq_ignore_ascii_case("accept-language") {
-                accept_language = Some(trimmed);
+            match k.len() {
+                9 if sec_ch_ua.is_none() && k.eq_ignore_ascii_case("sec-ch-ua") => {
+                    sec_ch_ua = Some(trimmed);
+                }
+                10 if ua.is_none() && k.eq_ignore_ascii_case("user-agent") => {
+                    ua = Some(trimmed);
+                }
+                15 if accept_language.is_none() && k.eq_ignore_ascii_case("accept-language") => {
+                    accept_language = Some(trimmed);
+                }
+                16 if sec_ch_ua_mobile.is_none() && k.eq_ignore_ascii_case("sec-ch-ua-mobile") => {
+                    sec_ch_ua_mobile = Some(trimmed);
+                }
+                18 if sec_ch_ua_platform.is_none()
+                    && k.eq_ignore_ascii_case("sec-ch-ua-platform") =>
+                {
+                    sec_ch_ua_platform = Some(trimmed);
+                }
+                _ => {}
             }
         }
 
-        // 1. TLS family vs User-Agent family and Client Hints leak check.
+        // 1. Non-Chromium client-hint leak check.
         if !self.family.is_chromium()
             && (sec_ch_ua.is_some() || sec_ch_ua_platform.is_some() || sec_ch_ua_mobile.is_some())
         {
             return Err(CoherenceMismatch::SecChUaOnNonChromium);
         }
 
+        // Fast path: when all present identity headers match this profile's own
+        // strings verbatim, skip redundant UA/Sec-CH-UA/locale parsing completely.
+        let ua_exact = ua.is_some_and(|v| v == self.user_agent);
+        let ch_ua_exact = match (sec_ch_ua, self.sec_ch_ua.as_deref()) {
+            (Some(v), Some(p)) => v == p,
+            (None, _) => true,
+            _ => false,
+        };
+        let ch_plat_exact = match (sec_ch_ua_platform, self.sec_ch_ua_platform.as_deref()) {
+            (Some(v), Some(p)) => v == p,
+            (None, _) => true,
+            _ => false,
+        };
+        let ch_mob_exact = match (sec_ch_ua_mobile, self.sec_ch_ua_mobile.as_deref()) {
+            (Some(v), Some(p)) => v == p,
+            (None, _) => true,
+            _ => false,
+        };
+        let lang_exact = accept_language.is_none_or(|v| v == self.accept_language);
+        if ua_exact && ch_ua_exact && ch_plat_exact && ch_mob_exact && lang_exact {
+            return Ok(());
+        }
+
+        // 2. Single-pass UA family / major / platform / mobile checks against TLS profile.
+        let mut ua_platform_cached: Option<Option<&'static str>> = None;
         if let Some(ua_val) = ua {
-            if let Some(ua_family) = BrowserFamily::from_user_agent(ua_val) {
-                if self.family != BrowserFamily::Other && ua_family != self.family {
-                    return Err(CoherenceMismatch::TlsFamilyMismatch);
+            if !ua_exact {
+                if let Some(ua_family) = BrowserFamily::from_user_agent(ua_val) {
+                    if self.family != BrowserFamily::Other && ua_family != self.family {
+                        return Err(CoherenceMismatch::TlsFamilyMismatch);
+                    }
+                }
+                if let Some(expected_major) = self.major_version {
+                    if let Some(ua_major) = extract_ua_major_for_family(ua_val, self.family) {
+                        if ua_major != expected_major {
+                            return Err(CoherenceMismatch::TlsVersionMismatch);
+                        }
+                    }
+                }
+                let ua_plat = infer_ua_platform(ua_val);
+                ua_platform_cached = Some(ua_plat);
+                if let Some(ua_platform) = ua_plat {
+                    if !ua_platform.eq_ignore_ascii_case(&self.platform.platform) {
+                        return Err(CoherenceMismatch::TlsPlatformMismatch);
+                    }
                 }
             }
-            if let Some(expected_major) = self.major_version {
-                if let Some(ua_major) = extract_ua_major_for_family(ua_val, self.family) {
-                    if ua_major != expected_major {
+        }
+
+        // 3. TLS major version vs Sec-CH-UA brands (even when UA is omitted).
+        if !ch_ua_exact {
+            if let (Some(ch_ua), Some(expected_major)) = (sec_ch_ua, self.major_version) {
+                if self.family.is_chromium() {
+                    let mut matched = false;
+                    let mut mismatched = false;
+                    for_each_sec_ch_ua_brand(ch_ua, |brand, ver| {
+                        let is_primary = match self.family {
+                            BrowserFamily::Edge => brand.eq_ignore_ascii_case("Microsoft Edge"),
+                            BrowserFamily::Opera => brand.eq_ignore_ascii_case("Opera"),
+                            _ => {
+                                brand.eq_ignore_ascii_case("Chromium")
+                                    || brand.eq_ignore_ascii_case("Google Chrome")
+                            }
+                        };
+                        if is_primary {
+                            if parse_u32_ascii(major_part(ver)) == Some(expected_major) {
+                                matched = true;
+                            } else {
+                                mismatched = true;
+                            }
+                        }
+                    });
+                    if mismatched || !matched {
                         return Err(CoherenceMismatch::TlsVersionMismatch);
                     }
                 }
             }
-            if let Some(ua_platform) = infer_ua_platform(ua_val) {
-                if !ua_platform.eq_ignore_ascii_case(&self.platform.platform) {
+        }
+
+        if !ch_plat_exact {
+            if let Some(ch_platform) = sec_ch_ua_platform {
+                if !unquote_sf_string(ch_platform).eq_ignore_ascii_case(&self.platform.platform) {
                     return Err(CoherenceMismatch::TlsPlatformMismatch);
                 }
             }
         }
 
-        // 2. TLS major version vs Sec-CH-UA brands (even if UA was omitted and
-        //    will be supplied by the transport default).
-        if let (Some(ch_ua), Some(expected_major)) = (sec_ch_ua, self.major_version) {
-            if self.family.is_chromium() {
-                let mut matched = false;
-                let mut mismatched = false;
-                for_each_sec_ch_ua_brand(ch_ua, |brand, ver| {
-                    let is_primary = match self.family {
-                        BrowserFamily::Edge => brand.eq_ignore_ascii_case("Microsoft Edge"),
-                        BrowserFamily::Opera => brand.eq_ignore_ascii_case("Opera"),
-                        _ => {
-                            brand.eq_ignore_ascii_case("Chromium")
-                                || brand.eq_ignore_ascii_case("Google Chrome")
-                        }
-                    };
-                    if is_primary {
-                        if parse_u32_ascii(major_part(ver)) == Some(expected_major) {
-                            matched = true;
-                        } else {
-                            mismatched = true;
-                        }
-                    }
-                });
-                if mismatched || !matched {
-                    return Err(CoherenceMismatch::TlsVersionMismatch);
-                }
-            }
-        }
-
-        if let Some(ch_platform) = sec_ch_ua_platform {
-            if !unquote_sf_string(ch_platform).eq_ignore_ascii_case(&self.platform.platform) {
-                return Err(CoherenceMismatch::TlsPlatformMismatch);
-            }
-        }
-
-        // 3. Full mutual header coherence check (zero-alloc).
+        // 4. Full mutual header coherence check (zero-alloc).
+        let _ = ua_platform_cached;
         check_extracted_headers_zero_alloc(
             ua,
             sec_ch_ua,
@@ -813,9 +1047,14 @@ impl Hash for dyn OriginLookup + '_ {
         let (https, host, port) = self.key_parts();
         https.hash(state);
         port.hash(state);
-        for b in host.bytes() {
-            b.to_ascii_lowercase().hash(state);
+        if host.bytes().all(|b| !b.is_ascii_uppercase()) {
+            state.write(host.as_bytes());
+        } else {
+            for b in host.bytes() {
+                state.write_u8(b.to_ascii_lowercase());
+            }
         }
+        state.write_u8(0xff);
     }
 }
 
@@ -835,6 +1074,7 @@ impl<'a> Borrow<dyn OriginLookup + 'a> for OriginKey {
 
 struct OriginEntry {
     profile: CoherentFingerprintProfile,
+    /// Cookies pre-sorted by descending `path.len()` (RFC 6265 §5.4).
     cookies: Vec<HandoffCookie>,
     stored_at: Instant,
     ttl: Duration,
@@ -846,6 +1086,11 @@ impl OriginEntry {
     fn is_expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.stored_at) >= self.ttl
     }
+
+    #[inline]
+    fn has_subdomain_cookies(&self) -> bool {
+        self.cookies.iter().any(|c| c.include_subdomains)
+    }
 }
 
 struct JarInner {
@@ -854,6 +1099,35 @@ struct JarInner {
     max_cookies_per_origin: usize,
     default_ttl: Duration,
     next_seq: u64,
+    /// Bit `k` (`1 <= k < 32`) is set iff at least one entry in `origins` whose
+    /// host has `k` dots contains an `include_subdomains` cookie. Enables an
+    /// O(1) skip of ancestor-domain HashMap probes on the hot lookup path.
+    subdomain_dot_mask: u32,
+}
+
+#[inline]
+fn count_dots(host: &str) -> usize {
+    host.bytes().filter(|&b| b == b'.').count()
+}
+
+#[inline]
+fn host_dot_bit(host: &str) -> u32 {
+    let dots = count_dots(host);
+    if (1..32).contains(&dots) {
+        1u32 << dots
+    } else {
+        0
+    }
+}
+
+fn recompute_subdomain_dot_mask(origins: &HashMap<OriginKey, OriginEntry>) -> u32 {
+    let mut mask = 0u32;
+    for (key, entry) in origins {
+        if entry.has_subdomain_cookies() {
+            mask |= host_dot_bit(&key.host);
+        }
+    }
+    mask
 }
 
 /// Lightweight, bounded, zero-allocation-lookup session jar binding
@@ -892,6 +1166,7 @@ impl SessionHandoffJar {
                 max_cookies_per_origin: max_cookies_per_origin.max(1),
                 default_ttl,
                 next_seq: 0,
+                subdomain_dot_mask: 0,
             })),
         }
     }
@@ -961,6 +1236,10 @@ impl SessionHandoffJar {
             }
         }
 
+        // Pre-sort longest-path-first (RFC 6265 §5.4) so single-origin lookups
+        // format directly into `out` without per-request sorting.
+        exact_cookies.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+
         // Insert exact origin entry.
         insert_origin_entry(
             &mut inner,
@@ -972,7 +1251,7 @@ impl SessionHandoffJar {
         );
 
         // Merge parent-domain subdomain cookies under their ancestor OriginKey.
-        for (parent_host, parent_cookies) in parent_buckets {
+        for (parent_host, mut parent_cookies) in parent_buckets {
             let parent_key = OriginKey {
                 https: key.https,
                 host: parent_host,
@@ -988,7 +1267,14 @@ impl SessionHandoffJar {
                 for c in parent_cookies {
                     upsert_bounded_cookie(&mut existing.cookies, c, max_cookies);
                 }
+                existing
+                    .cookies
+                    .sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+                if existing.has_subdomain_cookies() {
+                    inner.subdomain_dot_mask |= host_dot_bit(&parent_key.host);
+                }
             } else {
+                parent_cookies.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
                 insert_origin_entry(
                     &mut inner,
                     parent_key,
@@ -1000,6 +1286,87 @@ impl SessionHandoffJar {
             }
         }
         Ok(())
+    }
+
+    /// Ingest browser-earned cookies (e.g. exported from Native Chrome / CDP
+    /// after clearing a WAF challenge) for `origin_url` into this handoff jar
+    /// for seamless replay on the fast `wreq` HTTP tier.
+    ///
+    /// Defaults `profile` to [`CoherentFingerprintProfile::chrome_default`]
+    /// when `None`, filters out empty names, already-expired cookies, and
+    /// cross-domain cookies that do not match `origin_url`, and returns the
+    /// number of accepted cookies stored.
+    pub fn ingest_browser_cookies<I>(
+        &self,
+        origin_url: &str,
+        profile: Option<CoherentFingerprintProfile>,
+        cookies: I,
+        ttl: Option<Duration>,
+    ) -> Result<usize, HttpError>
+    where
+        I: IntoIterator<Item = HandoffCookie>,
+    {
+        self.ingest_browser_cookies_at(
+            origin_url,
+            profile,
+            cookies,
+            ttl,
+            Instant::now(),
+            current_unix_secs(),
+        )
+    }
+
+    /// Deterministic-clock version of [`Self::ingest_browser_cookies`].
+    pub fn ingest_browser_cookies_at<I>(
+        &self,
+        origin_url: &str,
+        profile: Option<CoherentFingerprintProfile>,
+        cookies: I,
+        ttl: Option<Duration>,
+        now: Instant,
+        now_unix_secs: u64,
+    ) -> Result<usize, HttpError>
+    where
+        I: IntoIterator<Item = HandoffCookie>,
+    {
+        let parsed = Url::parse(origin_url)
+            .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid handoff origin URL"))?;
+        let key = origin_key_from_url(&parsed)?;
+
+        let iter = cookies.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut accepted = Vec::with_capacity(lower);
+        for mut cookie in iter {
+            let name_trimmed = cookie.name.trim();
+            if name_trimmed.is_empty() || cookie.is_expired(now_unix_secs) {
+                continue;
+            }
+            if name_trimmed.len() != cookie.name.len() {
+                cookie.name = name_trimmed.to_owned();
+            }
+            let raw_dom = cookie.domain.trim();
+            if raw_dom.starts_with('.') {
+                cookie.include_subdomains = true;
+            }
+            let norm_dom = normalize_cookie_domain(raw_dom);
+            cookie.domain = if norm_dom.is_empty() {
+                key.host.clone()
+            } else {
+                norm_dom
+            };
+            if !host_matches_domain_suffix(&key.host, &cookie.domain) {
+                continue;
+            }
+            if !cookie.path.starts_with('/') {
+                cookie.path = "/".to_owned();
+            }
+            accepted.push(cookie);
+        }
+
+        let count = accepted.len();
+        let resolved_profile = profile.unwrap_or_else(CoherentFingerprintProfile::chrome_default);
+        self.store_session_at(origin_url, resolved_profile, accepted, ttl, now)?;
+        Ok(count)
     }
 
     /// Parse `Set-Cookie` headers from a response for `origin_url` and store
@@ -1086,95 +1453,7 @@ impl SessionHandoffJar {
             .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // Fast path: collect matching cookie references from exact origin and
-        // any active ancestor domain entries (same scheme & port) without
-        // heap allocation for up to 64 cookies.
-        let mut stack_buf: [Option<&HandoffCookie>; 64] = [None; 64];
-        let mut stack_len: usize = 0;
-        let mut overflow: Vec<&HandoffCookie> = Vec::new();
-
-        // 1. Exact origin.
-        let exact = OriginKeyRef { https, host, port };
-        if let Some(entry) = inner.origins.get(&exact as &dyn OriginLookup) {
-            collect_matching_cookies(
-                entry,
-                https,
-                host,
-                req_path,
-                now,
-                now_unix_secs,
-                &mut stack_buf,
-                &mut stack_len,
-                &mut overflow,
-            );
-        }
-
-        // 2. Ancestor domains (strictly dot-separated, multi-label) for
-        //    `include_subdomains` cookies.
-        let mut suffix = host;
-        while let Some(dot_idx) = suffix.find('.') {
-            let parent = &suffix[dot_idx + 1..];
-            if !parent.contains('.') {
-                break;
-            }
-            let parent_key = OriginKeyRef {
-                https,
-                host: parent,
-                port,
-            };
-            if let Some(entry) = inner.origins.get(&parent_key as &dyn OriginLookup) {
-                collect_matching_cookies(
-                    entry,
-                    https,
-                    host,
-                    req_path,
-                    now,
-                    now_unix_secs,
-                    &mut stack_buf,
-                    &mut stack_len,
-                    &mut overflow,
-                );
-            }
-            suffix = parent;
-        }
-
-        if stack_len == 0 {
-            return 0;
-        }
-
-        if overflow.is_empty() {
-            // Sort in-place on stack: longer path first (RFC 6265 §5.4).
-            let slice = &mut stack_buf[..stack_len];
-            slice.sort_by(|a, b| {
-                let pa = a.map_or(0, |c| c.path.len());
-                let pb = b.map_or(0, |c| c.path.len());
-                pb.cmp(&pa)
-            });
-            for (idx, cookie) in slice.iter().flatten().enumerate() {
-                if idx > 0 {
-                    out.push_str("; ");
-                }
-                out.push_str(&cookie.name);
-                out.push('=');
-                out.push_str(&cookie.value);
-            }
-            stack_len
-        } else {
-            let mut all = Vec::with_capacity(stack_len + overflow.len());
-            all.extend(stack_buf[..stack_len].iter().flatten().copied());
-            all.extend(overflow);
-            all.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
-            for (idx, cookie) in all.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str("; ");
-                }
-                out.push_str(&cookie.name);
-                out.push('=');
-                out.push_str(&cookie.value);
-            }
-            all.len()
-        }
+        format_cookie_header_inner(&inner, https, host, port, req_path, now, now_unix_secs, out)
     }
 
     /// Format matching cookies for `url` into a newly allocated `String`, or
@@ -1202,14 +1481,45 @@ impl SessionHandoffJar {
     ) -> Result<bool, HttpError> {
         let parsed = Url::parse(&request.url)
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid request URL"))?;
-        let Some(profile) = self.with_handoff(&parsed, now, |p, _| p.clone()) else {
+        self.apply_to_request_with_url(request, &parsed, now, now_unix_secs)
+    }
+
+    /// Single-lock fast path applying any active handoff session for a
+    /// pre-parsed [`Url`] without cloning [`CoherentFingerprintProfile`] or
+    /// re-parsing the request URL.
+    pub fn apply_to_request_with_url(
+        &self,
+        request: &mut HttpRequest,
+        parsed: &Url,
+        now: Instant,
+        now_unix_secs: u64,
+    ) -> Result<bool, HttpError> {
+        let Some((https, host, port)) = origin_parts_from_url(parsed) else {
+            return Ok(false);
+        };
+        let req_path = parsed.path();
+
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = lookup_entry_zero_alloc(&inner, https, host, port, now) else {
             return Ok(false);
         };
 
-        profile.apply_to_request(request);
+        entry.profile.apply_to_request(request);
 
         let mut cookie_buf = String::new();
-        let count = self.format_cookie_header_into(&parsed, now, now_unix_secs, &mut cookie_buf);
+        let count = format_cookie_header_inner(
+            &inner,
+            https,
+            host,
+            port,
+            req_path,
+            now,
+            now_unix_secs,
+            &mut cookie_buf,
+        );
         if count > 0 {
             let existing_key = request
                 .headers
@@ -1229,7 +1539,7 @@ impl SessionHandoffJar {
             request.headers.insert("Cookie".to_owned(), cookie_buf);
         }
 
-        if let Err(mismatch) = profile.check_request_zero_alloc(request) {
+        if let Err(mismatch) = entry.profile.check_request_zero_alloc(request) {
             return Err(HttpError::new(
                 ErrorKind::InvalidRequest,
                 format!(
@@ -1255,7 +1565,11 @@ impl SessionHandoffJar {
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.origins.remove(&lookup as &dyn OriginLookup).is_some()
+        let removed = inner.origins.remove(&lookup as &dyn OriginLookup).is_some();
+        if removed {
+            inner.subdomain_dot_mask = recompute_subdomain_dot_mask(&inner.origins);
+        }
+        removed
     }
 
     /// Purge expired origin sessions and expired cookies, returning the number
@@ -1278,6 +1592,7 @@ impl SessionHandoffJar {
             entry.cookies.retain(|c| !c.is_expired(now_unix_secs));
             true
         });
+        inner.subdomain_dot_mask = recompute_subdomain_dot_mask(&inner.origins);
         before - inner.origins.len()
     }
 
@@ -1295,11 +1610,12 @@ impl SessionHandoffJar {
     }
 
     pub fn clear(&self) {
-        self.inner
+        let mut inner = self
+            .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .origins
-            .clear();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.origins.clear();
+        inner.subdomain_dot_mask = 0;
     }
 }
 
@@ -1356,8 +1672,13 @@ fn insert_origin_entry(
     now: Instant,
     ttl: Duration,
 ) {
+    let mut evicted = false;
     if !inner.origins.contains_key(&key) && inner.origins.len() >= inner.max_origins {
+        let before = inner.origins.len();
         inner.origins.retain(|_, entry| !entry.is_expired(now));
+        if inner.origins.len() != before {
+            evicted = true;
+        }
         while inner.origins.len() >= inner.max_origins {
             if let Some(oldest_key) = inner
                 .origins
@@ -1366,14 +1687,17 @@ fn insert_origin_entry(
                 .map(|(k, _)| k.clone())
             {
                 inner.origins.remove(&oldest_key);
+                evicted = true;
             } else {
                 break;
             }
         }
     }
+    let has_sub = cookies.iter().any(|c| c.include_subdomains);
+    let bit = if has_sub { host_dot_bit(&key.host) } else { 0 };
     inner.next_seq = inner.next_seq.wrapping_add(1);
     let seq = inner.next_seq;
-    inner.origins.insert(
+    let replaced = inner.origins.insert(
         key,
         OriginEntry {
             profile,
@@ -1383,6 +1707,223 @@ fn insert_origin_entry(
             seq,
         },
     );
+    if evicted || (replaced.is_some() && !has_sub) {
+        inner.subdomain_dot_mask = recompute_subdomain_dot_mask(&inner.origins);
+    } else if bit != 0 {
+        inner.subdomain_dot_mask |= bit;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn format_cookie_header_inner(
+    inner: &JarInner,
+    https: bool,
+    host: &str,
+    port: u16,
+    req_path: &str,
+    now: Instant,
+    now_unix_secs: u64,
+    out: &mut String,
+) -> usize {
+    let host_dots = count_dots(host);
+    let ancestor_mask = if host_dots >= 2 {
+        ((1u32 << host_dots.min(31)) - 1) & !1u32
+    } else {
+        0
+    };
+    let may_have_ancestor = (inner.subdomain_dot_mask & ancestor_mask) != 0;
+
+    // Fast path: no ancestor domain in the jar can possibly match `host`.
+    // `entry.cookies` is already pre-sorted by descending `path.len()`, so we
+    // format directly into `out` with zero stack-array zeroing, zero sorting,
+    // and zero Vec allocations.
+    if !may_have_ancestor {
+        let exact = OriginKeyRef { https, host, port };
+        let Some(entry) = inner.origins.get(&exact as &dyn OriginLookup) else {
+            return 0;
+        };
+        if entry.is_expired(now) || entry.cookies.is_empty() {
+            return 0;
+        }
+        return write_sorted_entry_cookies(entry, https, host, req_path, now_unix_secs, out);
+    }
+
+    // General path: check exact origin and matching ancestor dot levels.
+    let exact = OriginKeyRef { https, host, port };
+    let exact_entry = inner
+        .origins
+        .get(&exact as &dyn OriginLookup)
+        .filter(|e| !e.is_expired(now) && !e.cookies.is_empty());
+
+    // Collect up to 8 ancestor entries on the stack (no heap allocation).
+    let mut ancestor_entries: [Option<&OriginEntry>; 8] = [None; 8];
+    let mut ancestor_count = 0usize;
+    let mut suffix = host;
+    let mut dots_left = host_dots;
+    while let Some(dot_idx) = suffix.find('.') {
+        let parent = &suffix[dot_idx + 1..];
+        dots_left -= 1;
+        if dots_left == 0 {
+            break;
+        }
+        if dots_left < 32 && (inner.subdomain_dot_mask & (1u32 << dots_left)) != 0 {
+            let parent_key = OriginKeyRef {
+                https,
+                host: parent,
+                port,
+            };
+            if let Some(entry) = inner.origins.get(&parent_key as &dyn OriginLookup) {
+                if !entry.is_expired(now)
+                    && !entry.cookies.is_empty()
+                    && ancestor_count < ancestor_entries.len()
+                {
+                    ancestor_entries[ancestor_count] = Some(entry);
+                    ancestor_count += 1;
+                }
+            }
+        }
+        suffix = parent;
+    }
+
+    // Single-origin fast path even when `subdomain_dot_mask` had a bit set:
+    // if only exact OR only one ancestor matched, its cookies are already sorted!
+    match (exact_entry, ancestor_count) {
+        (None, 0) => return 0,
+        (Some(entry), 0) => {
+            return write_sorted_entry_cookies(entry, https, host, req_path, now_unix_secs, out);
+        }
+        (None, 1) => {
+            if let Some(entry) = ancestor_entries[0] {
+                return write_sorted_entry_cookies(
+                    entry,
+                    https,
+                    host,
+                    req_path,
+                    now_unix_secs,
+                    out,
+                );
+            }
+            return 0;
+        }
+        _ => {}
+    }
+
+    // Multi-origin merge: collect matching cookie refs onto stack (zero heap alloc <= 64).
+    let mut stack_buf: [Option<&HandoffCookie>; 64] = [None; 64];
+    let mut stack_len: usize = 0;
+    let mut overflow: Vec<&HandoffCookie> = Vec::new();
+
+    if let Some(entry) = exact_entry {
+        collect_matching_cookies(
+            entry,
+            https,
+            host,
+            req_path,
+            now,
+            now_unix_secs,
+            &mut stack_buf,
+            &mut stack_len,
+            &mut overflow,
+        );
+    }
+    for entry in ancestor_entries[..ancestor_count].iter().flatten() {
+        collect_matching_cookies(
+            entry,
+            https,
+            host,
+            req_path,
+            now,
+            now_unix_secs,
+            &mut stack_buf,
+            &mut stack_len,
+            &mut overflow,
+        );
+    }
+
+    if stack_len == 0 {
+        return 0;
+    }
+
+    if overflow.is_empty() {
+        let slice = &mut stack_buf[..stack_len];
+        if stack_len > 1 {
+            // Check if already sorted descending by path.len(); skip sort if so.
+            let mut sorted = true;
+            for i in 1..stack_len {
+                let prev = slice[i - 1].map_or(0, |c| c.path.len());
+                let cur = slice[i].map_or(0, |c| c.path.len());
+                if cur > prev {
+                    sorted = false;
+                    break;
+                }
+            }
+            if !sorted {
+                slice.sort_by(|a, b| {
+                    let pa = a.map_or(0, |c| c.path.len());
+                    let pb = b.map_or(0, |c| c.path.len());
+                    pb.cmp(&pa)
+                });
+            }
+        }
+        let mut needed = 0usize;
+        for (idx, cookie) in slice.iter().flatten().enumerate() {
+            if idx > 0 {
+                needed += 2;
+            }
+            needed += cookie.name.len() + 1 + cookie.value.len();
+        }
+        if out.capacity() < needed {
+            out.reserve(needed - out.len());
+        }
+        for (idx, cookie) in slice.iter().flatten().enumerate() {
+            if idx > 0 {
+                out.push_str("; ");
+            }
+            out.push_str(&cookie.name);
+            out.push('=');
+            out.push_str(&cookie.value);
+        }
+        stack_len
+    } else {
+        let mut all = Vec::with_capacity(stack_len + overflow.len());
+        all.extend(stack_buf[..stack_len].iter().flatten().copied());
+        all.extend(overflow);
+        all.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+        for (idx, cookie) in all.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("; ");
+            }
+            out.push_str(&cookie.name);
+            out.push('=');
+            out.push_str(&cookie.value);
+        }
+        all.len()
+    }
+}
+
+#[inline]
+fn write_sorted_entry_cookies(
+    entry: &OriginEntry,
+    https: bool,
+    host: &str,
+    req_path: &str,
+    now_unix_secs: u64,
+    out: &mut String,
+) -> usize {
+    let mut count = 0usize;
+    for cookie in &entry.cookies {
+        if cookie.matches_request(https, host, req_path, now_unix_secs) {
+            if count > 0 {
+                out.push_str("; ");
+            }
+            out.push_str(&cookie.name);
+            out.push('=');
+            out.push_str(&cookie.value);
+            count += 1;
+        }
+    }
+    count
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1427,25 +1968,36 @@ fn lookup_entry_zero_alloc<'a>(
             return Some(entry);
         }
     }
+    let host_dots = count_dots(host);
+    if host_dots < 2 {
+        return None;
+    }
+    let ancestor_mask = ((1u32 << host_dots.min(31)) - 1) & !1u32;
+    if (inner.subdomain_dot_mask & ancestor_mask) == 0 {
+        return None;
+    }
     let mut suffix = host;
+    let mut dots_left = host_dots;
     while let Some(dot_idx) = suffix.find('.') {
         let parent = &suffix[dot_idx + 1..];
-        if !parent.contains('.') {
+        dots_left -= 1;
+        if dots_left == 0 {
             break;
         }
-        let parent_key = OriginKeyRef {
-            https,
-            host: parent,
-            port,
-        };
-        if let Some(entry) = inner.origins.get(&parent_key as &dyn OriginLookup) {
-            if !entry.is_expired(now)
-                && entry
-                    .cookies
-                    .iter()
-                    .any(|c| c.include_subdomains && host_matches_domain_suffix(host, &c.domain))
-            {
-                return Some(entry);
+        if dots_left < 32 && (inner.subdomain_dot_mask & (1u32 << dots_left)) != 0 {
+            let parent_key = OriginKeyRef {
+                https,
+                host: parent,
+                port,
+            };
+            if let Some(entry) = inner.origins.get(&parent_key as &dyn OriginLookup) {
+                if !entry.is_expired(now)
+                    && entry.cookies.iter().any(|c| {
+                        c.include_subdomains && host_matches_domain_suffix(host, &c.domain)
+                    })
+                {
+                    return Some(entry);
+                }
             }
         }
         suffix = parent;
