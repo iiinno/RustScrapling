@@ -150,6 +150,14 @@ pub trait WarmSlot: Send + Sync + 'static {
     fn is_healthy(&self) -> bool {
         true
     }
+
+    /// Lightweight reset hook run outside pool locks when recycling a healthy
+    /// slot back into the idle pool (for example, resetting a warm tab to
+    /// `about:blank` or clearing transient buffers). Returning `false` evicts
+    /// the slot instead of returning it to the pool.
+    fn reset_for_reuse(&mut self) -> bool {
+        true
+    }
 }
 
 pub type SpawnFuture<'a, S, E> = Pin<Box<dyn Future<Output = Result<S, E>> + Send + 'a>>;
@@ -291,13 +299,17 @@ impl<S: WarmSlot> IdleStore<S> {
 
     /// Pop the hottest (MRU / LIFO) healthy, non-expired warm slot for `key`.
     /// Any expired or unhealthy slots encountered are dropped outside the lock.
+    /// Retains the empty `VecDeque` bucket so the subsequent `push_idle` on
+    /// guard drop reuses it in O(1) without heap reallocation or map rehashing.
     fn pop_warm(&self, key: &PoolKey, now: Instant) -> Option<IdleSlot<S>> {
+        if self.metrics.idle_slots.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         let mut evicted: Vec<S> = Vec::new();
         let mut found = None;
         {
             let mut guard = lock_sync(&self.idle);
             let state = &mut *guard;
-            let mut remove_bucket = false;
             if let Some(bucket) = state.buckets.get_mut(key) {
                 while let Some(candidate) = bucket.pop_back() {
                     state.total_idle = state.total_idle.saturating_sub(1);
@@ -308,10 +320,6 @@ impl<S: WarmSlot> IdleStore<S> {
                         break;
                     }
                 }
-                remove_bucket = bucket.is_empty();
-            }
-            if remove_bucket {
-                state.buckets.remove(key);
             }
             self.metrics
                 .idle_slots
@@ -383,6 +391,10 @@ impl<S: WarmSlot> IdleStore<S> {
             if let Some(bucket) = state.buckets.get_mut(&entry.key) {
                 bucket.push_back(entry);
             } else {
+                let bucket_cap = self.config.max_total_idle.saturating_mul(2).max(16);
+                if state.buckets.len() >= bucket_cap {
+                    state.buckets.retain(|_, b| !b.is_empty());
+                }
                 let map_key = Arc::clone(&entry.key);
                 let mut bucket = VecDeque::with_capacity(self.config.max_idle_per_key.min(8));
                 bucket.push_back(entry);
@@ -445,6 +457,9 @@ impl<S: WarmSlot> IdleStore<S> {
         let Some(max_rss_mib) = self.config.max_rss_mib else {
             return 0;
         };
+        if self.metrics.idle_slots.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
         let ceiling_bytes = max_rss_mib.saturating_mul(1024 * 1024);
         let mut evicted_count = 0usize;
         while let Some(rss_bytes) = (self.rss_sampler)() {
@@ -660,16 +675,28 @@ impl<S: WarmSlot> Drop for WarmSlotGuard<S> {
             .metrics
             .active_slots
             .fetch_sub(1, Ordering::Relaxed);
-        let Some(active) = self.active.take() else {
+        let Some(mut active) = self.active.take() else {
             return;
         };
         let now = Instant::now();
+        let over_memory = self.store.is_over_memory_ceiling();
+        if over_memory {
+            self.store.metrics.evictions.fetch_add(1, Ordering::Relaxed);
+            self.store
+                .metrics
+                .memory_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            drop(active.slot);
+            self.store.reap_for_memory_pressure();
+            return;
+        }
         let reusable = !self.evict_on_drop
             && !self.store.closed.load(Ordering::Acquire)
             && active.slot.is_healthy()
             && !self
                 .store
-                .is_expired_lifetime(active.created_at, active.reuses, now);
+                .is_expired_lifetime(active.created_at, active.reuses, now)
+            && active.slot.reset_for_reuse();
         if reusable {
             self.store.push_idle(IdleSlot {
                 key: active.key,
@@ -790,8 +817,7 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         permit: OwnedSemaphorePermit,
         started: Instant,
     ) -> Result<WarmSlotGuard<F::Slot>, PoolError<F::Error>> {
-        let now = Instant::now();
-        if let Some(idle) = self.inner.store.pop_warm(key, now) {
+        if let Some(idle) = self.inner.store.pop_warm(key, started) {
             self.inner
                 .store
                 .metrics
@@ -968,6 +994,34 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
                     break;
                 }
                 store.reap_idle();
+                store.reap_for_memory_pressure();
+            }
+        })
+    }
+
+    /// Spawn a dedicated lightweight RSS watchdog task that checks process
+    /// memory pressure at `interval` (independent of the slower idle TTL
+    /// reaper) and immediately evicts the coldest idle slots when RSS exceeds
+    /// `WarmPoolConfig::max_rss_mib`.
+    pub fn start_rss_watchdog(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let weak: Weak<IdleStore<F::Slot>> = Arc::downgrade(&self.inner.store);
+        let tick_interval = if interval.is_zero() {
+            Duration::from_millis(10)
+        } else {
+            interval
+        };
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(tick_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(store) = weak.upgrade() else {
+                    break;
+                };
+                if store.closed.load(Ordering::Acquire) {
+                    break;
+                }
                 store.reap_for_memory_pressure();
             }
         })

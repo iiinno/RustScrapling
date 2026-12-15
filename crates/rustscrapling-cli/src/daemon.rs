@@ -78,13 +78,12 @@ pub(crate) async fn discover_compatible_client(
     limitbreak: Option<&rustscrapling_fetch::LimitBreakRuntime>,
 ) -> Result<Option<DaemonClient>, String> {
     let state = state_file();
-    let Some(client) = DaemonClient::discover(&state)
+    let Some((client, status)) = DaemonClient::discover_with_status(&state)
         .await
         .map_err(|e| typed_error(&e))?
     else {
         return Ok(None);
     };
-    let status = client.status().await.map_err(|e| typed_error(&e))?;
     // A daemon started without RUSTSCRAPLING_PUBLIC_ONLY would fetch what
     // this process must refuse; the request is fetched directly instead (D-042).
     if crate::policy::public_only() && !status.public_only {
@@ -145,11 +144,10 @@ pub fn run(args: DaemonArgs) -> Result<(), String> {
     match args.action {
         Action::Start { direct, limitbreak } => runtime.block_on(start(cfg, direct, limitbreak)),
         Action::Status => runtime.block_on(async {
-            let client = DaemonClient::discover(&cfg.state_file)
+            let (_client, status) = DaemonClient::discover_with_status(&cfg.state_file)
                 .await
                 .map_err(|e| typed_error(&e))?
                 .ok_or_else(not_running)?;
-            let status = client.status().await.map_err(|e| typed_error(&e))?;
             println!(
                 "{}",
                 json!({"schema_version":1,"daemon":{"running":true,"status":status}})
@@ -230,16 +228,15 @@ async fn start(
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let mut child = command.spawn().map_err(|_| json!({"schema_version":1,"error":{"kind":"spawn","message":"Could not launch daemon process"}}).to_string())?;
-    for _ in 0..50 {
+    for attempt in 0..80 {
         // Child creates the state file before it begins accepting. A read of
         // the partially written state file is a transient startup condition.
-        let client = match DaemonClient::discover(&cfg.state_file).await {
-            Ok(client) => client,
+        let discovered = match DaemonClient::discover_with_status(&cfg.state_file).await {
+            Ok(discovered) => discovered,
             Err(err) if matches!(err.kind.as_str(), "io" | "state") => None,
             Err(err) => return Err(typed_error(&err)),
         };
-        if let Some(client) = client {
-            let status = client.status().await.map_err(|e| typed_error(&e))?;
+        if let Some((_client, status)) = discovered {
             // Do not print the state file contents or token.
             println!(
                 "{}",
@@ -260,7 +257,14 @@ async fn start(
         {
             return Err(json!({"schema_version":1,"error":{"kind":"startup","message":"Daemon exited before startup","hint":"Check the state directory permissions and configuration"}}).to_string());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let backoff_ms = if attempt < 10 {
+            15
+        } else if attempt < 30 {
+            50
+        } else {
+            100
+        };
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
     }
     Err(json!({"schema_version":1,"error":{"kind":"timeout","message":"Daemon did not become ready","hint":"Check daemon status and state directory permissions"}}).to_string())
 }

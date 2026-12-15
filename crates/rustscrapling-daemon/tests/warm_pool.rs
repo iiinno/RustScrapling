@@ -727,3 +727,196 @@ fn bench_10k_ipc_frame_encode_decode_round_trips() {
         ns_per_rt,
     );
 }
+
+struct ResettableSlot {
+    reset_calls: Arc<AtomicUsize>,
+    reset_ok: Arc<AtomicBool>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl WarmSlot for ResettableSlot {
+    fn reset_for_reuse(&mut self) -> bool {
+        self.reset_calls.fetch_add(1, Ordering::Relaxed);
+        self.reset_ok.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ResettableSlot {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct ResettableFactory {
+    reset_calls: Arc<AtomicUsize>,
+    reset_ok: Arc<AtomicBool>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl SlotFactory for ResettableFactory {
+    type Slot = ResettableSlot;
+    type Error = &'static str;
+
+    fn spawn<'a>(&'a self, _key: &'a PoolKey) -> SpawnFuture<'a, Self::Slot, Self::Error> {
+        let reset_calls = Arc::clone(&self.reset_calls);
+        let reset_ok = Arc::clone(&self.reset_ok);
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            Ok(ResettableSlot {
+                reset_calls,
+                reset_ok,
+                dropped,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn reset_for_reuse_runs_on_recycle_and_evicts_when_reset_fails() {
+    let reset_calls = Arc::new(AtomicUsize::new(0));
+    let reset_ok = Arc::new(AtomicBool::new(true));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let pool = WarmBrowserPool::with_defaults(ResettableFactory {
+        reset_calls: Arc::clone(&reset_calls),
+        reset_ok: Arc::clone(&reset_ok),
+        dropped: Arc::clone(&dropped),
+    });
+    let key = PoolKey::new("cdp", "reset-test");
+
+    // Healthy reset returns the slot to the warm pool.
+    {
+        let guard = pool.acquire(&key).await.unwrap();
+        assert!(!guard.is_warm_hit());
+    }
+    assert_eq!(reset_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.stats().idle_slots, 1);
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+    // Failed reset evicts the slot immediately on drop.
+    reset_ok.store(false, Ordering::Release);
+    {
+        let guard = pool.acquire(&key).await.unwrap();
+        assert!(guard.is_warm_hit());
+    }
+    assert_eq!(reset_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(pool.stats().idle_slots, 0);
+    assert_eq!(pool.stats().evictions, 1);
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn rss_watchdog_evicts_immediately_on_guard_drop_without_waiting_for_reaper() {
+    const MIB: u64 = 1024 * 1024;
+    let simulated_rss = Arc::new(AtomicU64::new(150 * MIB));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let factory = RssTrackedFactory {
+        rss_bytes: Arc::clone(&simulated_rss),
+        slot_rss_bytes: 100 * MIB,
+        dropped: Arc::clone(&dropped),
+    };
+    let sampler_rss = Arc::clone(&simulated_rss);
+    let pool = WarmBrowserPool::with_rss_sampler(
+        factory,
+        WarmPoolConfig {
+            max_concurrency: 4,
+            max_total_idle: 4,
+            max_idle_per_key: 4,
+            idle_ttl: Duration::from_secs(60),
+            max_slot_age: None,
+            max_reuses: None,
+            max_rss_mib: Some(256),
+        },
+        Arc::new(move || Some(sampler_rss.load(Ordering::Acquire))),
+    );
+
+    let k1 = PoolKey::new("cdp", "idle-1");
+    let k2 = PoolKey::new("cdp", "active-2");
+    drop(pool.acquire(&k1).await.unwrap());
+    assert_eq!(pool.stats().idle_slots, 1);
+
+    // Hold k2 while RSS spikes to 400 MiB; dropping k2 must immediately evict
+    // k2 (400 -> 300) AND reap idle k1 (300 -> 200 <= 256) with zero reaper wait.
+    let guard = pool.acquire(&k2).await.unwrap();
+    simulated_rss.store(400 * MIB, Ordering::Release);
+    drop(guard);
+
+    let stats = pool.stats();
+    assert_eq!(stats.idle_slots, 0);
+    assert_eq!(stats.memory_evictions, 2);
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn fast_fail_daemon_probe_and_discover_with_status() {
+    let dir = std::env::temp_dir().join(format!("rustscrapling-fast-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // 1) Missing state file returns Ok(None) immediately.
+    let missing = dir.join("missing.json");
+    assert!(!DaemonClient::probe_fast(&missing).await);
+    assert!(DaemonClient::discover_with_status(&missing)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 2) Stale state file pointing at a closed loopback port fails fast.
+    let closed_addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let stale = dir.join("stale.json");
+    let stale_json = serde_json::json!({
+        "version": 1,
+        "address": closed_addr,
+        "token": "a".repeat(64),
+        "pid": 999_999
+    });
+    std::fs::write(&stale, serde_json::to_vec(&stale_json).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(!DaemonClient::probe_fast(&stale).await);
+    assert!(DaemonClient::discover_with_status(&stale)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 3) Live daemon returns (client, status) in a single IPC round-trip and reuses the socket.
+    let live_state = dir.join("live.json");
+    let server = DaemonServer::start(
+        DaemonConfig {
+            state_file: live_state.clone(),
+            site_interval: Duration::ZERO,
+            ..DaemonConfig::default()
+        },
+        Arc::new(NoopBackend),
+    )
+    .await
+    .unwrap();
+
+    assert!(DaemonClient::probe_fast(&live_state).await);
+    let (client, status) = DaemonClient::discover_with_status(&live_state)
+        .await
+        .unwrap()
+        .expect("live daemon discovered");
+    assert_eq!(status.address, server.address());
+    let fetched = client
+        .fetch(FetchRequest::get("https://example.com/warm-reuse"))
+        .await
+        .unwrap();
+    assert_eq!(fetched.status, 200);
+
+    client.stop().await.unwrap();
+    server.wait().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
