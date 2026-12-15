@@ -131,6 +131,9 @@ pub struct BrowserLaneOptions {
     pub limitbreak: Option<Arc<LimitBreakRuntime>>,
     pub fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
     pub explicit_timezone: bool,
+    /// When true, do not attempt on-demand Obscura binary auto-installation
+    /// if no browser is already installed (e.g. fast multi-URL `rscr research`).
+    pub disable_auto_install: bool,
 }
 
 #[derive(Clone, Default)]
@@ -213,7 +216,10 @@ impl BrowserLane {
         };
         let Some(lane) = lane_sources(options.chrome_path, options.obscura_path, options.endpoint)
         else {
-            if !explicit_engine && crate::install::obscura_auto_install_allowed() {
+            if !explicit_engine
+                && !options.disable_auto_install
+                && crate::install::obscura_auto_install_allowed()
+            {
                 let lazy = Arc::new(AutoInstallObscuraBackend::new(backend_opts));
                 return Some(Arc::new(Self {
                     backend: Arc::clone(&lazy) as Arc<dyn BrowserBackend>,
@@ -1307,10 +1313,12 @@ impl BrowserBackend for CdpBackend {
 }
 
 /// Lazy browser backend that auto-installs Obscura on first browser-tier use
+type CachedObscuraBackend = Option<Result<Arc<CdpBackend>, (String, &'static str)>>;
+
 /// when permitted by policy (Issue #379). Never auto-installs Chrome for Testing.
 struct AutoInstallObscuraBackend {
     options: CdpBackendOptions,
-    inner: Mutex<Option<Arc<CdpBackend>>>,
+    inner: Mutex<CachedObscuraBackend>,
 }
 
 impl AutoInstallObscuraBackend {
@@ -1324,28 +1332,41 @@ impl AutoInstallObscuraBackend {
     async fn ensure_backend(&self) -> Result<Arc<CdpBackend>, FetchError> {
         let mut guard = self.inner.lock().await;
         if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
+            return match existing {
+                Ok(backend) => Ok(Arc::clone(backend)),
+                Err((msg, hint)) => Err(FetchError::new(
+                    FetchErrorKind::BrowserUnavailable,
+                    msg.clone(),
+                    *hint,
+                )),
+            };
         }
         let executable = match rustscrapling_browser::installed::obscura_executable() {
             Some(exe) => exe,
-            None => crate::install::auto_install_obscura()
-                .await
-                .map_err(|(msg, hint)| {
-                    FetchError::new(FetchErrorKind::BrowserUnavailable, msg, hint)
-                })?,
+            None => match crate::install::auto_install_obscura().await {
+                Ok(exe) => exe,
+                Err((msg, hint)) => {
+                    *guard = Some(Err((msg.clone(), hint)));
+                    return Err(FetchError::new(
+                        FetchErrorKind::BrowserUnavailable,
+                        msg,
+                        hint,
+                    ));
+                }
+            },
         };
         let backend = CdpBackend::with_options(
             BrowserSource::Obscura(executable),
             pool_size(),
             self.options.clone(),
         );
-        *guard = Some(Arc::clone(&backend));
+        *guard = Some(Ok(Arc::clone(&backend)));
         Ok(backend)
     }
 
     async fn shutdown(&self) {
         let mut guard = self.inner.lock().await;
-        if let Some(backend) = guard.take() {
+        if let Some(Ok(backend)) = guard.take() {
             backend.shutdown().await;
         }
     }

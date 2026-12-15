@@ -279,6 +279,62 @@ fn hash_single_char(ch: char) -> u64 {
     mix64((0xcbf2_9ce4_8422_2325u64 ^ (ch as u64)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
+const fn fnv1a_ascii_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = (h ^ (bytes[i] as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+/// Ultra-common English function words excluded from BM25F matching so
+/// off-topic pages like "How does the Internet work?" do not score matches
+/// on "how" / "does" / "the" / "in".
+#[inline]
+fn is_en_stopword_hash(raw_fnv: u64) -> bool {
+    const STOPWORDS: &[u64] = &[
+        fnv1a_ascii_bytes(b"the"),
+        fnv1a_ascii_bytes(b"and"),
+        fnv1a_ascii_bytes(b"for"),
+        fnv1a_ascii_bytes(b"how"),
+        fnv1a_ascii_bytes(b"does"),
+        fnv1a_ascii_bytes(b"did"),
+        fnv1a_ascii_bytes(b"in"),
+        fnv1a_ascii_bytes(b"of"),
+        fnv1a_ascii_bytes(b"to"),
+        fnv1a_ascii_bytes(b"is"),
+        fnv1a_ascii_bytes(b"it"),
+        fnv1a_ascii_bytes(b"on"),
+        fnv1a_ascii_bytes(b"at"),
+        fnv1a_ascii_bytes(b"by"),
+        fnv1a_ascii_bytes(b"or"),
+        fnv1a_ascii_bytes(b"as"),
+        fnv1a_ascii_bytes(b"be"),
+        fnv1a_ascii_bytes(b"an"),
+        fnv1a_ascii_bytes(b"with"),
+        fnv1a_ascii_bytes(b"from"),
+        fnv1a_ascii_bytes(b"are"),
+        fnv1a_ascii_bytes(b"was"),
+        fnv1a_ascii_bytes(b"were"),
+        fnv1a_ascii_bytes(b"that"),
+        fnv1a_ascii_bytes(b"this"),
+        fnv1a_ascii_bytes(b"what"),
+        fnv1a_ascii_bytes(b"when"),
+        fnv1a_ascii_bytes(b"where"),
+        fnv1a_ascii_bytes(b"why"),
+        fnv1a_ascii_bytes(b"who"),
+        fnv1a_ascii_bytes(b"can"),
+        fnv1a_ascii_bytes(b"not"),
+        fnv1a_ascii_bytes(b"but"),
+        fnv1a_ascii_bytes(b"you"),
+        fnv1a_ascii_bytes(b"your"),
+        fnv1a_ascii_bytes(b"about"),
+    ];
+    STOPWORDS.contains(&raw_fnv)
+}
+
 /// Zero-allocation ASCII + CJK bigram tokenizer for BM25F.
 fn for_each_bm25_token(text: &str, mut emit: impl FnMut(u64)) {
     if text.is_ascii() {
@@ -299,7 +355,7 @@ fn for_each_bm25_token(text: &str, mut emit: impl FnMut(u64)) {
                     .wrapping_mul(0x0000_0100_0000_01b3);
                 i += 1;
             }
-            if i - start >= 2 {
+            if i - start >= 2 && !is_en_stopword_hash(h) {
                 emit(mix64(h));
             }
         }
@@ -315,7 +371,7 @@ fn for_each_bm25_token(text: &str, mut emit: impl FnMut(u64)) {
     for ch in text.chars() {
         if is_cjk_char(ch) {
             if in_word {
-                if word_len >= 2 {
+                if word_len >= 2 && !is_en_stopword_hash(word_hash) {
                     emit(mix64(word_hash));
                 }
                 in_word = false;
@@ -350,7 +406,7 @@ fn for_each_bm25_token(text: &str, mut emit: impl FnMut(u64)) {
             }
         } else {
             if in_word {
-                if word_len >= 2 {
+                if word_len >= 2 && !is_en_stopword_hash(word_hash) {
                     emit(mix64(word_hash));
                 }
                 in_word = false;
@@ -365,7 +421,7 @@ fn for_each_bm25_token(text: &str, mut emit: impl FnMut(u64)) {
             }
         }
     }
-    if in_word && word_len >= 2 {
+    if in_word && word_len >= 2 && !is_en_stopword_hash(word_hash) {
         emit(mix64(word_hash));
     }
     if let Some(prev) = prev_cjk {
@@ -748,13 +804,18 @@ pub fn select_query_adaptive_mmr_urls(
     let bm25_theoretical_max: f64 = idfs.iter().map(|&idf| idf * (K1 + 1.0)).sum();
 
     let auth_w = config.authority_weight.clamp(0.0, 0.5);
-    for doc in &mut docs {
+    let mut lex_scores: Vec<(f64, usize)> = Vec::with_capacity(docs.len());
+    let mut max_lex_tmm = 0.0f64;
+    let mut max_matched_terms = 0usize;
+    for doc in &docs {
+        let mut matched_terms = 0usize;
         let lex_tmm = if bm25_theoretical_max > 0.0 && doc.doc_len > 0.0 {
             let norm = 1.0 - B + B * (doc.doc_len / avg_dl);
             let mut raw = 0.0f64;
             for (i, &idf) in idfs.iter().enumerate() {
                 let tf = doc.bm25_tf[i];
                 if tf > 0.0 {
+                    matched_terms += 1;
                     raw += idf * (tf * (K1 + 1.0)) / (tf + K1 * norm);
                 }
             }
@@ -762,9 +823,52 @@ pub fn select_query_adaptive_mmr_urls(
         } else {
             0.0
         };
-        let rank_tmm = tmm_rank_score(doc.original_rank);
+        if lex_tmm > max_lex_tmm {
+            max_lex_tmm = lex_tmm;
+        }
+        if matched_terms > max_matched_terms {
+            max_matched_terms = matched_terms;
+        }
+        lex_scores.push((lex_tmm, matched_terms));
+    }
+
+    let has_lexical_pool = !query_hashes.is_empty() && max_lex_tmm > 0.0;
+    let multi_term_pool = query_hashes.len() >= 4 && max_matched_terms >= 2;
+
+    for (doc, (lex_tmm, matched_terms)) in docs.iter_mut().zip(lex_scores) {
+        let mut rank_tmm = tmm_rank_score(doc.original_rank);
+        let mut effective_authority = doc.authority_prior;
+
+        if has_lexical_pool {
+            let rel_lex = (lex_tmm / max_lex_tmm).clamp(0.0, 1.0);
+            let coverage = matched_terms as f64 / query_hashes.len() as f64;
+            let is_off_topic_outlier = multi_term_pool
+                && (matched_terms == 0
+                    || (rel_lex < 0.25
+                        && (matched_terms == 1 || (query_hashes.len() >= 8 && coverage < 0.15))));
+            if is_off_topic_outlier {
+                // Metasearch engines (e.g. MDN matching a single generic word like "課題"
+                // or "Launch") can surface high-authority off-topic pages near rank 1.
+                // Suppress both their rank and final relevance so MMR diversity cannot
+                // pick an off-topic outlier over genuinely on-topic sources.
+                rank_tmm *= 0.10;
+                if effective_authority > 0.0 {
+                    effective_authority = 0.0;
+                }
+                doc.signals.push("off_topic_dampened");
+                let fused = tmm_convex_fuse(lex_tmm, rank_tmm, alpha);
+                doc.relevance = (((1.0 - auth_w) * fused + auth_w * effective_authority) * 0.25)
+                    .clamp(0.0, 1.0);
+                continue;
+            } else if effective_authority > 0.0 {
+                // Relevance-gate positive authority priors so high-authority domains only
+                // receive their full boost when they actually match the query topic.
+                effective_authority *= rel_lex.sqrt();
+            }
+        }
+
         let fused = tmm_convex_fuse(lex_tmm, rank_tmm, alpha);
-        doc.relevance = ((1.0 - auth_w) * fused + auth_w * doc.authority_prior).clamp(0.0, 1.0);
+        doc.relevance = ((1.0 - auth_w) * fused + auth_w * effective_authority).clamp(0.0, 1.0);
     }
 
     // Deduplicate canonical work keys (arxiv:<id>, rfc:<num>, doi:<id>), keeping
@@ -877,4 +981,120 @@ pub fn select_query_adaptive_mmr_urls(
     }
 
     selected
+}
+
+#[cfg(test)]
+mod relevance_gate_tests {
+    use super::*;
+
+    #[test]
+    fn off_topic_high_authority_mdn_outlier_is_suppressed_on_ja_query() {
+        let query =
+            "全固体電池 量産化 課題 界面抵抗 硫化物 電解質 ドライルーム 製造プロセス 技術課題";
+        let candidates = vec![
+            AuthorityUrlInput {
+                url: "https://neware-japan.com/neware_news/97.html".into(),
+                title: "全固体電池の量産化における技術的課題と工学的ブレークスルー".into(),
+                snippet: "硫化物固体電解質と界面抵抗、ドライルーム製造プロセスの課題".into(),
+                original_rank: 0,
+            },
+            AuthorityUrlInput {
+                url: "https://developer.mozilla.org/ja/docs/Learn_web_development/Core/Structuring_content/Forms_challenge".into(),
+                title: "課題: フィードバックフォームの構造化 - ウェブ開発の学習 | MDN".into(),
+                snippet: "HTMLフォームの構造化を学ぶ課題ページです。".into(),
+                original_rank: 1,
+            },
+            AuthorityUrlInput {
+                url: "https://educ.titech.ac.jp/cap/news/2022_07/062931.html".into(),
+                title: "全固体リチウム電池の界面抵抗が発生する起源を解明".into(),
+                snippet: "全固体電池の電極と固体電解質の界面抵抗を解明した研究成果".into(),
+                original_rank: 5,
+            },
+        ];
+        let cfg = FusionMmrConfig {
+            limit: 2,
+            ..FusionMmrConfig::default()
+        };
+        let picked = select_query_adaptive_mmr_urls(query, candidates, &cfg);
+        let urls: Vec<&str> = picked.iter().map(|p| p.url.as_str()).collect();
+        assert!(
+            !urls.iter().any(|u| u.contains("developer.mozilla.org")),
+            "off-topic MDN should not beat on-topic battery sources: {urls:?}"
+        );
+        assert!(urls.contains(&"https://neware-japan.com/neware_news/97.html"));
+        assert!(urls.contains(&"https://educ.titech.ac.jp/cap/news/2022_07/062931.html"));
+    }
+
+    #[test]
+    fn off_topic_mdn_launch_params_suppressed_while_on_topic_official_docs_win() {
+        let query = "Bytecode Alliance WASI 0.2 launch announcement Wasmtime";
+        let candidates = vec![
+            AuthorityUrlInput {
+                url: "https://developer.mozilla.org/en-US/docs/Web/API/LaunchParams".into(),
+                title: "LaunchParams - Web APIs | MDN".into(),
+                snippet: "The LaunchParams interface of the Launch Handler API".into(),
+                original_rank: 0,
+            },
+            AuthorityUrlInput {
+                url: "https://wasi.dev/releases/wasi-p2".into(),
+                title: "WASI 0.2 Preview 2 Release - Bytecode Alliance".into(),
+                snippet: "WASI 0.2 launch announcement with Wasmtime and Component Model support"
+                    .into(),
+                original_rank: 2,
+            },
+            AuthorityUrlInput {
+                url: "https://docs.wasmtime.dev/api/wasmtime_wasi/".into(),
+                title: "Wasmtime WASI 0.2 documentation".into(),
+                snippet: "Bytecode Alliance Wasmtime runtime implementation of WASI 0.2".into(),
+                original_rank: 3,
+            },
+        ];
+        let cfg = FusionMmrConfig {
+            limit: 2,
+            ..FusionMmrConfig::default()
+        };
+        let picked = select_query_adaptive_mmr_urls(query, candidates, &cfg);
+        let urls: Vec<&str> = picked.iter().map(|p| p.url.as_str()).collect();
+        assert!(
+            !urls.iter().any(|u| u.contains("developer.mozilla.org")),
+            "off-topic MDN LaunchParams should be excluded: {urls:?}"
+        );
+        assert_eq!(urls.len(), 2);
+    }
+
+    #[test]
+    fn stopword_only_mdn_page_suppressed_on_natural_language_query() {
+        let query = "NHS caffeine pregnancy 200mg how long does it stay in body half-life";
+        let candidates = vec![
+            AuthorityUrlInput {
+                url: "https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/How_does_the_Internet_work".into(),
+                title: "How does the Internet work? - Learn web development | MDN".into(),
+                snippet: "Learn how the Internet works in this introductory guide.".into(),
+                original_rank: 0,
+            },
+            AuthorityUrlInput {
+                url: "https://www.nhs.uk/pregnancy/keeping-well/foods-to-avoid/".into(),
+                title: "Foods to avoid in pregnancy - NHS".into(),
+                snippet: "Limit caffeine to 200mg a day during pregnancy.".into(),
+                original_rank: 1,
+            },
+            AuthorityUrlInput {
+                url: "https://www.fda.gov/consumers/consumer-updates/spilling-beans-how-much-caffeine-too-much".into(),
+                title: "Spilling the Beans: How Much Caffeine is Too Much? | FDA".into(),
+                snippet: "Caffeine half-life in the body and daily limits.".into(),
+                original_rank: 2,
+            },
+        ];
+        let cfg = FusionMmrConfig {
+            limit: 2,
+            ..FusionMmrConfig::default()
+        };
+        let picked = select_query_adaptive_mmr_urls(query, candidates, &cfg);
+        let urls: Vec<&str> = picked.iter().map(|p| p.url.as_str()).collect();
+        assert!(
+            !urls.iter().any(|u| u.contains("developer.mozilla.org")),
+            "stopword-only MDN page should be excluded: {urls:?}"
+        );
+        assert_eq!(urls.len(), 2);
+    }
 }

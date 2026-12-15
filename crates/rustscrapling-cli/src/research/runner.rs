@@ -836,12 +836,16 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             if let Some(runtime) = &lb {
                 fetcher = fetcher.with_limitbreak(Arc::clone(runtime));
             }
-            // `auto` escalates to a browser exactly like `rustscrapling auto`:
-            // Obscura first, Chrome as fallback, whichever is installed.
+            // `auto` escalates to a browser when Obscura or Chrome is already
+            // installed, without stalling multi-URL research on a 150 MiB download.
             let lane = match args.tier {
-                ResearchTier::Auto => {
-                    crate::browser_adapter::BrowserLane::open(None, None, None, None, None)
-                }
+                ResearchTier::Auto => crate::browser_adapter::BrowserLane::open_configured(
+                    crate::browser_adapter::BrowserLaneOptions {
+                        chrome_no_sandbox: rustscrapling_browser::chrome_no_sandbox_from_env(),
+                        disable_auto_install: true,
+                        ..crate::browser_adapter::BrowserLaneOptions::default()
+                    },
+                ),
                 ResearchTier::Http => None,
             };
             if let Some(lane) = &lane {
@@ -1448,7 +1452,10 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             "gap_items": adaptive_stopper.gap_items(),
         });
         if !detected_conflicts.is_empty() {
-            summary["conflicts"] = conflicts_to_json(&detected_conflicts);
+            summary["conflicts_count"] = json!(detected_conflicts.len());
+            if args.format == ResearchFormat::Jsonl {
+                summary["conflicts"] = conflicts_to_json(&detected_conflicts);
+            }
         }
         if args.expand {
             summary["expanded_queries"] = json!(expanded_queries

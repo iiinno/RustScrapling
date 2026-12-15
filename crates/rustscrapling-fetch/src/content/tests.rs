@@ -391,3 +391,23 @@ fn normal_article_has_no_warnings() {
     let decoded = input.extract(None).unwrap();
     assert!(decoded.warnings.is_empty());
 }
+
+#[test]
+fn sanitize_error_body_excerpt_strips_script_style_and_comments() {
+    let html = br#"<!doctype html><html><head>
+        <title>404 Not Found</title>
+        <style>.hero { color: red; }</style>
+        <script type="text/javascript">WebFont.load({ google: { families: ["IBM Plex Sans"] } });</script>
+        <!-- internal comment should be stripped -->
+        <noscript>Enable JS</noscript>
+        <svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg>
+    </head><body><h1>Page Not Found</h1><p>Moved to https://example.org/new-doc</p></body></html>"#;
+    let excerpt = sanitize_error_body_excerpt(html, 500).expect("expected excerpt");
+    assert!(excerpt.contains("404 Not Found"), "{excerpt}");
+    assert!(excerpt.contains("Page Not Found"), "{excerpt}");
+    assert!(excerpt.contains("https://example.org/new-doc"), "{excerpt}");
+    assert!(!excerpt.contains("WebFont.load"), "{excerpt}");
+    assert!(!excerpt.contains("color: red"), "{excerpt}");
+    assert!(!excerpt.contains("internal comment"), "{excerpt}");
+    assert!(!excerpt.contains("Enable JS"), "{excerpt}");
+}

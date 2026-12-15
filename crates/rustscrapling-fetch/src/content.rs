@@ -2029,22 +2029,80 @@ fn unescape_js_string(raw: &str) -> String {
     out
 }
 
-/// Strip HTML tags and collapse whitespace from a non-2xx error body into a
+/// Strip HTML tags (plus `<script>`, `<style>`, `<noscript>`, `<svg>`, and
+/// HTML comment bodies) and collapse whitespace from a non-2xx error body into a
 /// compact plain-text excerpt so AI agents can read 404/410 migration hints
 /// without falling back to external HTTP tools.
 fn sanitize_error_body_excerpt(body: &[u8], max_chars: usize) -> Option<String> {
     if body.is_empty() || max_chars == 0 {
         return None;
     }
-    let slice = &body[..body.len().min(16 * 1024)];
+    let slice = &body[..body.len().min(32 * 1024)];
     let raw = String::from_utf8_lossy(slice);
-    let mut out = String::with_capacity(max_chars.min(raw.len()));
-    let mut in_tag = false;
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(max_chars.min(len));
     let mut prev_ws = true;
     let mut chars_written = 0usize;
-    for ch in raw.chars() {
-        if ch == '<' {
-            in_tag = true;
+    let mut i = 0usize;
+    let mut skip_until: Option<&'static [u8]> = None;
+
+    while i < len && chars_written < max_chars {
+        if let Some(end_marker) = skip_until {
+            if bytes[i..].len() >= end_marker.len()
+                && bytes[i..i + end_marker.len()].eq_ignore_ascii_case(end_marker)
+            {
+                i += end_marker.len();
+                if end_marker.starts_with(b"</") {
+                    while i < len && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                }
+                skip_until = None;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                i += 4;
+                skip_until = Some(b"-->");
+                continue;
+            }
+            let rest = &bytes[i + 1..];
+            let mut matched_block: Option<&'static [u8]> = None;
+            for (tag, close) in [
+                (b"script" as &[u8], b"</script" as &[u8]),
+                (b"style", b"</style"),
+                (b"noscript", b"</noscript"),
+                (b"svg", b"</svg"),
+            ] {
+                if rest.len() >= tag.len()
+                    && rest[..tag.len()].eq_ignore_ascii_case(tag)
+                    && rest
+                        .get(tag.len())
+                        .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+                {
+                    matched_block = Some(close);
+                    break;
+                }
+            }
+            // Advance past the opening tag.
+            while i < len && bytes[i] != b'>' {
+                i += 1;
+            }
+            let self_closing = i > 0 && bytes[i - 1] == b'/';
+            if i < len {
+                i += 1;
+            }
+            if !self_closing {
+                skip_until = matched_block;
+            }
             if !prev_ws && chars_written < max_chars {
                 out.push(' ');
                 prev_ws = true;
@@ -2052,11 +2110,12 @@ fn sanitize_error_body_excerpt(body: &[u8], max_chars: usize) -> Option<String> 
             }
             continue;
         }
-        if ch == '>' {
-            in_tag = false;
-            continue;
-        }
-        if in_tag || (ch.is_control() && !ch.is_whitespace()) {
+
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+        if ch.is_control() && !ch.is_whitespace() {
             continue;
         }
         if ch.is_whitespace() {
@@ -2066,9 +2125,6 @@ fn sanitize_error_body_excerpt(body: &[u8], max_chars: usize) -> Option<String> 
                 chars_written += 1;
             }
         } else {
-            if chars_written >= max_chars {
-                break;
-            }
             out.push(ch);
             prev_ws = false;
             chars_written += 1;

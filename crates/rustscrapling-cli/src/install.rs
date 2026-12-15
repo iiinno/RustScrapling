@@ -218,6 +218,7 @@ async fn fetch_to_file(
     max_body: usize,
 ) -> Result<(String, u64), Failure> {
     let client = wreq::Client::builder()
+        .redirect(wreq::redirect::Policy::limited(10))
         .timeout(timeout)
         .read_timeout(timeout)
         .build()

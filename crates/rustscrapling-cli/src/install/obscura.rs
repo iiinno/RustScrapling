@@ -643,8 +643,10 @@ pub(crate) async fn auto_install_obscura_with_config(
     };
 
     std::fs::create_dir_all(&root).map_err(io_failure)?;
+    static ARCHIVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = ARCHIVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let archive_path = root.join(format!(
-        ".rustscrapling-obscura-auto-{}",
+        ".rustscrapling-obscura-auto-{}-{seq}",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&archive_path);

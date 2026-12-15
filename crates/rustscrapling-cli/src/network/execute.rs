@@ -2377,6 +2377,7 @@ fn execute_tier_inner(
                 limitbreak: lb.clone(),
                 fingerprint: lane_fingerprint.clone(),
                 explicit_timezone,
+                disable_auto_install: false,
             });
             if lane.is_none() && escalate_from_browser {
                 if let Some(mut thin) = thin_http_fallback {
@@ -2471,6 +2472,7 @@ fn execute_tier_inner(
                         limitbreak: lb.clone(),
                         fingerprint: lane_fingerprint,
                         explicit_timezone,
+                        disable_auto_install: false,
                     });
                 if let Some(fb_lane) = fallback_lane {
                     if tier == FetchTier::Auto {
