@@ -858,6 +858,337 @@ fn format_progress_line(
     )
 }
 
+/// Ephemeral CAPTCHA / Cloudflare Turnstile iframe and challenge URL markers
+/// stripped during normalized Markdown change tracking (when Cloudflare
+/// Markdown for Agents omits or strips `ETag`).
+const EPHEMERAL_CAPTCHA_MARKERS: &[&[u8]] = &[
+    b"challenges.cloudflare.com",
+    b"cdn-cgi/challenge-platform",
+    b"turnstile",
+    b"hcaptcha.com",
+    b"recaptcha",
+    b"captcha-delivery.com",
+    b"arkoselabs.com",
+    b"funcaptcha.com",
+];
+
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn is_ephemeral_captcha_slice(slice: &[u8]) -> bool {
+    EPHEMERAL_CAPTCHA_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ci(slice, marker))
+}
+
+#[inline]
+fn find_subslice_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return None;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Try to match an `<iframe ...>...</iframe>` (or self-closing `<iframe .../>`)
+/// starting at `pos` whose tag references an ephemeral CAPTCHA/turnstile URL.
+/// Returns the byte index immediately after the iframe element when matched.
+fn match_ephemeral_iframe(bytes: &[u8], pos: usize) -> Option<usize> {
+    let rest = &bytes[pos..];
+    if rest.len() < 8
+        || !rest[..7].eq_ignore_ascii_case(b"<iframe")
+        || !(rest[7].is_ascii_whitespace() || rest[7] == b'>')
+    {
+        return None;
+    }
+    let open_gt_rel = rest.iter().position(|&b| b == b'>')?;
+    let open_tag = &rest[..=open_gt_rel];
+    if !is_ephemeral_captcha_slice(open_tag) {
+        return None;
+    }
+    let after_open = pos + open_gt_rel + 1;
+    if open_gt_rel >= 1 && rest[open_gt_rel - 1] == b'/' {
+        return Some(after_open);
+    }
+    if let Some(close_rel) = find_subslice_ascii_ci(&bytes[after_open..], b"</iframe>") {
+        Some(after_open + close_rel + 9)
+    } else {
+        Some(after_open)
+    }
+}
+
+/// Try to match a Markdown link or image (`[label](url)` / `![alt](url)`) on the
+/// current line whose target URL references an ephemeral CAPTCHA/turnstile domain.
+fn match_ephemeral_markdown_link(bytes: &[u8], pos: usize) -> Option<usize> {
+    let bracket_start = if bytes[pos] == b'[' {
+        pos
+    } else if bytes[pos] == b'!' && pos + 1 < bytes.len() && bytes[pos + 1] == b'[' {
+        pos + 1
+    } else {
+        return None;
+    };
+    let mut i = bracket_start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b']' => break,
+            _ => i += 1,
+        }
+    }
+    if i + 2 >= bytes.len() || bytes[i] != b']' || bytes[i + 1] != b'(' {
+        return None;
+    }
+    let url_start = i + 2;
+    let mut j = url_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\n' | b'\r' => return None,
+            b')' => {
+                let url_slice = &bytes[url_start..j];
+                if is_ephemeral_captcha_slice(url_slice) {
+                    return Some(j + 1);
+                }
+                return None;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Try to match a bare `http://` or `https://` URL referencing an ephemeral
+/// CAPTCHA/turnstile domain.
+fn match_ephemeral_bare_url(bytes: &[u8], pos: usize) -> Option<usize> {
+    let rest = &bytes[pos..];
+    let is_http = (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"https://"))
+        || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"http://"));
+    if !is_http {
+        return None;
+    }
+    let mut end = pos;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_whitespace() || matches!(b, b')' | b']' | b'>' | b'"' | b'\'') {
+            break;
+        }
+        end += 1;
+    }
+    if is_ephemeral_captcha_slice(&bytes[pos..end]) {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation streaming iterator over normalized Markdown bytes:
+/// collapses ephemeral ASCII whitespace runs to a single space (trimming edges)
+/// and strips randomized CAPTCHA/Turnstile iframe tags and challenge URLs.
+struct NormalizedMarkdownBytes<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    emitted_any: bool,
+    pending_space: bool,
+}
+
+impl<'a> NormalizedMarkdownBytes<'a> {
+    #[inline]
+    fn new(md: &'a str) -> Self {
+        Self {
+            bytes: md.as_bytes(),
+            pos: 0,
+            emitted_any: false,
+            pending_space: false,
+        }
+    }
+}
+
+impl Iterator for NormalizedMarkdownBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_whitespace() {
+                if self.emitted_any {
+                    self.pending_space = true;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if b == b'<' {
+                if let Some(next_pos) = match_ephemeral_iframe(self.bytes, self.pos) {
+                    if self.emitted_any {
+                        self.pending_space = true;
+                    }
+                    self.pos = next_pos;
+                    continue;
+                }
+            } else if b == b'[' || b == b'!' {
+                if let Some(next_pos) = match_ephemeral_markdown_link(self.bytes, self.pos) {
+                    if self.emitted_any {
+                        self.pending_space = true;
+                    }
+                    self.pos = next_pos;
+                    continue;
+                }
+            } else if b == b'h' || b == b'H' {
+                if let Some(next_pos) = match_ephemeral_bare_url(self.bytes, self.pos) {
+                    if self.emitted_any {
+                        self.pending_space = true;
+                    }
+                    self.pos = next_pos;
+                    continue;
+                }
+            }
+
+            if self.pending_space {
+                self.pending_space = false;
+                return Some(b' ');
+            }
+            self.emitted_any = true;
+            self.pos += 1;
+            return Some(b);
+        }
+        None
+    }
+}
+
+#[inline]
+fn fnv1a_step(h: u64, byte: u8) -> u64 {
+    (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+}
+
+#[inline]
+fn fmix64(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+    h ^ (h >> 33)
+}
+
+/// Summary of a zero-allocation normalized Markdown comparison between two snapshots.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormalizedMarkdownDiff {
+    pub changed: bool,
+    pub prev_fingerprint: u64,
+    pub next_fingerprint: u64,
+    pub common_prefix_bytes: usize,
+    pub prev_normalized_bytes: usize,
+    pub next_normalized_bytes: usize,
+}
+
+/// Compute a 64-bit fingerprint of normalized Markdown without heap allocations.
+#[allow(dead_code)]
+pub fn normalized_markdown_fingerprint(md: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in NormalizedMarkdownBytes::new(md) {
+        h = fnv1a_step(h, b);
+    }
+    fmix64(h)
+}
+
+/// Compare two Markdown snapshots for semantic equality after stripping ephemeral
+/// whitespace and randomized CAPTCHA/Turnstile iframe URLs, with zero allocations.
+#[allow(dead_code)]
+pub fn normalized_markdown_eq(prev: &str, next: &str) -> bool {
+    NormalizedMarkdownBytes::new(prev).eq(NormalizedMarkdownBytes::new(next))
+}
+
+/// Single-pass zero-allocation normalized Markdown diff and change-tracking helper
+/// for reliable change detection when Cloudflare Markdown for Agents strips `ETag`.
+#[allow(dead_code)]
+pub fn normalized_markdown_diff(prev: &str, next: &str) -> NormalizedMarkdownDiff {
+    let mut it_a = NormalizedMarkdownBytes::new(prev);
+    let mut it_b = NormalizedMarkdownBytes::new(next);
+    let mut ha = 0xcbf29ce484222325u64;
+    let mut hb = 0xcbf29ce484222325u64;
+    let mut len_a = 0usize;
+    let mut len_b = 0usize;
+    let mut common_prefix = 0usize;
+    let mut diverged = false;
+
+    loop {
+        match (it_a.next(), it_b.next()) {
+            (Some(a), Some(b)) => {
+                ha = fnv1a_step(ha, a);
+                hb = fnv1a_step(hb, b);
+                len_a += 1;
+                len_b += 1;
+                if !diverged {
+                    if a == b {
+                        common_prefix += 1;
+                    } else {
+                        diverged = true;
+                    }
+                }
+            }
+            (Some(a), None) => {
+                diverged = true;
+                ha = fnv1a_step(ha, a);
+                len_a += 1;
+                for rem in it_a {
+                    ha = fnv1a_step(ha, rem);
+                    len_a += 1;
+                }
+                break;
+            }
+            (None, Some(b)) => {
+                diverged = true;
+                hb = fnv1a_step(hb, b);
+                len_b += 1;
+                for rem in it_b {
+                    hb = fnv1a_step(hb, rem);
+                    len_b += 1;
+                }
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+
+    NormalizedMarkdownDiff {
+        changed: diverged,
+        prev_fingerprint: fmix64(ha),
+        next_fingerprint: fmix64(hb),
+        common_prefix_bytes: common_prefix,
+        prev_normalized_bytes: len_a,
+        next_normalized_bytes: len_b,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,6 +1427,47 @@ Request-rate: 2/1
         assert!(page.body.contains("Handled Crawl Page"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalized_markdown_diff_ignores_ephemeral_whitespace_and_turnstile_iframes() {
+        let snap_a = "\
+  # RustScrapling Release Notes  \r\n\r\n\
+<iframe src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv0/0/token-aaa-111\"></iframe>\r\n\
+Version 2.0 ships with   faster\tHTTP/3   pooling.\n\
+[Challenge](https://newassets.hcaptcha.com/captcha/v1/rand-111/static/hcaptcha.html)\n\
+https://www.google.com/recaptcha/api2/anchor?k=abc&v=111\n\
+";
+        let snap_b = "\
+# RustScrapling Release Notes
+
+Version 2.0 ships with faster HTTP/3 pooling.
+<iframe src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv0/0/token-zzz-999\" />
+https://challenges.cloudflare.com/turnstile/v0/api.js?nonce=999
+";
+        assert!(normalized_markdown_eq(snap_a, snap_b));
+        let diff = normalized_markdown_diff(snap_a, snap_b);
+        assert!(!diff.changed);
+        assert_eq!(diff.prev_fingerprint, diff.next_fingerprint);
+        assert_eq!(
+            diff.prev_fingerprint,
+            normalized_markdown_fingerprint(snap_a)
+        );
+        assert_eq!(diff.prev_normalized_bytes, diff.next_normalized_bytes);
+        assert_eq!(diff.common_prefix_bytes, diff.prev_normalized_bytes);
+    }
+
+    #[test]
+    fn normalized_markdown_diff_detects_real_content_changes() {
+        let prev = "# Pricing\n\nStarter plan is $29/mo.\n";
+        let next = "# Pricing\n\nStarter plan is $39/mo.\n";
+        assert!(!normalized_markdown_eq(prev, next));
+        let diff = normalized_markdown_diff(prev, next);
+        assert!(diff.changed);
+        assert_ne!(diff.prev_fingerprint, diff.next_fingerprint);
+        assert_eq!(diff.prev_normalized_bytes, diff.next_normalized_bytes);
+        // "# Pricing Starter plan is $" is 27 bytes before '2' vs '3'
+        assert_eq!(diff.common_prefix_bytes, 27);
     }
 
     #[test]

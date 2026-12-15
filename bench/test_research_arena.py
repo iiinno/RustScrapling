@@ -12,6 +12,8 @@ BENCH_DIR = Path(__file__).resolve().parent
 if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 
+import bench_axtree_tokens as axt  # noqa: E402
+import eval_wcxb_fidelity as wcxb  # noqa: E402
 import obscura_arena as oa  # noqa: E402
 import research_arena as ra  # noqa: E402
 
@@ -675,6 +677,201 @@ class ResearchArenaTests(unittest.TestCase):
             self.assertEqual(cat_data["aggregate"]["queries_count"], 1)
             self.assertEqual(cat_data["tasks"][0]["query_id"], "rq-01")
             self.assertEqual(cat_data["concurrency"], 2)
+
+
+class LightpandaArenaSlotTests(unittest.TestCase):
+    def test_lightpanda_backend_command_builder_and_unavailable_fallback(self) -> None:
+        target = oa.ArenaTarget(
+            id="spa-01",
+            category="spa_hydration",
+            label="Next.js Docs",
+            url="https://nextjs.org/docs",
+        )
+        cmd_missing, _, err_missing = oa.build_backend_command(
+            binary="/bin/rscr",
+            backend="lightpanda",
+            target=target,
+            timeout_s=20,
+            chrome_path=None,
+            obscura_path=None,
+            lightpanda_path=None,
+        )
+        self.assertIsNone(cmd_missing)
+        self.assertIn("Lightpanda", err_missing or "")
+
+        cmd_lp, env_lp, err_lp = oa.build_backend_command(
+            binary="/bin/rscr",
+            backend="lightpanda",
+            target=target,
+            timeout_s=20,
+            chrome_path=None,
+            obscura_path=None,
+            lightpanda_path="/usr/local/bin/lightpanda",
+        )
+        self.assertIsNone(err_lp)
+        self.assertEqual(env_lp["RUSTSCRAPLING_LIGHTPANDA_PATH"], "/usr/local/bin/lightpanda")
+        self.assertEqual(
+            cmd_lp,
+            [
+                "/bin/rscr",
+                "auto",
+                target.url,
+                "--tier",
+                "browser",
+                "--direct",
+                "--no-input",
+                "--timeout",
+                "20",
+                "--lightpanda-path",
+                "/usr/local/bin/lightpanda",
+            ],
+        )
+
+        # Unavailable mock trial degrades cleanly into failure_category="unavailable"
+        unavail = oa.run_mock_trial(
+            backend="lightpanda",
+            target=target,
+            scenario="baseline",
+            min_meaningful_chars=500,
+            lightpanda_available=False,
+        )
+        self.assertFalse(unavail.available)
+        self.assertFalse(unavail.effective_yield)
+        self.assertEqual(unavail.failure_category, "unavailable")
+
+        # Available mock trial yields cleanly on non-WAF targets with low RSS
+        avail = oa.run_mock_trial(
+            backend="lightpanda",
+            target=target,
+            scenario="baseline",
+            min_meaningful_chars=500,
+            lightpanda_available=True,
+        )
+        self.assertTrue(avail.available)
+        self.assertTrue(avail.effective_yield)
+        self.assertIsNotNone(avail.peak_rss_mib)
+        self.assertLess(avail.peak_rss_mib or 999.0, 100.0)
+
+    def test_cli_with_lightpanda_and_without_obscura(self) -> None:
+        script = BENCH_DIR / "obscura_arena.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_json = tmp_path / "lp_unavail.json"
+            out_md = tmp_path / "lp_unavail.md"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--offline-mock",
+                    "--without-obscura",
+                    "--with-lightpanda",
+                    "--category",
+                    "spa_hydration",
+                    "--json-out",
+                    str(out_json),
+                    "--md-out",
+                    str(out_md),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["backends"], ["http", "auto", "browser", "lightpanda"])
+            self.assertTrue(data["obscura_deprecated"])
+            self.assertEqual(data["graduation_verdict"]["verdict"], "OBSCURA_DEPRECATED")
+            self.assertIn("lightpanda", data["per_backend"])
+            self.assertIn("`lightpanda`", proc.stdout)
+            self.assertIn("`lightpanda`", out_md.read_text(encoding="utf-8"))
+
+
+class WcxbFidelityHarnessTests(unittest.TestCase):
+    def test_all_seven_wcxb_types_and_structural_fidelity(self) -> None:
+        fixtures = wcxb.build_wcxb_fixtures()
+        self.assertEqual(len(fixtures), 7)
+        self.assertEqual({f.page_type for f in fixtures}, set(wcxb.WCXB_PAGE_TYPES))
+
+        scores = [wcxb.evaluate_fixture(fx, binary=None) for fx in fixtures]
+        report = wcxb.summarize_scores(scores, mode="offline-mock")
+        self.assertEqual(report["schema"], wcxb.SCHEMA_VERSION)
+        self.assertEqual(len(report["page_types_covered"]), 7)
+        self.assertEqual(report["summary"]["total_noise_leaks"], 0)
+        self.assertGreaterEqual(report["summary"]["mean_recall"], 0.85)
+        self.assertGreater(report["summary"]["mean_query_token_reduction_ratio"], 0.10)
+        self.assertGreaterEqual(report["summary"]["mean_query_recall"], 0.95)
+
+        struct = report["structural_fidelity"]
+        self.assertGreaterEqual(struct["table_colspan_rowspan"], 0.90)
+        self.assertGreaterEqual(struct["code_pre_indentation"], 0.90)
+        self.assertGreaterEqual(struct["math_latex_mathml"], 0.90)
+
+    def test_cli_offline_mock_json_and_markdown(self) -> None:
+        script = BENCH_DIR / "eval_wcxb_fidelity.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_json = tmp_path / "wcxb.json"
+            out_md = tmp_path / "wcxb.md"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--offline-mock",
+                    "--json-out",
+                    str(out_json),
+                    "--md-out",
+                    str(out_md),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["cases_count"], 7)
+            self.assertEqual(set(data["page_types_covered"]), set(wcxb.WCXB_PAGE_TYPES))
+            md = out_md.read_text(encoding="utf-8")
+            self.assertIn("WCXB 7-Type", proc.stdout)
+            self.assertIn("## Structural Fidelity (Table / Code / Math)", md)
+
+
+class AxTreeTokensBenchTests(unittest.TestCase):
+    def test_token_efficiency_hierarchy_and_diff_savings(self) -> None:
+        cases = axt.build_axtree_cases()
+        self.assertGreaterEqual(len(cases), 5)
+        results = [axt.evaluate_case(c) for c in cases]
+        for r in results:
+            self.assertGreater(r.raw_html_tokens, r.markdown_tokens)
+            self.assertGreater(r.full_axtree_tokens, r.scoped_axtree_tokens)
+            self.assertGreater(r.scoped_axtree_tokens, r.scoped_diff_axtree_tokens)
+            self.assertGreater(r.scoped_diff_vs_full_axtree_savings_pct, 80.0)
+
+        report = axt.summarize_results(results)
+        self.assertEqual(report["schema"], axt.SCHEMA_VERSION)
+        self.assertGreater(report["aggregate_savings_pct"]["scoped_diff_axtree_vs_full_axtree"], 85.0)
+
+    def test_cli_outputs_json_and_markdown(self) -> None:
+        script = BENCH_DIR / "bench_axtree_tokens.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_json = tmp_path / "axtree.json"
+            out_md = tmp_path / "axtree.md"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--json-out",
+                    str(out_json),
+                    "--md-out",
+                    str(out_md),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["cases_count"], 5)
+            self.assertIn("AXTree Token-Efficiency Benchmark", proc.stdout)
+            md = out_md.read_text(encoding="utf-8")
+            self.assertIn("## Per-Scenario Token Breakdown", md)
 
 
 if __name__ == "__main__":
