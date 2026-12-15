@@ -88,6 +88,45 @@ impl AdditionalArgs {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Return the `additional_args` keys set on this struct that are not
+    /// supported by `backend` (for example, Chrome-only emulation/permission
+    /// hooks on an external Lightpanda 1.0 CDP server).
+    pub fn unsupported_for_backend(&self, backend: crate::BrowserBackend) -> Vec<&'static str> {
+        if backend != crate::BrowserBackend::Lightpanda {
+            return Vec::new();
+        }
+        let mut unsupported = Vec::new();
+        if self.screen.is_some() {
+            unsupported.push("screen");
+        }
+        if self.device_scale_factor.is_some() {
+            unsupported.push("device_scale_factor");
+        }
+        if self.is_mobile.is_some() {
+            unsupported.push("is_mobile");
+        }
+        if self.has_touch.is_some() {
+            unsupported.push("has_touch");
+        }
+        if self.ignore_https_errors.is_some() {
+            unsupported.push("ignore_https_errors");
+        }
+        if self.permissions.is_some() {
+            unsupported.push("permissions");
+        }
+        if self.geolocation.is_some() {
+            unsupported.push("geolocation");
+        }
+        unsupported
+    }
+
+    /// Returns `true` when applying these options on `backend` requires
+    /// escalating to Native Chrome according to [`crate::BrowserBackend::fallback_policy`].
+    pub fn requires_chrome_fallback(&self, backend: crate::BrowserBackend) -> bool {
+        backend.fallback_policy().fallback_on_unsupported_cdp
+            && !self.unsupported_for_backend(backend).is_empty()
+    }
 }
 
 /// Why `additional_args` was refused. `Unsupported` is a known upstream option
@@ -531,5 +570,30 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn lightpanda_flags_chrome_only_additional_args_for_fallback() {
+        let basic = parse_additional_args(&json!({
+            "viewport": {"width": 1280, "height": 720},
+            "user_agent": "agent/1",
+            "extra_http_headers": {"x-test": "yes"},
+            "locale": "en-US"
+        }))
+        .unwrap();
+        assert!(basic
+            .unsupported_for_backend(crate::BrowserBackend::Lightpanda)
+            .is_empty());
+        assert!(!basic.requires_chrome_fallback(crate::BrowserBackend::Lightpanda));
+
+        let chrome_only = parse_additional_args(&json!({
+            "permissions": ["geolocation"],
+            "geolocation": {"latitude": 35.68, "longitude": 139.76}
+        }))
+        .unwrap();
+        let unsupported = chrome_only.unsupported_for_backend(crate::BrowserBackend::Lightpanda);
+        assert_eq!(unsupported, vec!["permissions", "geolocation"]);
+        assert!(chrome_only.requires_chrome_fallback(crate::BrowserBackend::Lightpanda));
+        assert!(!chrome_only.requires_chrome_fallback(crate::BrowserBackend::Chrome));
     }
 }

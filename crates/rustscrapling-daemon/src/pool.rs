@@ -107,11 +107,71 @@ pub fn sample_process_rss_mib() -> Option<u64> {
     sample_process_rss_bytes().map(|bytes| bytes / (1024 * 1024))
 }
 
+/// Default estimated per-slot RSS weight (MiB) for Chrome / Chromium / CDP slots.
+pub const DEFAULT_CHROME_RSS_WEIGHT_MIB: u64 = 250;
+/// Default estimated per-slot RSS weight (MiB) for external Lightpanda 1.0 CDP slots.
+pub const DEFAULT_LIGHTPANDA_RSS_WEIGHT_MIB: u64 = 40;
+/// Default estimated per-slot RSS weight (MiB) for Obscura slots.
+pub const DEFAULT_OBSCURA_RSS_WEIGHT_MIB: u64 = 180;
+/// Default conservative estimated per-slot RSS weight (MiB) for unrecognized backends.
+pub const DEFAULT_FALLBACK_RSS_WEIGHT_MIB: u64 = 250;
+
+/// Per-backend estimated RSS weights (in MiB) used by [`WarmBrowserPool`] for
+/// multi-backend weighted admission control, memory-pressure eviction priority,
+/// and status telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendRssWeights {
+    pub chrome_mib: u64,
+    pub lightpanda_mib: u64,
+    pub obscura_mib: u64,
+    pub default_mib: u64,
+}
+
+impl Default for BackendRssWeights {
+    fn default() -> Self {
+        Self {
+            chrome_mib: DEFAULT_CHROME_RSS_WEIGHT_MIB,
+            lightpanda_mib: DEFAULT_LIGHTPANDA_RSS_WEIGHT_MIB,
+            obscura_mib: DEFAULT_OBSCURA_RSS_WEIGHT_MIB,
+            default_mib: DEFAULT_FALLBACK_RSS_WEIGHT_MIB,
+        }
+    }
+}
+
+impl BackendRssWeights {
+    /// Return the estimated RSS weight (MiB, clamped to at least 1) for `backend_kind`.
+    #[inline]
+    pub fn weight_for_backend(&self, backend_kind: &str) -> u64 {
+        let weight = if backend_kind.eq_ignore_ascii_case("lightpanda")
+            || backend_kind.eq_ignore_ascii_case("lightpanda-cdp")
+        {
+            self.lightpanda_mib
+        } else if backend_kind.eq_ignore_ascii_case("obscura") {
+            self.obscura_mib
+        } else if backend_kind.eq_ignore_ascii_case("chrome")
+            || backend_kind.eq_ignore_ascii_case("chromium")
+            || backend_kind.eq_ignore_ascii_case("cdp")
+            || backend_kind.eq_ignore_ascii_case("headed")
+        {
+            self.chrome_mib
+        } else {
+            self.default_mib
+        };
+        weight.max(1)
+    }
+
+    /// Maximum number of concurrent slots of `backend_kind` that fit within `budget_mib`.
+    #[inline]
+    pub fn max_slots_for_budget(&self, backend_kind: &str, budget_mib: u64) -> usize {
+        (budget_mib / self.weight_for_backend(backend_kind)) as usize
+    }
+}
+
 /// Configuration for [`WarmBrowserPool`].
 #[derive(Debug, Clone)]
 pub struct WarmPoolConfig {
-    /// Maximum number of concurrently checked-out slots across all keys.
-    /// Clamped to at least 1.
+    /// Maximum number of concurrently checked-out slots across all keys when
+    /// `rss_budget_mib` is `None`. Clamped to at least 1.
     pub max_concurrency: usize,
     /// Maximum total idle warm slots retained across all keys.
     pub max_total_idle: usize,
@@ -125,8 +185,18 @@ pub struct WarmPoolConfig {
     pub max_reuses: Option<u64>,
     /// Optional soft RSS ceiling in MiB. When sampled process RSS exceeds this
     /// ceiling, [`WarmBrowserPool::reap_for_memory_pressure`] evicts the
-    /// coldest idle slots outside locks and pauses speculative pre-warming.
+    /// heaviest/coldest idle slots outside locks and pauses speculative pre-warming.
     pub max_rss_mib: Option<u64>,
+    /// Optional total RSS admission budget in MiB for multi-backend memory-tier
+    /// scheduling. When `Some(budget_mib)`, the concurrency semaphore is
+    /// denominated in MiB permits so a single daemon can hold more concurrent
+    /// Lightpanda (~40 MiB) slots than Chrome (~250 MiB) slots within the same
+    /// memory budget. When `None` (default), classic `max_concurrency` slot
+    /// counting is used.
+    pub rss_budget_mib: Option<u64>,
+    /// Per-backend estimated RSS weights (MiB) for weighted admission control
+    /// and memory-pressure eviction prioritization.
+    pub backend_rss_weights: BackendRssWeights,
 }
 
 impl Default for WarmPoolConfig {
@@ -139,7 +209,23 @@ impl Default for WarmPoolConfig {
             max_slot_age: Some(Duration::from_secs(1800)),
             max_reuses: None,
             max_rss_mib: None,
+            rss_budget_mib: None,
+            backend_rss_weights: BackendRssWeights::default(),
         }
+    }
+}
+
+impl WarmPoolConfig {
+    /// Enable RSS-weighted multi-backend admission control with `budget_mib`.
+    pub fn with_rss_budget_mib(mut self, budget_mib: u64) -> Self {
+        self.rss_budget_mib = Some(budget_mib);
+        self
+    }
+
+    /// Override the per-backend RSS weight table.
+    pub fn with_backend_rss_weights(mut self, weights: BackendRssWeights) -> Self {
+        self.backend_rss_weights = weights;
+        self
     }
 }
 
@@ -198,6 +284,8 @@ struct PoolMetrics {
     memory_evictions: AtomicU64,
     active_slots: AtomicU64,
     idle_slots: AtomicU64,
+    active_estimated_rss_mib: AtomicU64,
+    idle_estimated_rss_mib: AtomicU64,
     total_acquire_ns: AtomicU64,
     total_acquires: AtomicU64,
 }
@@ -211,6 +299,8 @@ impl PoolMetrics {
             memory_evictions: AtomicU64::new(0),
             active_slots: AtomicU64::new(0),
             idle_slots: AtomicU64::new(0),
+            active_estimated_rss_mib: AtomicU64::new(0),
+            idle_estimated_rss_mib: AtomicU64::new(0),
             total_acquire_ns: AtomicU64::new(0),
             total_acquires: AtomicU64::new(0),
         }
@@ -241,6 +331,8 @@ impl PoolMetrics {
             active_slots: self.active_slots.load(Ordering::Relaxed),
             idle_slots: self.idle_slots.load(Ordering::Relaxed),
             avg_acquire_us: self.avg_acquire_ns() / 1_000,
+            active_estimated_rss_mib: self.active_estimated_rss_mib.load(Ordering::Relaxed),
+            idle_estimated_rss_mib: self.idle_estimated_rss_mib.load(Ordering::Relaxed),
         }
     }
 }
@@ -251,11 +343,13 @@ struct IdleSlot<S> {
     created_at: Instant,
     idle_since: Instant,
     reuses: u64,
+    rss_weight_mib: u64,
 }
 
 struct IdleState<S> {
     buckets: HashMap<Arc<PoolKey>, VecDeque<IdleSlot<S>>>,
     total_idle: usize,
+    total_idle_rss_mib: u64,
 }
 
 impl<S> IdleState<S> {
@@ -263,6 +357,7 @@ impl<S> IdleState<S> {
         Self {
             buckets: HashMap::new(),
             total_idle: 0,
+            total_idle_rss_mib: 0,
         }
     }
 }
@@ -313,6 +408,9 @@ impl<S: WarmSlot> IdleStore<S> {
             if let Some(bucket) = state.buckets.get_mut(key) {
                 while let Some(candidate) = bucket.pop_back() {
                     state.total_idle = state.total_idle.saturating_sub(1);
+                    state.total_idle_rss_mib = state
+                        .total_idle_rss_mib
+                        .saturating_sub(candidate.rss_weight_mib);
                     if self.is_expired_idle(&candidate, now) || !candidate.slot.is_healthy() {
                         evicted.push(candidate.slot);
                     } else {
@@ -324,6 +422,9 @@ impl<S: WarmSlot> IdleStore<S> {
             self.metrics
                 .idle_slots
                 .store(state.total_idle as u64, Ordering::Relaxed);
+            self.metrics
+                .idle_estimated_rss_mib
+                .store(state.total_idle_rss_mib, Ordering::Relaxed);
         }
         if !evicted.is_empty() {
             self.metrics
@@ -363,6 +464,9 @@ impl<S: WarmSlot> IdleStore<S> {
                 if let Some(bucket) = state.buckets.get_mut(&entry.key) {
                     if let Some(oldest) = bucket.pop_front() {
                         state.total_idle = state.total_idle.saturating_sub(1);
+                        state.total_idle_rss_mib = state
+                            .total_idle_rss_mib
+                            .saturating_sub(oldest.rss_weight_mib);
                         evicted = Some(oldest.slot);
                     }
                 }
@@ -379,6 +483,9 @@ impl<S: WarmSlot> IdleStore<S> {
                     if let Some(bucket) = state.buckets.get_mut(&vk) {
                         if let Some(oldest) = bucket.pop_front() {
                             state.total_idle = state.total_idle.saturating_sub(1);
+                            state.total_idle_rss_mib = state
+                                .total_idle_rss_mib
+                                .saturating_sub(oldest.rss_weight_mib);
                             evicted = Some(oldest.slot);
                         }
                         empty = bucket.is_empty();
@@ -388,6 +495,7 @@ impl<S: WarmSlot> IdleStore<S> {
                     }
                 }
             }
+            let added_rss = entry.rss_weight_mib;
             if let Some(bucket) = state.buckets.get_mut(&entry.key) {
                 bucket.push_back(entry);
             } else {
@@ -401,9 +509,13 @@ impl<S: WarmSlot> IdleStore<S> {
                 state.buckets.insert(map_key, bucket);
             }
             state.total_idle += 1;
+            state.total_idle_rss_mib = state.total_idle_rss_mib.saturating_add(added_rss);
             self.metrics
                 .idle_slots
                 .store(state.total_idle as u64, Ordering::Relaxed);
+            self.metrics
+                .idle_estimated_rss_mib
+                .store(state.total_idle_rss_mib, Ordering::Relaxed);
         }
         if let Some(slot) = evicted {
             self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
@@ -411,22 +523,30 @@ impl<S: WarmSlot> IdleStore<S> {
         }
     }
 
-    /// Pop the globally coldest (oldest `idle_since`) idle slot so it can be
-    /// dropped outside the lock.
+    /// Pop the highest-RSS-weight idle slot (breaking ties by oldest
+    /// `idle_since`) so memory-pressure reaping reclaims heavy Chrome slots
+    /// before lightweight Lightpanda slots, while preserving strict LRU order
+    /// among equal-weight backends. Dropped outside the lock.
     fn pop_coldest_idle(&self) -> Option<S> {
         let mut guard = lock_sync(&self.idle);
         let state = &mut *guard;
         let victim_key = state
             .buckets
             .iter()
-            .filter_map(|(k, b)| b.front().map(|front| (k, front.idle_since)))
-            .min_by_key(|(_, idle_since)| *idle_since)
-            .map(|(k, _)| Arc::clone(k))?;
+            .filter_map(|(k, b)| {
+                b.front()
+                    .map(|front| (k, front.rss_weight_mib, front.idle_since))
+            })
+            .max_by(|(_, w_a, t_a), (_, w_b, t_b)| w_a.cmp(w_b).then_with(|| t_b.cmp(t_a)))
+            .map(|(k, _, _)| Arc::clone(k))?;
         let mut empty = false;
         let mut popped = None;
         if let Some(bucket) = state.buckets.get_mut(&victim_key) {
             if let Some(oldest) = bucket.pop_front() {
                 state.total_idle = state.total_idle.saturating_sub(1);
+                state.total_idle_rss_mib = state
+                    .total_idle_rss_mib
+                    .saturating_sub(oldest.rss_weight_mib);
                 popped = Some(oldest.slot);
             }
             empty = bucket.is_empty();
@@ -437,6 +557,9 @@ impl<S: WarmSlot> IdleStore<S> {
         self.metrics
             .idle_slots
             .store(state.total_idle as u64, Ordering::Relaxed);
+        self.metrics
+            .idle_estimated_rss_mib
+            .store(state.total_idle_rss_mib, Ordering::Relaxed);
         popped
     }
 
@@ -499,6 +622,9 @@ impl<S: WarmSlot> IdleStore<S> {
                     if should_evict {
                         if let Some(removed) = bucket.remove(i) {
                             state.total_idle = state.total_idle.saturating_sub(1);
+                            state.total_idle_rss_mib = state
+                                .total_idle_rss_mib
+                                .saturating_sub(removed.rss_weight_mib);
                             evicted.push(removed.slot);
                         }
                     } else {
@@ -515,6 +641,9 @@ impl<S: WarmSlot> IdleStore<S> {
             self.metrics
                 .idle_slots
                 .store(state.total_idle as u64, Ordering::Relaxed);
+            self.metrics
+                .idle_estimated_rss_mib
+                .store(state.total_idle_rss_mib, Ordering::Relaxed);
         }
         let count = evicted.len();
         if count > 0 {
@@ -532,11 +661,19 @@ impl<S: WarmSlot> IdleStore<S> {
             let mut state = lock_sync(&self.idle);
             if let Some(bucket) = state.buckets.remove(key) {
                 state.total_idle = state.total_idle.saturating_sub(bucket.len());
-                evicted.extend(bucket.into_iter().map(|e| e.slot));
+                for entry in bucket {
+                    state.total_idle_rss_mib = state
+                        .total_idle_rss_mib
+                        .saturating_sub(entry.rss_weight_mib);
+                    evicted.push(entry.slot);
+                }
             }
             self.metrics
                 .idle_slots
                 .store(state.total_idle as u64, Ordering::Relaxed);
+            self.metrics
+                .idle_estimated_rss_mib
+                .store(state.total_idle_rss_mib, Ordering::Relaxed);
         }
         let count = evicted.len();
         if count > 0 {
@@ -561,12 +698,20 @@ impl<S: WarmSlot> IdleStore<S> {
             for key in matching_keys {
                 if let Some(bucket) = state.buckets.remove(&key) {
                     state.total_idle = state.total_idle.saturating_sub(bucket.len());
-                    evicted.extend(bucket.into_iter().map(|e| e.slot));
+                    for entry in bucket {
+                        state.total_idle_rss_mib = state
+                            .total_idle_rss_mib
+                            .saturating_sub(entry.rss_weight_mib);
+                        evicted.push(entry.slot);
+                    }
                 }
             }
             self.metrics
                 .idle_slots
                 .store(state.total_idle as u64, Ordering::Relaxed);
+            self.metrics
+                .idle_estimated_rss_mib
+                .store(state.total_idle_rss_mib, Ordering::Relaxed);
         }
         let count = evicted.len();
         if count > 0 {
@@ -586,7 +731,11 @@ impl<S: WarmSlot> IdleStore<S> {
                 evicted.extend(bucket.into_iter().map(|e| e.slot));
             }
             state.total_idle = 0;
+            state.total_idle_rss_mib = 0;
             self.metrics.idle_slots.store(0, Ordering::Relaxed);
+            self.metrics
+                .idle_estimated_rss_mib
+                .store(0, Ordering::Relaxed);
         }
         let count = evicted.len();
         if count > 0 {
@@ -611,6 +760,7 @@ struct ActiveSlot<S> {
     slot: S,
     created_at: Instant,
     reuses: u64,
+    rss_weight_mib: u64,
 }
 
 /// RAII checkout guard for a warm or freshly spawned browser slot.
@@ -640,6 +790,11 @@ impl<S: WarmSlot> WarmSlotGuard<S> {
     /// Number of times this slot has been checked out (1 on initial cold spawn).
     pub fn reuse_count(&self) -> u64 {
         self.active.as_ref().map_or(0, |a| a.reuses)
+    }
+
+    /// Estimated RSS weight (MiB) attributed to this checked-out slot.
+    pub fn rss_weight_mib(&self) -> u64 {
+        self.active.as_ref().map_or(0, |a| a.rss_weight_mib)
     }
 
     /// Mark this slot as crashed/unhealthy so it will be evicted instead of
@@ -678,6 +833,10 @@ impl<S: WarmSlot> Drop for WarmSlotGuard<S> {
         let Some(mut active) = self.active.take() else {
             return;
         };
+        self.store
+            .metrics
+            .active_estimated_rss_mib
+            .fetch_sub(active.rss_weight_mib, Ordering::Relaxed);
         let now = Instant::now();
         let over_memory = self.store.is_over_memory_ceiling();
         if over_memory {
@@ -704,6 +863,7 @@ impl<S: WarmSlot> Drop for WarmSlotGuard<S> {
                 created_at: active.created_at,
                 idle_since: now,
                 reuses: active.reuses,
+                rss_weight_mib: active.rss_weight_mib,
             });
         } else {
             self.store.metrics.evictions.fetch_add(1, Ordering::Relaxed);
@@ -715,6 +875,7 @@ impl<S: WarmSlot> Drop for WarmSlotGuard<S> {
 struct PoolInner<F: SlotFactory> {
     factory: F,
     semaphore: Arc<Semaphore>,
+    weighted_budget_mib: Option<u32>,
     store: Arc<IdleStore<F::Slot>>,
 }
 
@@ -746,7 +907,13 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         if config.max_concurrency == 0 {
             config.max_concurrency = 1;
         }
-        let max_concurrency = config.max_concurrency;
+        let weighted_budget_mib = config
+            .rss_budget_mib
+            .map(|mib| u32::try_from(mib.max(1)).unwrap_or(u32::MAX));
+        let semaphore_permits = match weighted_budget_mib {
+            Some(budget) => budget as usize,
+            None => config.max_concurrency,
+        };
         let store = Arc::new(IdleStore {
             config,
             closed: AtomicBool::new(false),
@@ -757,7 +924,8 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         Self {
             inner: Arc::new(PoolInner {
                 factory,
-                semaphore: Arc::new(Semaphore::new(max_concurrency)),
+                semaphore: Arc::new(Semaphore::new(semaphore_permits)),
+                weighted_budget_mib,
                 store,
             }),
         }
@@ -767,8 +935,24 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         Self::new(factory, WarmPoolConfig::default())
     }
 
+    #[inline]
+    fn permits_for_key(&self, key: &PoolKey) -> u32 {
+        match self.inner.weighted_budget_mib {
+            Some(budget) => {
+                let weight = self
+                    .inner
+                    .store
+                    .config
+                    .backend_rss_weights
+                    .weight_for_backend(&key.backend_kind);
+                u32::try_from(weight).unwrap_or(u32::MAX).min(budget).max(1)
+            }
+            None => 1,
+        }
+    }
+
     /// Checkout a warm slot for `key`, or cold-spawn one via [`SlotFactory`]
-    /// while respecting the pool's concurrency semaphore.
+    /// while respecting the pool's concurrency or RSS-weighted semaphore.
     pub async fn acquire(
         &self,
         key: &PoolKey,
@@ -777,13 +961,14 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
             return Err(PoolError::Closed);
         }
         let started = Instant::now();
-        let permit = match self.inner.semaphore.clone().try_acquire_owned() {
+        let permits = self.permits_for_key(key);
+        let permit = match self.inner.semaphore.clone().try_acquire_many_owned(permits) {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::NoPermits) => self
                 .inner
                 .semaphore
                 .clone()
-                .acquire_owned()
+                .acquire_many_owned(permits)
                 .await
                 .map_err(|_| PoolError::Closed)?,
             Err(tokio::sync::TryAcquireError::Closed) => return Err(PoolError::Closed),
@@ -791,8 +976,8 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         self.acquire_with_permit(key, permit, started).await
     }
 
-    /// Non-blocking variant of [`Self::acquire`]. Returns `Ok(None)` when all
-    /// concurrency permits are currently in use.
+    /// Non-blocking variant of [`Self::acquire`]. Returns `Ok(None)` when
+    /// insufficient concurrency or RSS-budget permits are currently available.
     pub async fn try_acquire(
         &self,
         key: &PoolKey,
@@ -801,7 +986,8 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
             return Err(PoolError::Closed);
         }
         let started = Instant::now();
-        let permit = match self.inner.semaphore.clone().try_acquire_owned() {
+        let permits = self.permits_for_key(key);
+        let permit = match self.inner.semaphore.clone().try_acquire_many_owned(permits) {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(None),
             Err(tokio::sync::TryAcquireError::Closed) => return Err(PoolError::Closed),
@@ -831,6 +1017,11 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
             self.inner
                 .store
                 .metrics
+                .active_estimated_rss_mib
+                .fetch_add(idle.rss_weight_mib, Ordering::Relaxed);
+            self.inner
+                .store
+                .metrics
                 .record_acquire_latency(started.elapsed());
             return Ok(WarmSlotGuard {
                 store: Arc::clone(&self.inner.store),
@@ -839,6 +1030,7 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
                     slot: idle.slot,
                     created_at: idle.created_at,
                     reuses: idle.reuses + 1,
+                    rss_weight_mib: idle.rss_weight_mib,
                 }),
                 _permit: permit,
                 evict_on_drop: false,
@@ -853,6 +1045,12 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
             .await
             .map_err(PoolError::Spawn)?;
         let spawned_at = Instant::now();
+        let rss_weight_mib = self
+            .inner
+            .store
+            .config
+            .backend_rss_weights
+            .weight_for_backend(&key.backend_kind);
         self.inner
             .store
             .metrics
@@ -866,6 +1064,11 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         self.inner
             .store
             .metrics
+            .active_estimated_rss_mib
+            .fetch_add(rss_weight_mib, Ordering::Relaxed);
+        self.inner
+            .store
+            .metrics
             .record_acquire_latency(started.elapsed());
         Ok(WarmSlotGuard {
             store: Arc::clone(&self.inner.store),
@@ -874,6 +1077,7 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
                 slot,
                 created_at: spawned_at,
                 reuses: 1,
+                rss_weight_mib,
             }),
             _permit: permit,
             evict_on_drop: false,
@@ -883,7 +1087,7 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
 
     /// Speculatively pre-warm up to `target_count` idle slots for `key`.
     ///
-    /// Uses non-blocking permit acquisition (`try_acquire_owned`) so
+    /// Uses non-blocking permit acquisition (`try_acquire_many_owned`) so
     /// speculative pre-warming never starves or queues ahead of live callers,
     /// and skips spawning when process RSS exceeds `max_rss_mib`.
     /// Returns the number of slots newly spawned and placed into the idle pool.
@@ -902,6 +1106,13 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         let existing = self.inner.store.idle_count_for_key(key);
         let needed = cap.saturating_sub(existing);
         let shared_key = Arc::new(key.clone());
+        let permits = self.permits_for_key(key);
+        let rss_weight_mib = self
+            .inner
+            .store
+            .config
+            .backend_rss_weights
+            .weight_for_backend(&key.backend_kind);
         let mut warmed = 0;
         for _ in 0..needed {
             if self.inner.store.closed.load(Ordering::Acquire)
@@ -909,7 +1120,7 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
             {
                 break;
             }
-            let Ok(permit) = self.inner.semaphore.clone().try_acquire_owned() else {
+            let Ok(permit) = self.inner.semaphore.clone().try_acquire_many_owned(permits) else {
                 break;
             };
             match self.inner.factory.spawn(key).await {
@@ -927,6 +1138,7 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
                             created_at: now,
                             idle_since: now,
                             reuses: 0,
+                            rss_weight_mib,
                         });
                         warmed += 1;
                     } else {
@@ -1057,6 +1269,62 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
     /// Average acquire latency in nanoseconds (for high-resolution telemetry and benchmarks).
     pub fn avg_acquire_ns(&self) -> u64 {
         self.inner.store.metrics.avg_acquire_ns()
+    }
+
+    /// Configured estimated RSS weight (MiB) for `backend_kind`.
+    #[inline]
+    pub fn backend_weight_mib(&self, backend_kind: &str) -> u64 {
+        self.inner
+            .store
+            .config
+            .backend_rss_weights
+            .weight_for_backend(backend_kind)
+    }
+
+    /// Current total estimated RSS (MiB) across active and idle slots.
+    #[inline]
+    pub fn estimated_rss_mib(&self) -> u64 {
+        let stats = self.stats();
+        stats
+            .active_estimated_rss_mib
+            .saturating_add(stats.idle_estimated_rss_mib)
+    }
+
+    /// Remaining admission RSS budget (MiB) when `rss_budget_mib` is configured,
+    /// or `None` when classic slot-count concurrency mode is active.
+    #[inline]
+    pub fn available_budget_mib(&self) -> Option<u64> {
+        self.inner
+            .weighted_budget_mib
+            .map(|_| self.inner.semaphore.available_permits() as u64)
+    }
+
+    /// Returns `true` if a slot for `backend_kind` can currently be admitted
+    /// without waiting on the concurrency / RSS-budget semaphore.
+    #[inline]
+    pub fn can_admit(&self, backend_kind: &str) -> bool {
+        let needed = match self.inner.weighted_budget_mib {
+            Some(budget) => {
+                let weight = self.backend_weight_mib(backend_kind);
+                u32::try_from(weight).unwrap_or(u32::MAX).min(budget).max(1) as usize
+            }
+            None => 1,
+        };
+        self.inner.semaphore.available_permits() >= needed
+    }
+
+    /// Maximum concurrent slots of `backend_kind` that this pool can hold.
+    #[inline]
+    pub fn max_slots_for_backend(&self, backend_kind: &str) -> usize {
+        match self.inner.store.config.rss_budget_mib {
+            Some(budget_mib) => self
+                .inner
+                .store
+                .config
+                .backend_rss_weights
+                .max_slots_for_budget(backend_kind, budget_mib),
+            None => self.inner.store.config.max_concurrency,
+        }
     }
 
     /// Build a lightweight lock-free telemetry callback for [`crate::DaemonServer::set_warm_pool_stats`].

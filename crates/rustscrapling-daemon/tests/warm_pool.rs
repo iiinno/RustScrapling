@@ -454,6 +454,7 @@ async fn bench_10k_concurrent_acquisitions() {
             max_slot_age: None,
             max_reuses: None,
             max_rss_mib: None,
+            ..WarmPoolConfig::default()
         },
     );
     let key = PoolKey::new("cdp", "swarm");
@@ -585,6 +586,7 @@ async fn memory_pressure_evicts_coldest_idle_slots_under_simulated_rss_spikes() 
             max_slot_age: None,
             max_reuses: None,
             max_rss_mib: Some(256),
+            ..WarmPoolConfig::default()
         },
         Arc::new(move || Some(sampler_rss.load(Ordering::Acquire))),
     );
@@ -684,6 +686,7 @@ fn bench_10k_ipc_frame_encode_decode_round_trips() {
             active_slots: 2,
             idle_slots: 6,
             avg_acquire_us: 2,
+            ..WarmPoolStatus::default()
         },
     });
 
@@ -826,6 +829,7 @@ async fn rss_watchdog_evicts_immediately_on_guard_drop_without_waiting_for_reape
             max_slot_age: None,
             max_reuses: None,
             max_rss_mib: Some(256),
+            ..WarmPoolConfig::default()
         },
         Arc::new(move || Some(sampler_rss.load(Ordering::Acquire))),
     );
@@ -919,4 +923,156 @@ async fn fast_fail_daemon_probe_and_discover_with_status() {
     client.stop().await.unwrap();
     server.wait().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn multi_backend_rss_weighted_admission_allows_more_lightpanda_slots() {
+    use rustscrapling_daemon::{
+        BackendRssWeights, DEFAULT_CHROME_RSS_WEIGHT_MIB, DEFAULT_LIGHTPANDA_RSS_WEIGHT_MIB,
+    };
+
+    // 500 MiB budget: fits 2 Chrome slots (2 * 250 = 500) OR 12 Lightpanda slots (12 * 40 = 480)
+    // OR 1 Chrome (250) + 6 Lightpanda (240) = 490 MiB!
+    let pool = WarmBrowserPool::new(
+        MockFactory::new(),
+        WarmPoolConfig {
+            max_total_idle: 16,
+            max_idle_per_key: 16,
+            ..WarmPoolConfig::default()
+        }
+        .with_rss_budget_mib(500),
+    );
+
+    assert_eq!(
+        pool.backend_weight_mib("chrome"),
+        DEFAULT_CHROME_RSS_WEIGHT_MIB
+    );
+    assert_eq!(
+        pool.backend_weight_mib("lightpanda"),
+        DEFAULT_LIGHTPANDA_RSS_WEIGHT_MIB
+    );
+    assert_eq!(pool.max_slots_for_backend("chrome"), 2);
+    assert_eq!(pool.max_slots_for_backend("lightpanda"), 12);
+    assert_eq!(pool.available_budget_mib(), Some(500));
+
+    let chrome_key = PoolKey::new("chrome", "default");
+    let lp_key = PoolKey::new("lightpanda", "default");
+
+    // Checkout 1 Chrome (250 MiB) -> 250 MiB remaining.
+    let c1 = pool.acquire(&chrome_key).await.unwrap();
+    assert_eq!(c1.rss_weight_mib(), 250);
+    assert_eq!(pool.available_budget_mib(), Some(250));
+    assert_eq!(pool.stats().active_estimated_rss_mib, 250);
+    assert!(pool.can_admit("chrome"));
+    assert!(pool.can_admit("lightpanda"));
+
+    // Checkout 6 Lightpanda slots (6 * 40 = 240 MiB) -> 10 MiB remaining.
+    let mut lp_guards = Vec::new();
+    for _ in 0..6 {
+        let g = pool.try_acquire(&lp_key).await.unwrap().expect("admitted");
+        assert_eq!(g.rss_weight_mib(), 40);
+        lp_guards.push(g);
+    }
+    assert_eq!(pool.available_budget_mib(), Some(10));
+    assert_eq!(pool.stats().active_slots, 7);
+    assert_eq!(pool.stats().active_estimated_rss_mib, 490);
+    assert!(!pool.can_admit("chrome"));
+    assert!(!pool.can_admit("lightpanda"));
+
+    // 7th Lightpanda and 2nd Chrome are both rejected by try_acquire (budget exhausted).
+    assert!(pool.try_acquire(&lp_key).await.unwrap().is_none());
+    assert!(pool.try_acquire(&chrome_key).await.unwrap().is_none());
+
+    // Dropping Chrome frees 250 MiB -> 260 MiB available -> 6 more Lightpanda slots fit!
+    drop(c1);
+    assert_eq!(pool.available_budget_mib(), Some(260));
+    assert_eq!(pool.stats().active_estimated_rss_mib, 240);
+    assert_eq!(pool.stats().idle_estimated_rss_mib, 250);
+    assert_eq!(pool.estimated_rss_mib(), 490);
+
+    for _ in 0..6 {
+        let g = pool.try_acquire(&lp_key).await.unwrap().expect("admitted");
+        lp_guards.push(g);
+    }
+    assert_eq!(lp_guards.len(), 12);
+    assert_eq!(pool.available_budget_mib(), Some(20));
+    assert_eq!(pool.stats().active_slots, 12);
+    assert_eq!(pool.stats().active_estimated_rss_mib, 480);
+
+    // Custom weights sanity check
+    let custom = BackendRssWeights {
+        chrome_mib: 300,
+        lightpanda_mib: 50,
+        obscura_mib: 200,
+        default_mib: 250,
+    };
+    assert_eq!(custom.max_slots_for_budget("lightpanda", 600), 12);
+    assert_eq!(custom.max_slots_for_budget("chrome", 600), 2);
+
+    drop(lp_guards);
+    assert_eq!(pool.available_budget_mib(), Some(500));
+    assert_eq!(pool.stats().active_estimated_rss_mib, 0);
+    assert_eq!(pool.stats().idle_estimated_rss_mib, 250 + 12 * 40);
+}
+
+#[tokio::test]
+async fn memory_pressure_reaps_heavier_chrome_slots_before_lightpanda_slots() {
+    const MIB: u64 = 1024 * 1024;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_sampler = Arc::clone(&calls);
+    let pool = WarmBrowserPool::with_rss_sampler(
+        MockFactory::new(),
+        WarmPoolConfig {
+            max_concurrency: 8,
+            max_total_idle: 8,
+            max_idle_per_key: 8,
+            idle_ttl: Duration::from_secs(60),
+            max_slot_age: None,
+            max_reuses: None,
+            max_rss_mib: Some(250),
+            ..WarmPoolConfig::default()
+        },
+        Arc::new(move || {
+            let n = calls_sampler.fetch_add(1, Ordering::AcqRel);
+            // First 2 checks (during drops) <= 250; next check spikes to 400; after 1 eviction drops to 150.
+            if n == 2 {
+                Some(400 * MIB)
+            } else {
+                Some(150 * MIB)
+            }
+        }),
+    );
+
+    let lp_key = PoolKey::new("lightpanda", "old-lp");
+    let chrome_key = PoolKey::new("chrome", "newer-chrome");
+
+    // Put an older Lightpanda slot in idle first, then a newer Chrome slot.
+    drop(pool.acquire(&lp_key).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    drop(pool.acquire(&chrome_key).await.unwrap());
+    assert_eq!(pool.stats().idle_slots, 2);
+    assert_eq!(pool.stats().idle_estimated_rss_mib, 290);
+
+    // Trigger memory pressure: heavier Chrome (250 MiB) must be evicted BEFORE older Lightpanda (40 MiB).
+    assert_eq!(pool.reap_for_memory_pressure(), 1);
+    assert_eq!(pool.stats().idle_slots, 1);
+    assert_eq!(pool.stats().idle_estimated_rss_mib, 40);
+
+    // Lightpanda slot survived as a warm hit; Chrome slot was evicted (cold spawn).
+    let lp_hit = pool.acquire(&lp_key).await.unwrap();
+    assert!(lp_hit.is_warm_hit(), "Lightpanda slot should survive");
+    let chrome_miss = pool.acquire(&chrome_key).await.unwrap();
+    assert!(
+        !chrome_miss.is_warm_hit(),
+        "Heavier Chrome slot should be evicted first"
+    );
+}
+
+#[test]
+fn warm_pool_status_legacy_json_defaults_estimated_rss_to_zero() {
+    let legacy = r#"{"warm_hits":10,"cold_spawns":3,"evictions":1,"memory_evictions":0,"active_slots":1,"idle_slots":2,"avg_acquire_us":5}"#;
+    let decoded: WarmPoolStatus = serde_json::from_str(legacy).unwrap();
+    assert_eq!(decoded.warm_hits, 10);
+    assert_eq!(decoded.active_estimated_rss_mib, 0);
+    assert_eq!(decoded.idle_estimated_rss_mib, 0);
 }

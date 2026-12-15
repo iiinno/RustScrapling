@@ -170,6 +170,12 @@ pub struct WarmPoolStatus {
     pub idle_slots: u64,
     #[serde(default)]
     pub avg_acquire_us: u64,
+    /// Estimated RSS (MiB) of currently checked-out slots across all backends.
+    #[serde(default)]
+    pub active_estimated_rss_mib: u64,
+    /// Estimated RSS (MiB) of idle warm slots retained across all backends.
+    #[serde(default)]
+    pub idle_estimated_rss_mib: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

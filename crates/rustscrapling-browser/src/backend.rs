@@ -7,7 +7,7 @@
 //! Chrome CDP sessions take the fast path without paying Obscura penalties.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::content_wait::{ACTIVE_EXTENSION_GRACE, MAX_ACTIVE_CONTENT_WAIT_MS};
@@ -37,6 +37,78 @@ pub const CHROME_PENDING_NAV_PROBE_GRACE: Duration = Duration::from_secs(4);
 /// threshold (6) to avoid false positives during heavy renderer GC/WASM pauses.
 pub const CHROME_UNRESPONSIVE_PROBE_LIMIT: u32 = 8;
 
+/// Quiet window for an external Lightpanda 1.0 CDP session before exiting
+/// thin-page `content_wait` early.
+pub const LIGHTPANDA_THIN_PAGE_QUIET: Duration = Duration::from_millis(600);
+
+/// Probe grace period for external Lightpanda 1.0 CDP navigations.
+pub const LIGHTPANDA_PENDING_NAV_PROBE_GRACE: Duration = Duration::from_secs(3);
+
+/// Consecutive probe timeouts before declaring a Lightpanda 1.0 CDP session
+/// unresponsive during `Page.navigate`.
+pub const LIGHTPANDA_UNRESPONSIVE_PROBE_LIMIT: u32 = 6;
+
+/// Environment variable specifying an external Lightpanda 1.0 CDP endpoint URL.
+/// Defaults to [`DEFAULT_LIGHTPANDA_CDP_URL`] (`http://127.0.0.1:9222`).
+pub const LIGHTPANDA_CDP_URL_ENV: &str = "RUSTSCRAPLING_LIGHTPANDA_CDP_URL";
+
+/// Environment variable pointing to an opt-in external Lightpanda binary path.
+/// Lightpanda is AGPL-3.0 and is never bundled, linked, or auto-downloaded.
+pub const LIGHTPANDA_PATH_ENV: &str = "RUSTSCRAPLING_LIGHTPANDA_PATH";
+
+/// Default external CDP endpoint URL for a user-managed Lightpanda 1.0 server.
+pub const DEFAULT_LIGHTPANDA_CDP_URL: &str = "http://127.0.0.1:9222";
+
+/// Estimated per-slot RSS weight (MiB) for direct-drive Chrome / Chromium.
+pub const CHROME_ESTIMATED_RSS_MIB: u64 = 250;
+
+/// Estimated per-slot RSS weight (MiB) for an external Lightpanda 1.0 CDP session.
+pub const LIGHTPANDA_ESTIMATED_RSS_MIB: u64 = 40;
+
+/// Estimated per-slot RSS weight (MiB) for an Obscura session.
+pub const OBSCURA_ESTIMATED_RSS_MIB: u64 = 180;
+
+/// Conservative estimated per-slot RSS weight (MiB) for unknown/external CDP engines.
+pub const EXTERNAL_ESTIMATED_RSS_MIB: u64 = 250;
+
+/// Convenience alias for callers referencing the backend kind enum.
+pub type BrowserBackendKind = BrowserBackend;
+
+/// Automatic fallback policy metadata describing when a lightweight backend
+/// should escalate to Native Chrome (e.g., on WAF/Turnstile challenges or
+/// layout/rendering gaps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChromeFallbackPolicy {
+    /// Automatically escalate to Native Chrome when a WAF or bot challenge is detected.
+    pub fallback_on_waf: bool,
+    /// Automatically escalate to Native Chrome when a page exhibits a render/hydration gap.
+    pub fallback_on_render_gap: bool,
+    /// Automatically escalate to Native Chrome when the request requires a CDP method
+    /// unsupported by the lightweight backend.
+    pub fallback_on_unsupported_cdp: bool,
+    /// Target backend for automatic escalation, or `None` when no escalation applies.
+    pub target: Option<BrowserBackend>,
+}
+
+impl ChromeFallbackPolicy {
+    /// No automatic fallback (used by Native Chrome and generic external endpoints).
+    pub const NONE: Self = Self {
+        fallback_on_waf: false,
+        fallback_on_render_gap: false,
+        fallback_on_unsupported_cdp: false,
+        target: None,
+    };
+
+    /// Lightpanda 1.0 policy: escalate automatically to Native Chrome on WAF
+    /// challenges, rendering/hydration gaps, or unsupported Chrome-only CDP methods.
+    pub const LIGHTPANDA_TO_CHROME: Self = Self {
+        fallback_on_waf: true,
+        fallback_on_render_gap: true,
+        fallback_on_unsupported_cdp: true,
+        target: Some(BrowserBackend::Chrome),
+    };
+}
+
 /// Identifies the browser CDP backend driving a [`crate::BrowserClient`] or
 /// [`crate::BrowserPage`].
 ///
@@ -47,8 +119,11 @@ pub const CHROME_UNRESPONSIVE_PROBE_LIMIT: u32 = 8;
 pub enum BrowserBackend {
     /// Direct-drive Chromium / Chrome for Testing launched by RustScrapling.
     Chrome,
-    /// Obscura (`obscura serve`) CDP server.
+    /// Obscura (`obscura serve`) CDP server (deprecated; opt-in only).
     Obscura,
+    /// Opt-in external Lightpanda 1.0 CDP server connected purely over CDP.
+    /// Lightpanda is AGPL-3.0 and is never bundled, linked, or auto-downloaded.
+    Lightpanda,
     /// Externally managed CDP endpoint attached via [`crate::BrowserClient::connect`].
     /// Uses conservative capabilities so both Chrome and Obscura remote servers
     /// work reliably without assumptions.
@@ -64,6 +139,7 @@ impl BrowserBackend {
         match self {
             Self::Chrome => "chrome",
             Self::Obscura => "obscura",
+            Self::Lightpanda => "lightpanda",
             Self::External => "external",
             Self::Custom(name) => name,
         }
@@ -75,9 +151,104 @@ impl BrowserBackend {
         match self {
             Self::Chrome => BackendCapabilities::CHROME,
             Self::Obscura => BackendCapabilities::OBSCURA,
+            Self::Lightpanda => BackendCapabilities::LIGHTPANDA,
             Self::External | Self::Custom(_) => BackendCapabilities::CONSERVATIVE,
         }
     }
+
+    /// Returns `true` when this backend must only be driven over an external
+    /// CDP connection (never bundled or linked in-process).
+    #[inline]
+    pub const fn is_external_cdp_only(self) -> bool {
+        matches!(self, Self::Lightpanda | Self::External)
+    }
+
+    /// Estimated per-slot RSS weight in MiB for memory-tier pool scheduling.
+    #[inline]
+    pub const fn estimated_rss_mib(self) -> u64 {
+        match self {
+            Self::Chrome => CHROME_ESTIMATED_RSS_MIB,
+            Self::Lightpanda => LIGHTPANDA_ESTIMATED_RSS_MIB,
+            Self::Obscura => OBSCURA_ESTIMATED_RSS_MIB,
+            Self::External | Self::Custom(_) => EXTERNAL_ESTIMATED_RSS_MIB,
+        }
+    }
+
+    /// Automatic Chrome fallback policy metadata for this backend.
+    #[inline]
+    pub const fn fallback_policy(self) -> ChromeFallbackPolicy {
+        match self {
+            Self::Lightpanda => ChromeFallbackPolicy::LIGHTPANDA_TO_CHROME,
+            Self::Chrome | Self::Obscura | Self::External | Self::Custom(_) => {
+                ChromeFallbackPolicy::NONE
+            }
+        }
+    }
+
+    /// Returns `true` when this backend should automatically fall back to
+    /// Native Chrome upon hitting a WAF challenge or rendering/hydration gap.
+    #[inline]
+    pub const fn should_fallback_to_chrome_on_waf_or_render_gap(self) -> bool {
+        let policy = self.fallback_policy();
+        policy.fallback_on_waf && policy.fallback_on_render_gap
+    }
+}
+
+/// Free-function helper mirroring
+/// [`BrowserBackend::should_fallback_to_chrome_on_waf_or_render_gap`].
+#[inline]
+pub const fn should_fallback_to_chrome_on_waf_or_render_gap(backend: BrowserBackend) -> bool {
+    backend.should_fallback_to_chrome_on_waf_or_render_gap()
+}
+
+/// Pure resolver for the external Lightpanda 1.0 CDP endpoint URL.
+///
+/// Precedence:
+/// 1. Explicit caller URL (`explicit_url`, trimmed if non-empty)
+/// 2. `RUSTSCRAPLING_LIGHTPANDA_CDP_URL` (`env_value`, trimmed if non-empty)
+/// 3. [`DEFAULT_LIGHTPANDA_CDP_URL`] (`http://127.0.0.1:9222`)
+pub fn resolve_lightpanda_cdp_url(explicit_url: Option<&str>, env_value: Option<&str>) -> String {
+    if let Some(url) = explicit_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return url.to_owned();
+    }
+    if let Some(url) = env_value.map(str::trim).filter(|u| !u.is_empty()) {
+        return url.to_owned();
+    }
+    DEFAULT_LIGHTPANDA_CDP_URL.to_owned()
+}
+
+/// Resolve the external Lightpanda 1.0 CDP endpoint URL from an optional
+/// explicit override, falling back to `RUSTSCRAPLING_LIGHTPANDA_CDP_URL` and
+/// then [`DEFAULT_LIGHTPANDA_CDP_URL`].
+pub fn lightpanda_cdp_url(explicit_url: Option<&str>) -> String {
+    let env_val = std::env::var(LIGHTPANDA_CDP_URL_ENV).ok();
+    resolve_lightpanda_cdp_url(explicit_url, env_val.as_deref())
+}
+
+/// Validate and normalize an external Lightpanda CDP endpoint URL.
+/// Accepts `http://`, `https://`, `ws://`, or `wss://` with a non-empty authority.
+pub fn validate_lightpanda_cdp_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Lightpanda CDP URL must not be empty".to_owned());
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .ok_or_else(|| {
+            format!(
+                "Lightpanda CDP URL '{trimmed}' must start with http://, https://, ws://, or wss://"
+            )
+        })?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return Err(format!(
+            "Lightpanda CDP URL '{trimmed}' is missing a valid host"
+        ));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
 /// Static capability and workaround descriptor for a [`BrowserBackend`].
@@ -141,6 +312,23 @@ impl BackendCapabilities {
         synchronous_navigate: true,
         pending_nav_probe_grace: PENDING_NAV_PROBE_GRACE,
         unresponsive_probe_limit: UNRESPONSIVE_PROBE_LIMIT,
+        requires_timezone_verification: true,
+        supports_isolated_world: false,
+        supports_window_bounds: false,
+        supports_child_frame_auto_attach: false,
+        supports_proxy_auth_fetch: false,
+    };
+
+    /// Fast, lightweight capability profile for an opt-in external Lightpanda 1.0
+    /// CDP server. Skips Chrome-only window bounds, OOPIF Turnstile auto-attach,
+    /// and `Fetch.authRequired` proxy hooks; WAF challenges and render gaps
+    /// automatically escalate to Native Chrome via [`ChromeFallbackPolicy`].
+    pub const LIGHTPANDA: Self = Self {
+        content_wait_base_ms: 0,
+        thin_page_quiet_exit: Some(LIGHTPANDA_THIN_PAGE_QUIET),
+        synchronous_navigate: false,
+        pending_nav_probe_grace: LIGHTPANDA_PENDING_NAV_PROBE_GRACE,
+        unresponsive_probe_limit: LIGHTPANDA_UNRESPONSIVE_PROBE_LIMIT,
         requires_timezone_verification: true,
         supports_isolated_world: false,
         supports_window_bounds: false,
@@ -243,10 +431,61 @@ pub const OBSCURA_ALLOW_FALLBACK_ENV: &str = "RUSTSCRAPLING_ALLOW_OBSCURA_FALLBA
 /// explicitly invoked.
 pub const OBSCURA_DEPRECATION_EVENT: &str = "obscura_backend_deprecated";
 
+/// Current Obscura deprecation lifecycle phase (Phase B readiness: strictly
+/// opt-in only, telemetry-tracked, ready for removal).
+pub const OBSCURA_DEPRECATION_PHASE: &str = "phase_b_removal_ready";
+
+/// Planned removal milestone surfaced in Obscura deprecation telemetry.
+pub const OBSCURA_REMOVAL_TARGET: &str = "next_minor_release";
+
 static OBSCURA_DEPRECATION_EMITTED: AtomicBool = AtomicBool::new(false);
+static OBSCURA_OPT_IN_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Structured Phase B deprecation telemetry snapshot for Obscura opt-in usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObscuraDeprecationTelemetry {
+    pub phase: &'static str,
+    pub removal_target: &'static str,
+    pub event: &'static str,
+    pub trigger: String,
+    pub invocations: u64,
+    pub fallback_env_allowed: bool,
+}
+
+/// Total number of explicit Obscura opt-in invocations observed in this process.
+#[inline]
+pub fn obscura_opt_in_invocations() -> u64 {
+    OBSCURA_OPT_IN_INVOCATIONS.load(Ordering::Relaxed)
+}
+
+/// Build a structured Phase B deprecation telemetry snapshot for diagnostics
+/// and migration tracking.
+pub fn obscura_deprecation_telemetry(trigger: &str) -> ObscuraDeprecationTelemetry {
+    ObscuraDeprecationTelemetry {
+        phase: OBSCURA_DEPRECATION_PHASE,
+        removal_target: OBSCURA_REMOVAL_TARGET,
+        event: OBSCURA_DEPRECATION_EVENT,
+        trigger: trigger.to_owned(),
+        invocations: obscura_opt_in_invocations(),
+        fallback_env_allowed: obscura_fallback_allowed(),
+    }
+}
+
+/// Enforce Phase B strict opt-in gate for Obscura execution.
+///
+/// Succeeds only when `--obscura-path` is explicitly provided or
+/// `RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK=1` is set; otherwise returns a clear
+/// migration error message.
+pub fn require_obscura_opt_in(explicit_obscura_path: Option<&Path>) -> Result<(), &'static str> {
+    if obscura_fallback_allowed_for(explicit_obscura_path) {
+        Ok(())
+    } else {
+        Err("Obscura is deprecated (Phase B) and disabled by default; pass --obscura-path or set RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK=1 to opt in explicitly")
+    }
+}
 
 /// Unconditional default browser backend after Native Chrome graduation
-/// (Phase A Obscura Deprecation).
+/// (Phase A/B Obscura Deprecation).
 #[inline]
 pub const fn default_browser_backend() -> BrowserBackend {
     BrowserBackend::Chrome
@@ -281,11 +520,17 @@ pub fn obscura_fallback_allowed_for(explicit_obscura_path: Option<&Path>) -> boo
 /// explicitly invoked. Never written to stdout so JSON/Markdown output stays clean.
 pub fn format_obscura_deprecation_notice(trigger: &str) -> String {
     format!(
-        "rustscrapling: [DEPRECATED] event={OBSCURA_DEPRECATION_EVENT} trigger={trigger} message=\"Native Chrome has graduated over Obscura as the default browser engine; automatic Obscura fallback is disabled by default. Migrate off --obscura-path and {OBSCURA_ALLOW_FALLBACK_ENV}.\""
+        "rustscrapling: [DEPRECATED] event={OBSCURA_DEPRECATION_EVENT} phase={OBSCURA_DEPRECATION_PHASE} removal_target={OBSCURA_REMOVAL_TARGET} trigger={trigger} message=\"Native Chrome has graduated over Obscura as the default browser engine; automatic Obscura fallback is disabled by default. Migrate off --obscura-path and {OBSCURA_ALLOW_FALLBACK_ENV}.\""
     )
 }
 
-fn emit_deprecation_with_flag(flag: &AtomicBool, trigger: &str, emit: impl FnOnce(&str)) -> bool {
+fn emit_deprecation_with_flag(
+    flag: &AtomicBool,
+    counter: &AtomicU64,
+    trigger: &str,
+    emit: impl FnOnce(&str),
+) -> bool {
+    counter.fetch_add(1, Ordering::Relaxed);
     if flag.swap(true, Ordering::Relaxed) {
         return false;
     }
@@ -295,12 +540,18 @@ fn emit_deprecation_with_flag(flag: &AtomicBool, trigger: &str, emit: impl FnOnc
 }
 
 /// Emit a structured one-time Obscura deprecation notice to stderr (never
-/// stdout). Returns `true` on the first emission in this process and `false`
-/// on subsequent calls.
+/// stdout) and increment the process-wide Phase B opt-in invocation counter.
+/// Returns `true` on the first emission in this process and `false` on
+/// subsequent calls.
 pub fn emit_obscura_deprecation_notice_once(trigger: &str) -> bool {
-    emit_deprecation_with_flag(&OBSCURA_DEPRECATION_EMITTED, trigger, |notice| {
-        eprintln!("{notice}");
-    })
+    emit_deprecation_with_flag(
+        &OBSCURA_DEPRECATION_EMITTED,
+        &OBSCURA_OPT_IN_INVOCATIONS,
+        trigger,
+        |notice| {
+            eprintln!("{notice}");
+        },
+    )
 }
 
 #[cfg(test)]
@@ -423,21 +674,110 @@ mod tests {
     #[test]
     fn obscura_deprecation_notice_is_structured_and_emits_once() {
         let flag = AtomicBool::new(false);
+        let counter = AtomicU64::new(0);
         let mut emitted = Vec::new();
         assert!(emit_deprecation_with_flag(
             &flag,
+            &counter,
             "explicit_obscura_path",
             |msg| emitted.push(msg.to_owned()),
         ));
         assert!(!emit_deprecation_with_flag(
             &flag,
+            &counter,
             "explicit_obscura_path",
             |msg| emitted.push(msg.to_owned()),
         ));
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
         assert_eq!(emitted.len(), 1);
         assert!(emitted[0].contains("[DEPRECATED]"));
         assert!(emitted[0].contains("event=obscura_backend_deprecated"));
+        assert!(emitted[0].contains("phase=phase_b_removal_ready"));
+        assert!(emitted[0].contains("removal_target=next_minor_release"));
         assert!(emitted[0].contains("trigger=explicit_obscura_path"));
         assert!(emitted[0].contains(OBSCURA_ALLOW_FALLBACK_ENV));
+    }
+
+    #[test]
+    fn lightpanda_backend_is_external_cdp_only_with_chrome_fallback_policy() {
+        let lp = BrowserBackend::Lightpanda;
+        assert_eq!(lp.name(), "lightpanda");
+        assert!(lp.is_external_cdp_only());
+        assert!(!BrowserBackend::Chrome.is_external_cdp_only());
+        assert!(!BrowserBackend::Obscura.is_external_cdp_only());
+        assert!(BrowserBackend::External.is_external_cdp_only());
+
+        assert_eq!(lp.estimated_rss_mib(), LIGHTPANDA_ESTIMATED_RSS_MIB);
+        assert_eq!(
+            BrowserBackend::Chrome.estimated_rss_mib(),
+            CHROME_ESTIMATED_RSS_MIB
+        );
+        assert!(lp.estimated_rss_mib() < BrowserBackend::Chrome.estimated_rss_mib());
+
+        // Fallback policy metadata
+        assert!(lp.should_fallback_to_chrome_on_waf_or_render_gap());
+        assert!(should_fallback_to_chrome_on_waf_or_render_gap(lp));
+        assert!(!BrowserBackend::Chrome.should_fallback_to_chrome_on_waf_or_render_gap());
+        assert!(!BrowserBackend::Obscura.should_fallback_to_chrome_on_waf_or_render_gap());
+        assert_eq!(
+            lp.fallback_policy(),
+            ChromeFallbackPolicy::LIGHTPANDA_TO_CHROME
+        );
+        assert_eq!(lp.fallback_policy().target, Some(BrowserBackend::Chrome));
+
+        // Capabilities: fast thin-page exit, no Chrome-only hooks
+        let caps = lp.capabilities();
+        assert_eq!(caps.content_wait_base_ms, 0);
+        assert_eq!(caps.thin_page_quiet_exit, Some(LIGHTPANDA_THIN_PAGE_QUIET));
+        assert!(!caps.synchronous_navigate);
+        assert!(!caps.supports_window_bounds);
+        assert!(!caps.supports_child_frame_auto_attach);
+        assert!(!caps.supports_proxy_auth_fetch);
+    }
+
+    #[test]
+    fn lightpanda_cdp_url_resolution_and_validation() {
+        assert_eq!(
+            resolve_lightpanda_cdp_url(None, None),
+            DEFAULT_LIGHTPANDA_CDP_URL
+        );
+        assert_eq!(
+            resolve_lightpanda_cdp_url(Some("   "), Some("")),
+            DEFAULT_LIGHTPANDA_CDP_URL
+        );
+        assert_eq!(
+            resolve_lightpanda_cdp_url(None, Some("http://127.0.0.1:9333")),
+            "http://127.0.0.1:9333"
+        );
+        assert_eq!(
+            resolve_lightpanda_cdp_url(
+                Some("ws://127.0.0.1:9444/devtools/browser"),
+                Some("http://127.0.0.1:9333")
+            ),
+            "ws://127.0.0.1:9444/devtools/browser"
+        );
+
+        assert_eq!(
+            validate_lightpanda_cdp_url("http://127.0.0.1:9222/").unwrap(),
+            "http://127.0.0.1:9222"
+        );
+        assert_eq!(
+            validate_lightpanda_cdp_url("ws://localhost:9222").unwrap(),
+            "ws://localhost:9222"
+        );
+        assert!(validate_lightpanda_cdp_url("").is_err());
+        assert!(validate_lightpanda_cdp_url("ftp://127.0.0.1:9222").is_err());
+        assert!(validate_lightpanda_cdp_url("http://:9222").is_err());
+    }
+
+    #[test]
+    fn obscura_phase_b_telemetry_and_strict_opt_in_gate() {
+        let telemetry = obscura_deprecation_telemetry("unit_test");
+        assert_eq!(telemetry.phase, OBSCURA_DEPRECATION_PHASE);
+        assert_eq!(telemetry.removal_target, OBSCURA_REMOVAL_TARGET);
+        assert_eq!(telemetry.event, OBSCURA_DEPRECATION_EVENT);
+        assert_eq!(telemetry.trigger, "unit_test");
+
+        assert!(require_obscura_opt_in(Some(Path::new("/usr/local/bin/obscura"))).is_ok());
     }
 }
