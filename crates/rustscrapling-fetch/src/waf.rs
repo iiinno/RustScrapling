@@ -196,7 +196,7 @@ fn utf8_cow(bytes: &[u8]) -> Cow<'_, str> {
     }
 }
 
-fn is_rich_content_from_collapsed(slice: &[u8], visible: &str, too_long: bool) -> bool {
+pub(crate) fn is_rich_content_from_collapsed(slice: &[u8], visible: &str, too_long: bool) -> bool {
     if too_long {
         return true;
     }
@@ -222,6 +222,14 @@ fn is_rich_content_from_collapsed(slice: &[u8], visible: &str, too_long: bool) -
 pub(crate) fn is_rich_content_html(body: &[u8]) -> bool {
     let slice = &body[..body.len().min(AKAMAI_BODY_SCAN_CAP)];
     let source = utf8_cow(slice);
+    // Zero-allocation fast path: if meaningful visible text already reaches
+    // `RICH_CONTENT_TEXT_LIMIT`, collapsed visible text is guaranteed to exceed
+    // the limit without allocating a `String`.
+    if crate::content::content_text_len_bounded(&source, RICH_CONTENT_TEXT_LIMIT)
+        >= RICH_CONTENT_TEXT_LIMIT
+    {
+        return true;
+    }
     let (visible, too_long) =
         crate::content::extract_collapsed_body_text(&source, RICH_CONTENT_TEXT_LIMIT);
     is_rich_content_from_collapsed(slice, &visible, too_long)
@@ -254,7 +262,9 @@ pub fn classify_waf_detailed(
     // eligible for the rich-content false-positive guard.
     let can_be_rich = (200..300).contains(&status) && status != 202;
 
-    // 1. Cloudflare (High-confidence header checks before touching body)
+    // ── Phase 1: High-confidence header/status checks (zero body allocation) ──
+
+    // 1a. Cloudflare
     if has_header_eq(headers, "cf-mitigated", "challenge") {
         return Some(WafClassification::new(
             WafVendor::Cloudflare,
@@ -282,30 +292,7 @@ pub fn classify_waf_detailed(
         ));
     }
 
-    // Lazily extract collapsed visible body text once (at most 1,200 chars),
-    // shared between `rich_content` and the Akamai reference-error check.
-    let mut collapsed_cache: Option<(String, bool)> = None;
-    let rich_content = if can_be_rich {
-        let slice = &body[..body.len().min(AKAMAI_BODY_SCAN_CAP)];
-        let source = utf8_cow(slice);
-        let (visible, too_long) =
-            crate::content::extract_collapsed_body_text(&source, RICH_CONTENT_TEXT_LIMIT);
-        let rich = is_rich_content_from_collapsed(slice, &visible, too_long);
-        collapsed_cache = Some((visible, too_long));
-        rich
-    } else {
-        false
-    };
-
-    if !rich_content && crate::escalate::has_challenge_markers(body) {
-        return Some(WafClassification::new(
-            WafVendor::Cloudflare,
-            WafConfidence::Medium,
-            &["body:cloudflare_challenge"],
-        ));
-    }
-
-    // 2. DataDome
+    // 2a. DataDome
     if has_header_eq(headers, "x-datadome", "protected") {
         return Some(WafClassification::new(
             WafVendor::DataDome,
@@ -325,21 +312,8 @@ pub fn classify_waf_detailed(
             &["status:refused", "header:datadome"],
         ));
     }
-    if !rich_content
-        && (contains_ascii_ci(body_prefix, b"captcha-delivery.com")
-            || (contains_ascii_ci(body_prefix, b"datadome")
-                && (contains_ascii_ci(body_prefix, b"dd.js")
-                    || contains_ascii_ci(body_prefix, b"interstitial")
-                    || contains_ascii_ci(body_prefix, b"captcha"))))
-    {
-        return Some(WafClassification::new(
-            WafVendor::DataDome,
-            WafConfidence::Medium,
-            &["body:datadome_interstitial"],
-        ));
-    }
 
-    // 3. AWS WAF
+    // 3a. AWS WAF
     if has_header_value_in(
         headers,
         "x-amzn-waf-action",
@@ -351,20 +325,8 @@ pub fn classify_waf_detailed(
             &["header:x-amzn-waf-action"],
         ));
     }
-    if !rich_content
-        && (contains_ascii_ci(body_prefix, b"aws-waf-captcha")
-            || contains_ascii_ci(body_prefix, b"token.awswaf.com")
-            || (matches!(status, 202 | 403 | 405 | 429)
-                && contains_ascii_ci(body_prefix, b"awswaf")))
-    {
-        return Some(WafClassification::new(
-            WafVendor::AwsWaf,
-            WafConfidence::Medium,
-            &["body:aws_waf_challenge"],
-        ));
-    }
 
-    // 4. PerimeterX / HUMAN
+    // 4a. PerimeterX / HUMAN
     if refused_status
         && (has_header_prefix(headers, "x-px-")
             || has_set_cookie_containing(headers, "_pxhd=")
@@ -379,27 +341,8 @@ pub fn classify_waf_detailed(
             &["status:refused", "header:perimeterx"],
         ));
     }
-    if !rich_content
-        && (contains_ascii_ci(body_prefix, b"px-captcha")
-            || contains_ascii_ci(body_prefix, b"captcha.px-cdn.net")
-            || contains_ascii_ci(body_prefix, b"client.perimeterx.net")
-            || ((contains_ascii_ci(body_prefix, b"perimeterx")
-                || contains_ascii_ci(body_prefix, b"human security"))
-                && (contains_ascii_ci(body_prefix, b"blocked")
-                    || contains_ascii_ci(body_prefix, b"captcha")
-                    || contains_ascii_ci(body_prefix, b"press & hold")))
-            || (contains_ascii_ci(body_prefix, b"press & hold to confirm you are")
-                && (contains_ascii_ci(body_prefix, b"_px")
-                    || contains_ascii_ci(body_prefix, b"px-"))))
-    {
-        return Some(WafClassification::new(
-            WafVendor::PerimeterX,
-            WafConfidence::Medium,
-            &["body:perimeterx_challenge"],
-        ));
-    }
 
-    // 5. Incapsula / Imperva
+    // 5a. Incapsula / Imperva
     if refused_status
         && (has_header(headers, "x-iinfo")
             || has_header_containing(headers, "x-cdn", "imperva")
@@ -414,20 +357,8 @@ pub fn classify_waf_detailed(
             &["status:refused", "header:incapsula"],
         ));
     }
-    if !rich_content
-        && (contains_ascii_ci(body_prefix, b"incapsula incident id")
-            || contains_ascii_ci(body_prefix, b"/_incapsula_resource")
-            || (contains_ascii_ci(body_prefix, b"imperva")
-                && contains_ascii_ci(body_prefix, b"incident id")))
-    {
-        return Some(WafClassification::new(
-            WafVendor::Incapsula,
-            WafConfidence::Medium,
-            &["body:incapsula_interstitial"],
-        ));
-    }
 
-    // 6. Akamai Bot Manager / Kona Site Defender
+    // 6a. Akamai Bot Manager / Kona Site Defender
     let akamai_hdr = has_akamai_headers(headers);
     if matches!(status, 403 | 429) && akamai_hdr {
         return Some(WafClassification::new(
@@ -436,30 +367,13 @@ pub fn classify_waf_detailed(
             &["status:refused", "header:akamai"],
         ));
     }
-    if !rich_content {
-        let akamai_prefix_hit = contains_ascii_ci(body_prefix, b"access denied")
-            && contains_ascii_ci(body_prefix, b"reference #")
-            && (contains_ascii_ci(body_prefix, b"edgesuite.net")
-                || contains_ascii_ci(body_prefix, b"akamaitechnologies")
-                || contains_ascii_ci(body_prefix, b"akamai"));
-        let akamai_ref_hit = akamai_prefix_hit
-            || match &collapsed_cache {
-                Some((visible, too_long)) => {
-                    is_akamai_error_reference_from_collapsed(visible, *too_long, akamai_hdr)
-                }
-                None => is_akamai_error_reference_body(body, akamai_hdr),
-            };
-        if akamai_ref_hit {
-            return Some(WafClassification::new(
-                WafVendor::Akamai,
-                WafConfidence::Medium,
-                &["body:akamai_reference_error"],
-            ));
-        }
-    }
 
-    // 7. Vercel Security Checkpoint
-    if has_header_value_in(headers, "x-vercel-mitigated", &["challenge", "deny"])
+    // 7a. Vercel Security Checkpoint
+    if has_header_value_in(
+        headers,
+        "x-vercel-mitigated",
+        &["challenge", "deny", "block"],
+    ) || has_header(headers, "x-vercel-challenge-token")
         || (refused_status
             && (has_header(headers, "x-vercel-mitigated")
                 || has_set_cookie_containing(headers, "_vc_rcs=")))
@@ -470,13 +384,139 @@ pub fn classify_waf_detailed(
             &["header:vercel_mitigated"],
         ));
     }
-    if !rich_content
-        && (contains_ascii_ci(body_prefix, b"vercel security checkpoint")
-            || contains_ascii_ci(body_prefix, b"/.well-known/vercel/security/")
-            || (contains_ascii_ci(body_prefix, b"_vc_rcs")
-                && (contains_ascii_ci(body_prefix, b"vercel")
-                    || contains_ascii_ci(body_prefix, b"security checkpoint")
-                    || contains_ascii_ci(body_prefix, b"verifying your browser"))))
+
+    // ── Phase 2: Zero-alloc fast-miss guards for clean 2xx APIs & rich HTML ──
+
+    // Clean 2xx JSON APIs (e.g. CrossRef `application/json`) and direct
+    // `text/markdown` without authoritative WAF headers are never HTML
+    // interstitials; exit in O(headers) with zero body scan.
+    if can_be_rich && crate::content::is_non_html_api_or_markdown(headers) {
+        return None;
+    }
+
+    // Lazily extract collapsed visible body text only for thin 2xx HTML pages.
+    // Rich 2xx HTML pages (>= 1,200 meaningful visible chars) short-circuit
+    // with zero heap allocations.
+    let collapsed_cache: Option<(String, bool)> = if can_be_rich {
+        let slice = &body[..body.len().min(AKAMAI_BODY_SCAN_CAP)];
+        let source = utf8_cow(slice);
+        if crate::content::content_text_len_bounded(&source, RICH_CONTENT_TEXT_LIMIT)
+            >= RICH_CONTENT_TEXT_LIMIT
+        {
+            return None;
+        }
+        let (visible, too_long) =
+            crate::content::extract_collapsed_body_text(&source, RICH_CONTENT_TEXT_LIMIT);
+        if is_rich_content_from_collapsed(slice, &visible, too_long) {
+            return None;
+        }
+        Some((visible, too_long))
+    } else {
+        None
+    };
+
+    // ── Phase 3: Medium-confidence body challenge signatures (!rich_content) ──
+
+    // 1b. Cloudflare
+    if crate::escalate::has_challenge_markers(body) {
+        return Some(WafClassification::new(
+            WafVendor::Cloudflare,
+            WafConfidence::Medium,
+            &["body:cloudflare_challenge"],
+        ));
+    }
+
+    // 2b. DataDome
+    if contains_ascii_ci(body_prefix, b"captcha-delivery.com")
+        || (contains_ascii_ci(body_prefix, b"datadome")
+            && (contains_ascii_ci(body_prefix, b"dd.js")
+                || contains_ascii_ci(body_prefix, b"interstitial")
+                || contains_ascii_ci(body_prefix, b"captcha")))
+    {
+        return Some(WafClassification::new(
+            WafVendor::DataDome,
+            WafConfidence::Medium,
+            &["body:datadome_interstitial"],
+        ));
+    }
+
+    // 3b. AWS WAF
+    if contains_ascii_ci(body_prefix, b"aws-waf-captcha")
+        || contains_ascii_ci(body_prefix, b"token.awswaf.com")
+        || (matches!(status, 202 | 403 | 405 | 429) && contains_ascii_ci(body_prefix, b"awswaf"))
+    {
+        return Some(WafClassification::new(
+            WafVendor::AwsWaf,
+            WafConfidence::Medium,
+            &["body:aws_waf_challenge"],
+        ));
+    }
+
+    // 4b. PerimeterX / HUMAN
+    if contains_ascii_ci(body_prefix, b"px-captcha")
+        || contains_ascii_ci(body_prefix, b"captcha.px-cdn.net")
+        || contains_ascii_ci(body_prefix, b"client.perimeterx.net")
+        || ((contains_ascii_ci(body_prefix, b"perimeterx")
+            || contains_ascii_ci(body_prefix, b"human security"))
+            && (contains_ascii_ci(body_prefix, b"blocked")
+                || contains_ascii_ci(body_prefix, b"captcha")
+                || contains_ascii_ci(body_prefix, b"press & hold")))
+        || (contains_ascii_ci(body_prefix, b"press & hold to confirm you are")
+            && (contains_ascii_ci(body_prefix, b"_px") || contains_ascii_ci(body_prefix, b"px-")))
+    {
+        return Some(WafClassification::new(
+            WafVendor::PerimeterX,
+            WafConfidence::Medium,
+            &["body:perimeterx_challenge"],
+        ));
+    }
+
+    // 5b. Incapsula / Imperva
+    if contains_ascii_ci(body_prefix, b"incapsula incident id")
+        || contains_ascii_ci(body_prefix, b"/_incapsula_resource")
+        || (contains_ascii_ci(body_prefix, b"imperva")
+            && contains_ascii_ci(body_prefix, b"incident id"))
+    {
+        return Some(WafClassification::new(
+            WafVendor::Incapsula,
+            WafConfidence::Medium,
+            &["body:incapsula_interstitial"],
+        ));
+    }
+
+    // 6b. Akamai Edge (`Access Denied` + `Reference #` + `edgesuite`/`akamaiedge`)
+    let akamai_prefix_hit = contains_ascii_ci(body_prefix, b"access denied")
+        && contains_ascii_ci(body_prefix, b"reference #")
+        && (contains_ascii_ci(body_prefix, b"edgesuite")
+            || contains_ascii_ci(body_prefix, b"akamaiedge")
+            || contains_ascii_ci(body_prefix, b"akamaitechnologies")
+            || contains_ascii_ci(body_prefix, b"akamai"));
+    let akamai_ref_hit = akamai_prefix_hit
+        || match &collapsed_cache {
+            Some((visible, too_long)) => {
+                is_akamai_error_reference_from_collapsed(visible, *too_long, akamai_hdr)
+            }
+            None => is_akamai_error_reference_body(body, akamai_hdr),
+        };
+    if akamai_ref_hit {
+        return Some(WafClassification::new(
+            WafVendor::Akamai,
+            WafConfidence::Medium,
+            &["body:akamai_reference_error"],
+        ));
+    }
+
+    // 7b. Vercel Security Checkpoint
+    if contains_ascii_ci(body_prefix, b"vercel security checkpoint")
+        || contains_ascii_ci(body_prefix, b"/_vercel/security/challenge")
+        || contains_ascii_ci(body_prefix, b"/_vercel/security/")
+        || contains_ascii_ci(body_prefix, b"/.well-known/vercel/security/")
+        || (contains_ascii_ci(body_prefix, b"verifying your browser")
+            && contains_ascii_ci(body_prefix, b"vercel"))
+        || (contains_ascii_ci(body_prefix, b"_vc_rcs")
+            && (contains_ascii_ci(body_prefix, b"vercel")
+                || contains_ascii_ci(body_prefix, b"security checkpoint")
+                || contains_ascii_ci(body_prefix, b"verifying your browser")))
     {
         return Some(WafClassification::new(
             WafVendor::Vercel,
@@ -486,12 +526,11 @@ pub fn classify_waf_detailed(
     }
 
     // 8. Google /sorry/ unusual-traffic block page (#123)
-    if !rich_content
-        && (contains_ascii_ci(body_prefix, b"our systems have detected unusual traffic")
-            || (contains_ascii_ci(body_prefix, b"/sorry/")
-                && (contains_ascii_ci(body_prefix, b"unusual traffic")
-                    || contains_ascii_ci(body_prefix, b"g-recaptcha")
-                    || contains_ascii_ci(body_prefix, b"google"))))
+    if contains_ascii_ci(body_prefix, b"our systems have detected unusual traffic")
+        || (contains_ascii_ci(body_prefix, b"/sorry/")
+            && (contains_ascii_ci(body_prefix, b"unusual traffic")
+                || contains_ascii_ci(body_prefix, b"g-recaptcha")
+                || contains_ascii_ci(body_prefix, b"google")))
     {
         return Some(WafClassification::new(
             WafVendor::Google,
@@ -604,6 +643,8 @@ const AKAMAI_ERROR_PHRASES: &[&str] = &[
     "the requested url could not be retrieved",
     "invalid url",
     "errors.edgesuite.net",
+    "edgesuite",
+    "akamaiedge",
     "akamaitechnologies",
     "akamai",
     "アクセスが拒否",

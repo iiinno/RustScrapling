@@ -137,7 +137,10 @@ impl<'a> ContentInput<'a> {
     /// meaningful for a document we are about to extract from. A download that
     /// merely happens to sit in the HTML tier's response is not one.
     fn html_document(&self) -> bool {
-        if self.is_native_markdown() || self.is_direct_markdown() {
+        if self.is_native_markdown()
+            || self.is_direct_markdown()
+            || (!self.browser_dom() && is_json_content_type(self.headers))
+        {
             return false;
         }
         self.browser_dom()
@@ -214,7 +217,10 @@ impl<'a> ContentInput<'a> {
     }
 
     fn is_html(&self, source: &str) -> bool {
-        if self.is_native_markdown() || self.is_direct_markdown() {
+        if self.is_native_markdown()
+            || self.is_direct_markdown()
+            || (!self.browser_dom() && is_json_content_type(self.headers))
+        {
             return false;
         }
         self.browser_dom()
@@ -396,6 +402,36 @@ impl<'a> ContentInput<'a> {
         let source_cow = self.decode_source_cow()?;
         let source: &str = &source_cow;
         let html = self.is_html(source);
+        // Clean structured JSON APIs (e.g., CrossRef `application/json`) and
+        // direct Markdown stay on Tier 1 HTTP without HTML interstitial or
+        // Akamai body-text scans.
+        if !html && (200..300).contains(&self.status) && is_non_html_api_or_markdown(self.headers) {
+            if self.allows_empty_body(false) && source.trim().is_empty() {
+                return Ok(DecodedContent {
+                    source: if need_extracted {
+                        source_cow.into_owned()
+                    } else {
+                        String::new()
+                    },
+                    extracted: None,
+                    binary: None,
+                    warnings: Vec::new(),
+                });
+            }
+            if meaningful_char_count(source) == 0 {
+                return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
+            }
+            return Ok(DecodedContent {
+                source: if need_extracted {
+                    source_cow.into_owned()
+                } else {
+                    String::new()
+                },
+                extracted: None,
+                binary: None,
+                warnings: Vec::new(),
+            });
+        }
         // Single fused bounded body scan shared by Akamai reference check,
         // interstitial detection, empty-body check, render-error detection,
         // and thin_content warning.
@@ -415,7 +451,16 @@ impl<'a> ContentInput<'a> {
         if matches!(source_cow, Cow::Owned(_)) && is_challenge(source.as_bytes()) {
             return Err(self.failure(FetchErrorKind::Blocked, "Source returned a challenge"));
         }
-        if html && is_interstitial_from_collapsed(&collapsed_text, collapsed_too_long) {
+        if html
+            && (is_interstitial_from_collapsed(&collapsed_text, collapsed_too_long)
+                || (!collapsed_too_long
+                    && crate::escalate::has_bot_wall_script_markers(source.as_bytes())
+                    && !crate::waf::is_rich_content_from_collapsed(
+                        &source.as_bytes()[..source.len().min(512 * 1024)],
+                        &collapsed_text,
+                        collapsed_too_long,
+                    )))
+        {
             return Err(self.failure(
                 FetchErrorKind::Blocked,
                 "Source returned a bot check instead of the page",
@@ -625,6 +670,29 @@ fn charset_parameter(value: &str) -> Option<String> {
             .eq_ignore_ascii_case("charset")
             .then(|| value.trim().trim_matches(['\'', '"']).trim().to_owned())
     })
+}
+
+/// Returns `true` when the `Content-Type` header declares a JSON payload
+/// (`application/json`, `text/json`, or any `*+json` media type such as
+/// `application/vnd.api+json` or `application/ld+json`).
+pub(crate) fn is_json_content_type(headers: &[(String, String)]) -> bool {
+    let Some((_, value)) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    else {
+        return false;
+    };
+    let media_type = value.split(';').next().unwrap_or_default().trim();
+    media_type.eq_ignore_ascii_case("application/json")
+        || media_type.eq_ignore_ascii_case("text/json")
+        || crate::util::ends_with_ascii_ci(media_type.as_bytes(), b"+json")
+}
+
+/// Returns `true` when response headers declare a structured JSON API or
+/// native Markdown media type that should stay on Tier 1 HTTP without HTML
+/// interstitial/thinness heuristics.
+pub(crate) fn is_non_html_api_or_markdown(headers: &[(String, String)]) -> bool {
+    is_json_content_type(headers) || rustscrapling_http::has_markdown_content_type(headers)
 }
 
 /// Returns `true` when an HTTP 2xx response delivers direct Markdown without
@@ -1044,6 +1112,14 @@ const INTERSTITIAL_PROMPTS: &[&str] = &[
     "sorry, we just need to make sure you're not a robot",
     "type the characters you see in this image",
     "click the button below to continue shopping",
+    "we're verifying your browser",
+    "we are verifying your browser",
+    "please wait while your request is being verified",
+    "making sure you're not a bot",
+    "making sure you are not a bot",
+    "antibot challenge",
+    "protected by anubis",
+    "checking if the site connection is secure",
     "下に表示されている文字を入力してください",
     "ロボットではないことを確認する必要があります",
     "ショッピングを続けるには、下のボタンをクリックしてください",

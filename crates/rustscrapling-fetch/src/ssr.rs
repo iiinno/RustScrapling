@@ -27,6 +27,10 @@ pub const MAX_RSC_PUSH_CALLS: usize = 512;
 pub const MAX_RSC_FLIGHT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of flight stream records processed per page.
 pub const MAX_RSC_LINES: usize = 2048;
+/// Maximum number of entries in a Nuxt 3 `__NUXT_DATA__` flat devalue array (DoS guard).
+pub const MAX_NUXT_TABLE_LEN: usize = 65_536;
+/// Maximum dereference steps walked in a Nuxt 3 `__NUXT_DATA__` graph (cycle/DAG guard).
+pub const MAX_NUXT_STEPS: usize = 16_384;
 /// Maximum `<head>` byte window scanned for academic primary-source metadata (128 KiB).
 pub const MAX_PRIMARY_META_HEAD_BYTES: usize = 128 * 1024;
 
@@ -168,7 +172,7 @@ pub fn has_ssr_markers(bytes: &[u8]) -> bool {
     let mut pos = 0usize;
     while pos < bytes.len() {
         let Some(rel) = bytes[pos..].iter().position(|&b| b == b'_' || b == b'+') else {
-            return false;
+            break;
         };
         let i = pos + rel;
         let b = bytes[i];
@@ -180,6 +184,7 @@ pub fn has_ssr_markers(bytes: &[u8]) -> bool {
                     || starts_with_ascii_ci(rest, b"__nuxt")
                     || starts_with_ascii_ci(rest, b"__remixcontext")
                     || starts_with_ascii_ci(rest, b"__sveltekit_")
+                    || starts_with_ascii_ci(rest, b"__docusaurus")
                     || starts_with_ascii_ci(rest, b"__initial_state__")
                     || starts_with_ascii_ci(rest, b"__preloaded_state__")
                     || starts_with_ascii_ci(rest, b"__apollo_state__")
@@ -195,7 +200,7 @@ pub fn has_ssr_markers(bytes: &[u8]) -> bool {
         }
         pos = i + 1;
     }
-    false
+    contains_ascii_ci(bytes, b"<astro-island")
 }
 
 /// Fast zero-allocation rare-byte pre-filter specifically for Next.js App Router
@@ -302,6 +307,19 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
             continue;
         }
 
+        // 2b. Docusaurus `<script id="__DOCUSAURUS_DATA__" type="application/json">`
+        if id.eq_ignore_ascii_case("__DOCUSAURUS_DATA__") {
+            let trimmed = script.body.trim();
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(candidate) =
+                    build_hydration_result(SsrPayloadKind::InitialState, &value, trimmed, page_url)
+                {
+                    maybe_replace_best(&mut best, candidate);
+                }
+            }
+            continue;
+        }
+
         // 3. Schema.org `<script type="application/ld+json">`
         if contains_ascii_ci(ty.as_bytes(), b"ld+json") {
             let trimmed = script.body.trim();
@@ -332,6 +350,18 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
     // Evaluate accumulated Next.js App Router RSC flight stream.
     if !rsc_stream.is_empty() {
         if let Some(candidate) = build_rsc_hydration_result(&rsc_stream, page_url) {
+            maybe_replace_best(&mut best, candidate);
+        }
+    }
+
+    // Evaluate Astro `<astro-island props="...">` hydration payloads when no
+    // higher-priority framework payload already won.
+    if best
+        .as_ref()
+        .is_none_or(|b| b.kind.priority() <= SsrPayloadKind::InitialState.priority())
+        && contains_ascii_ci(bytes, b"<astro-island")
+    {
+        if let Some(candidate) = extract_astro_island_hydration(html, page_url) {
             maybe_replace_best(&mut best, candidate);
         }
     }
@@ -550,6 +580,7 @@ fn extract_inline_state_json(script: &str) -> Option<(SsrPayloadKind, String, Va
     const MARKERS: &[(&[u8], SsrPayloadKind)] = &[
         (b"__remixcontext", SsrPayloadKind::RemixContext),
         (b"__nuxt__", SsrPayloadKind::NuxtData),
+        (b"__docusaurus__", SsrPayloadKind::InitialState),
         (b"__initial_state__", SsrPayloadKind::InitialState),
         (b"__preloaded_state__", SsrPayloadKind::InitialState),
         (b"__apollo_state__", SsrPayloadKind::InitialState),
@@ -899,10 +930,11 @@ fn build_rsc_hydration_result(stream: &str, page_url: &str) -> Option<SsrHydrati
     parse_rsc_flight_stream(stream, &mut acc, &mut captured_values);
 
     let raw_json = if captured_values.is_empty() {
+        let block_texts: Vec<&str> = acc.blocks.iter().map(|b| b.text.as_str()).collect();
         serde_json::json!({
             "kind": "next_flight",
             "title": acc.title,
-            "blocks": acc.blocks,
+            "blocks": block_texts,
         })
         .to_string()
     } else if captured_values.len() == 1 {
@@ -1036,6 +1068,83 @@ fn is_rsc_reference_token(s: &str) -> bool {
     trimmed.len() <= 32 && !trimmed.contains(' ')
 }
 
+fn is_rsc_inline_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "span"
+            | "strong"
+            | "em"
+            | "b"
+            | "i"
+            | "u"
+            | "a"
+            | "code"
+            | "mark"
+            | "small"
+            | "sub"
+            | "sup"
+            | "abbr"
+            | "time"
+            | "kbd"
+    )
+}
+
+fn heading_level_for_tag(tag: &str) -> Option<u8> {
+    let bytes = tag.as_bytes();
+    if bytes.len() == 2
+        && (bytes[0] == b'h' || bytes[0] == b'H')
+        && (b'1'..=b'6').contains(&bytes[1])
+    {
+        Some(bytes[1] - b'0')
+    } else {
+        None
+    }
+}
+
+/// Assemble inline text from an RSC `children` value when it consists strictly
+/// of text strings and inline formatting elements (e.g. `["Hello ", ["$", "strong", null, {"children": "world"}], "."]`).
+/// Returns `false` if a nested block element is encountered so callers fall back
+/// to recursive block walking.
+fn collect_rsc_inline_text(value: &Value, depth: usize, out: &mut String) -> bool {
+    if depth > 8 || out.len() > 8192 {
+        return false;
+    }
+    match value {
+        Value::String(s) => {
+            if is_rsc_reference_token(s) {
+                return true;
+            }
+            out.push_str(s);
+            true
+        }
+        Value::Array(items) => {
+            if items.len() == 4 && items[0].as_str() == Some("$") {
+                let tag = items[1].as_str().unwrap_or("");
+                if is_rsc_skip_tag(tag) {
+                    return true;
+                }
+                if !is_rsc_inline_tag(tag) {
+                    return false;
+                }
+                if let Value::Object(props) = &items[3] {
+                    if let Some(children) = props.get("children") {
+                        return collect_rsc_inline_text(children, depth + 1, out);
+                    }
+                }
+                return true;
+            }
+            for item in items {
+                if !collect_rsc_inline_text(item, depth + 1, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::Object(_) => false,
+    }
+}
+
 fn walk_rsc_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut ExtractedBlocks) {
     if depth > MAX_SSR_JSON_DEPTH || acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
         return;
@@ -1069,16 +1178,43 @@ fn walk_rsc_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut Extr
                     return;
                 }
                 if let Value::Object(props) = &items[3] {
-                    if tag.eq_ignore_ascii_case("h1") || tag.eq_ignore_ascii_case("title") {
-                        if let Some(Value::String(s)) = props.get("children") {
-                            if !is_rsc_reference_token(s) {
-                                acc.consider_title(s);
-                            }
-                        }
-                    }
                     if let Some(Value::Object(inner)) = props.get("dangerouslySetInnerHTML") {
                         if let Some(Value::String(raw_html)) = inner.get("__html") {
                             acc.push_block(raw_html, true);
+                        }
+                    }
+                    if tag.eq_ignore_ascii_case("title") {
+                        if let Some(children) = props.get("children") {
+                            let mut text = String::new();
+                            if collect_rsc_inline_text(children, 0, &mut text) && !text.is_empty() {
+                                acc.consider_title(&text);
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(level) = heading_level_for_tag(tag) {
+                        if let Some(children) = props.get("children") {
+                            let mut text = String::new();
+                            if collect_rsc_inline_text(children, 0, &mut text) && !text.is_empty() {
+                                if level == 1 && acc.title.is_none() {
+                                    acc.consider_title(&text);
+                                } else {
+                                    acc.push_heading(&text, level.max(2));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if tag.eq_ignore_ascii_case("p")
+                        || tag.eq_ignore_ascii_case("li")
+                        || tag.eq_ignore_ascii_case("blockquote")
+                    {
+                        if let Some(children) = props.get("children") {
+                            let mut text = String::new();
+                            if collect_rsc_inline_text(children, 0, &mut text) && !text.is_empty() {
+                                acc.push_block(&text, true);
+                                return;
+                            }
                         }
                     }
                 }
@@ -1116,9 +1252,20 @@ fn walk_rsc_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut Extr
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Heading(u8),
+    Paragraph,
+}
+
+struct ExtractedBlock {
+    kind: BlockKind,
+    text: String,
+}
+
 struct ExtractedBlocks {
     title: Option<String>,
-    blocks: Vec<String>,
+    blocks: Vec<ExtractedBlock>,
     seen_hashes: HashSet<u64>,
 }
 
@@ -1142,6 +1289,27 @@ impl ExtractedBlocks {
         }
     }
 
+    fn push_heading(&mut self, raw: &str, level: u8) {
+        if self.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+            return;
+        }
+        let cleaned = normalize_prose(raw);
+        let char_count = cleaned.chars().count();
+        if !(3..=240).contains(&char_count) || !looks_like_human_text(&cleaned) {
+            return;
+        }
+        if self.title.as_deref() == Some(cleaned.as_str()) {
+            return;
+        }
+        let hash = fnv1a_64(cleaned.as_bytes());
+        if self.seen_hashes.insert(hash) {
+            self.blocks.push(ExtractedBlock {
+                kind: BlockKind::Heading(level.clamp(2, 6)),
+                text: cleaned,
+            });
+        }
+    }
+
     fn push_block(&mut self, raw: &str, preferred_key: bool) {
         if self.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
             return;
@@ -1157,7 +1325,10 @@ impl ExtractedBlocks {
         }
         let hash = fnv1a_64(cleaned.as_bytes());
         if self.seen_hashes.insert(hash) {
-            self.blocks.push(cleaned);
+            self.blocks.push(ExtractedBlock {
+                kind: BlockKind::Paragraph,
+                text: cleaned,
+            });
         }
     }
 }
@@ -1184,11 +1355,622 @@ fn build_hydration_result(
         } else {
             walk_value(value, None, 0, &mut acc);
         }
+    } else if kind == SsrPayloadKind::NuxtData {
+        if let Value::Array(table) = value {
+            if looks_like_nuxt3_devalue_table(table) {
+                walk_nuxt3_devalue_array(table, &mut acc);
+            } else {
+                walk_value(value, None, 0, &mut acc);
+            }
+        } else {
+            walk_value(value, None, 0, &mut acc);
+        }
     } else {
         walk_value(value, None, 0, &mut acc);
     }
 
     finalize_hydration_result(kind, acc, raw_json, page_url)
+}
+
+/// Returns `true` when `table` resembles a Nuxt 3 `devalue`-serialized flat
+/// indexed payload array (`[["ShallowReactive", 1], {"data": 2, ...}, ...]`).
+fn looks_like_nuxt3_devalue_table(table: &[Value]) -> bool {
+    let Some(first) = table.first() else {
+        return false;
+    };
+    match first {
+        Value::Array(items) => {
+            items.len() >= 2
+                && items[0].as_str().is_some_and(|tag| {
+                    matches!(
+                        tag,
+                        "ShallowReactive"
+                            | "Reactive"
+                            | "Ref"
+                            | "ShallowRef"
+                            | "EmptyRef"
+                            | "EmptyShallowRef"
+                    )
+                })
+                && items[1]
+                    .as_u64()
+                    .is_some_and(|idx| (idx as usize) < table.len())
+        }
+        Value::Object(map) => map.values().any(|v| {
+            v.as_u64()
+                .is_some_and(|idx| idx > 0 && (idx as usize) < table.len())
+        }),
+        _ => false,
+    }
+}
+
+fn is_nuxt3_devalue_skip_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "Date"
+            | "RegExp"
+            | "BigInt"
+            | "URL"
+            | "URLSearchParams"
+            | "Undefined"
+            | "Null"
+            | "NaN"
+            | "Infinity"
+            | "-Infinity"
+            | "NuxtError"
+    )
+}
+
+#[inline]
+fn resolve_nuxt3_str<'a>(table: &'a [Value], v: &'a Value) -> Option<&'a str> {
+    match v {
+        Value::String(s) => Some(s.as_str()),
+        Value::Number(n) => {
+            let idx = n.as_u64()? as usize;
+            table.get(idx).and_then(Value::as_str)
+        }
+        _ => None,
+    }
+}
+
+/// Dereference and walk a Nuxt 3 `<script id="__NUXT_DATA__">` `devalue` flat
+/// index array cleanly with strict cycle, depth, and step DoS bounds.
+fn walk_nuxt3_devalue_array(table: &[Value], acc: &mut ExtractedBlocks) {
+    let capped_len = table.len().min(MAX_NUXT_TABLE_LEN);
+    let table = &table[..capped_len];
+    if table.is_empty() {
+        return;
+    }
+    let mut visited_containers = vec![false; capped_len];
+    let mut steps = 0usize;
+    walk_nuxt3_index(
+        table,
+        0,
+        None,
+        false,
+        0,
+        &mut visited_containers,
+        &mut steps,
+        acc,
+    );
+
+    // Fallback bounded linear scan if a non-standard flat array had no root
+    // object/reactive wrapper at index 0.
+    if acc.blocks.is_empty() {
+        for entry in table.iter().take(4096) {
+            if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+                break;
+            }
+            if let Value::String(s) = entry {
+                acc.push_block(s, false);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_nuxt3_index(
+    table: &[Value],
+    idx: usize,
+    key: Option<&str>,
+    preferred_key: bool,
+    depth: usize,
+    visited_containers: &mut [bool],
+    steps: &mut usize,
+    acc: &mut ExtractedBlocks,
+) {
+    if idx >= table.len()
+        || depth > MAX_SSR_JSON_DEPTH
+        || *steps >= MAX_NUXT_STEPS
+        || acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS
+    {
+        return;
+    }
+    *steps += 1;
+    let node = &table[idx];
+    if matches!(node, Value::Array(_) | Value::Object(_)) {
+        if visited_containers[idx] {
+            return;
+        }
+        visited_containers[idx] = true;
+    }
+    walk_nuxt3_value(
+        table,
+        node,
+        key,
+        preferred_key,
+        depth,
+        visited_containers,
+        steps,
+        acc,
+    );
+}
+
+fn collect_nuxt3_inline_text(
+    table: &[Value],
+    value: &Value,
+    depth: usize,
+    steps: &mut usize,
+    out: &mut String,
+) -> bool {
+    if depth > 8 || *steps >= MAX_NUXT_STEPS || out.len() > 8192 {
+        return false;
+    }
+    *steps += 1;
+    match value {
+        Value::String(s) => {
+            out.push_str(s);
+            true
+        }
+        Value::Number(n) => {
+            if let Some(idx) = n.as_u64().map(|u| u as usize) {
+                if let Some(target) = table.get(idx) {
+                    return collect_nuxt3_inline_text(table, target, depth + 1, steps, out);
+                }
+            }
+            true
+        }
+        Value::Array(items) => {
+            // Unwrap devalue reactive wrapper or compact minimark inline element.
+            if let Some(first_str) = items.first().and_then(|v| resolve_nuxt3_str(table, v)) {
+                if matches!(
+                    first_str,
+                    "ShallowReactive" | "Reactive" | "Ref" | "ShallowRef"
+                ) && items.len() >= 2
+                {
+                    return collect_nuxt3_inline_text(table, &items[1], depth + 1, steps, out);
+                }
+                if is_rsc_skip_tag(first_str) {
+                    return true;
+                }
+                if is_rsc_inline_tag(first_str) && items.len() >= 3 {
+                    for child in &items[2..] {
+                        if !collect_nuxt3_inline_text(table, child, depth + 1, steps, out) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+            for item in items {
+                if !collect_nuxt3_inline_text(table, item, depth + 1, steps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Value::Object(map) => {
+            // Nuxt Content MDC text node: `{"type": "text", "value": ...}`
+            if let Some(ty) = map.get("type").and_then(|v| resolve_nuxt3_str(table, v)) {
+                if ty.eq_ignore_ascii_case("text") {
+                    if let Some(val) = map.get("value").and_then(|v| resolve_nuxt3_str(table, v)) {
+                        out.push_str(val);
+                    }
+                    return true;
+                }
+                if ty.eq_ignore_ascii_case("element") {
+                    let tag = map
+                        .get("tag")
+                        .and_then(|v| resolve_nuxt3_str(table, v))
+                        .unwrap_or("");
+                    if is_rsc_skip_tag(tag) {
+                        return true;
+                    }
+                    if !is_rsc_inline_tag(tag) {
+                        return false;
+                    }
+                    if let Some(children) = map.get("children") {
+                        return collect_nuxt3_inline_text(table, children, depth + 1, steps, out);
+                    }
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Null | Value::Bool(_) => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_nuxt3_value(
+    table: &[Value],
+    value: &Value,
+    key: Option<&str>,
+    preferred_key: bool,
+    depth: usize,
+    visited_containers: &mut [bool],
+    steps: &mut usize,
+    acc: &mut ExtractedBlocks,
+) {
+    if depth > MAX_SSR_JSON_DEPTH
+        || *steps >= MAX_NUXT_STEPS
+        || acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS
+    {
+        return;
+    }
+    match value {
+        Value::Number(n) => {
+            // In Nuxt 3 `devalue` arrays, non-negative integers inside objects
+            // and arrays reference another slot in `table`.
+            if let Some(idx) = n.as_u64().map(|u| u as usize) {
+                if idx < table.len() {
+                    walk_nuxt3_index(
+                        table,
+                        idx,
+                        key,
+                        preferred_key,
+                        depth + 1,
+                        visited_containers,
+                        steps,
+                        acc,
+                    );
+                }
+            }
+        }
+        Value::String(s) => {
+            if let Some(k) = key {
+                if is_noise_key(k) {
+                    return;
+                }
+                if is_title_key(k) {
+                    acc.consider_title(s);
+                    return;
+                }
+                acc.push_block(s, preferred_key || is_content_key(k));
+            } else {
+                acc.push_block(s, preferred_key);
+            }
+        }
+        Value::Array(items) => {
+            if let Some(tag) = items.first().and_then(|v| resolve_nuxt3_str(table, v)) {
+                // Tagged `devalue` wrappers
+                if matches!(
+                    tag,
+                    "ShallowReactive"
+                        | "Reactive"
+                        | "Ref"
+                        | "ShallowRef"
+                        | "EmptyRef"
+                        | "EmptyShallowRef"
+                ) {
+                    if let Some(inner) = items.get(1) {
+                        walk_nuxt3_value(
+                            table,
+                            inner,
+                            key,
+                            preferred_key,
+                            depth + 1,
+                            visited_containers,
+                            steps,
+                            acc,
+                        );
+                    }
+                    return;
+                }
+                if is_nuxt3_devalue_skip_tag(tag) {
+                    return;
+                }
+                if tag == "Set" {
+                    for item in items.iter().skip(1) {
+                        walk_nuxt3_value(
+                            table,
+                            item,
+                            key,
+                            preferred_key,
+                            depth + 1,
+                            visited_containers,
+                            steps,
+                            acc,
+                        );
+                    }
+                    return;
+                }
+                if tag == "Map" {
+                    let mut i = 1usize;
+                    while i + 1 < items.len() {
+                        let k_str = resolve_nuxt3_str(table, &items[i]);
+                        if k_str.is_none_or(|k| !is_noise_key(k)) {
+                            let pref = k_str.is_some_and(is_content_key);
+                            walk_nuxt3_value(
+                                table,
+                                &items[i + 1],
+                                k_str,
+                                pref,
+                                depth + 1,
+                                visited_containers,
+                                steps,
+                                acc,
+                            );
+                        }
+                        i += 2;
+                    }
+                    return;
+                }
+                // Compact Nuxt Content minimark AST: `["h2", {...props}, ...children]`
+                if items.len() >= 3
+                    && (is_rsc_skip_tag(tag)
+                        || heading_level_for_tag(tag).is_some()
+                        || tag.eq_ignore_ascii_case("p")
+                        || tag.eq_ignore_ascii_case("li"))
+                {
+                    if is_rsc_skip_tag(tag) {
+                        return;
+                    }
+                    if let Some(level) = heading_level_for_tag(tag) {
+                        let mut text = String::new();
+                        let mut all_inline = true;
+                        for child in &items[2..] {
+                            if !collect_nuxt3_inline_text(table, child, 0, steps, &mut text) {
+                                all_inline = false;
+                                break;
+                            }
+                        }
+                        if all_inline && !text.is_empty() {
+                            if level == 1 && acc.title.is_none() {
+                                acc.consider_title(&text);
+                            } else {
+                                acc.push_heading(&text, level.max(2));
+                            }
+                            return;
+                        }
+                    }
+                    if tag.eq_ignore_ascii_case("p") || tag.eq_ignore_ascii_case("li") {
+                        let mut text = String::new();
+                        let mut all_inline = true;
+                        for child in &items[2..] {
+                            if !collect_nuxt3_inline_text(table, child, 0, steps, &mut text) {
+                                all_inline = false;
+                                break;
+                            }
+                        }
+                        if all_inline && !text.is_empty() {
+                            acc.push_block(&text, true);
+                            return;
+                        }
+                    }
+                }
+            }
+            for item in items {
+                walk_nuxt3_value(
+                    table,
+                    item,
+                    key,
+                    preferred_key,
+                    depth + 1,
+                    visited_containers,
+                    steps,
+                    acc,
+                );
+                if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS || *steps >= MAX_NUXT_STEPS {
+                    break;
+                }
+            }
+        }
+        Value::Object(map) => {
+            // Nuxt Content MDC element / text AST handling
+            if let Some(tag) = map.get("tag").and_then(|v| resolve_nuxt3_str(table, v)) {
+                if is_rsc_skip_tag(tag) {
+                    return;
+                }
+                if let Some(level) = heading_level_for_tag(tag) {
+                    if let Some(children) = map.get("children") {
+                        let mut text = String::new();
+                        if collect_nuxt3_inline_text(table, children, 0, steps, &mut text)
+                            && !text.is_empty()
+                        {
+                            if level == 1 && acc.title.is_none() {
+                                acc.consider_title(&text);
+                            } else {
+                                acc.push_heading(&text, level.max(2));
+                            }
+                            return;
+                        }
+                    }
+                }
+                if tag.eq_ignore_ascii_case("p")
+                    || tag.eq_ignore_ascii_case("li")
+                    || tag.eq_ignore_ascii_case("blockquote")
+                {
+                    if let Some(children) = map.get("children") {
+                        let mut text = String::new();
+                        if collect_nuxt3_inline_text(table, children, 0, steps, &mut text)
+                            && !text.is_empty()
+                        {
+                            acc.push_block(&text, true);
+                            return;
+                        }
+                    }
+                }
+            }
+            if map
+                .get("type")
+                .and_then(|v| resolve_nuxt3_str(table, v))
+                .is_some_and(|t| t.eq_ignore_ascii_case("text"))
+            {
+                if let Some(val) = map.get("value").and_then(|v| resolve_nuxt3_str(table, v)) {
+                    acc.push_block(val, true);
+                }
+                return;
+            }
+
+            // 1. Resolve title keys first so `<h1>` is populated reliably.
+            for (k, v) in map {
+                if is_title_key(k) {
+                    if let Some(s) = resolve_nuxt3_str(table, v) {
+                        acc.consider_title(s);
+                    }
+                }
+            }
+            // 2. Walk `data` ahead of `state` / config metadata.
+            if let Some(data_val) = map.get("data") {
+                walk_nuxt3_value(
+                    table,
+                    data_val,
+                    Some("data"),
+                    false,
+                    depth + 1,
+                    visited_containers,
+                    steps,
+                    acc,
+                );
+            }
+            // 3. Walk remaining non-noise keys.
+            for (k, v) in map {
+                if k == "data" || is_noise_key(k) {
+                    continue;
+                }
+                let pref = is_content_key(k) || k.eq_ignore_ascii_case("children");
+                walk_nuxt3_value(
+                    table,
+                    v,
+                    Some(k),
+                    pref,
+                    depth + 1,
+                    visited_containers,
+                    steps,
+                    acc,
+                );
+                if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS || *steps >= MAX_NUXT_STEPS {
+                    break;
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
+}
+
+/// Extract prose from Astro `<astro-island ... props="{&quot;...&quot;:[0,&quot;...&quot;]}">`
+/// hydration elements in a single zero-DOM scan.
+fn extract_astro_island_hydration(html: &str, page_url: &str) -> Option<SsrHydrationResult> {
+    let bytes = html.as_bytes();
+    let mut acc = ExtractedBlocks::new();
+    let mut captured: Vec<Value> = Vec::new();
+    let mut pos = 0usize;
+    let mut islands = 0usize;
+
+    while pos < bytes.len() && islands < 32 && acc.blocks.len() < MAX_SSR_TEXT_BLOCKS {
+        let Some(rel) = find_ascii_ci(&bytes[pos..], b"<astro-island") else {
+            break;
+        };
+        pos += rel + b"<astro-island".len();
+        let Some(tag_end_rel) = find_tag_close(&bytes[pos..]) else {
+            break;
+        };
+        let attrs = &html[pos..pos + tag_end_rel];
+        pos += tag_end_rel + 1;
+        islands += 1;
+
+        let mut props_raw: Option<&str> = None;
+        for_each_html_attr(attrs, |k, v| {
+            if k.eq_ignore_ascii_case("props") {
+                props_raw = v;
+            }
+        });
+        let Some(raw) = props_raw else {
+            continue;
+        };
+        if raw.is_empty() || raw.len() > MAX_SSR_SCRIPT_BYTES {
+            continue;
+        }
+        let decoded = decode_html_entities_basic(raw);
+        if let Ok(value) = serde_json::from_str::<Value>(&decoded) {
+            walk_astro_value(&value, None, 0, &mut acc);
+            if captured.len() < 16 {
+                captured.push(value);
+            }
+        }
+    }
+
+    if acc.blocks.is_empty() {
+        return None;
+    }
+    let raw_json = if captured.len() == 1 {
+        serde_json::to_string(&captured[0]).unwrap_or_default()
+    } else {
+        serde_json::to_string(&captured).unwrap_or_default()
+    };
+    finalize_hydration_result(SsrPayloadKind::InitialState, acc, &raw_json, page_url)
+}
+
+/// Walk Astro's encoded island props JSON (`[0, primitive/object]`, `[1, array]`).
+fn walk_astro_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut ExtractedBlocks) {
+    if depth > MAX_SSR_JSON_DEPTH || acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            if items.len() == 2 && items[0].as_u64().is_some_and(|tag| tag <= 1) {
+                walk_astro_value(&items[1], key, depth + 1, acc);
+                return;
+            }
+            for item in items {
+                walk_astro_value(item, key, depth + 1, acc);
+                if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+                    break;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if is_title_key(k) {
+                    let s_opt = match v {
+                        Value::String(s) => Some(s.as_str()),
+                        Value::Array(pair) if pair.len() == 2 && pair[0].as_u64() == Some(0) => {
+                            pair[1].as_str()
+                        }
+                        _ => None,
+                    };
+                    if let Some(s) = s_opt {
+                        acc.consider_title(s);
+                    }
+                }
+            }
+            for (k, v) in map {
+                if is_noise_key(k) {
+                    continue;
+                }
+                walk_astro_value(v, Some(k), depth + 1, acc);
+                if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
+                    break;
+                }
+            }
+        }
+        Value::String(s) => {
+            if let Some(k) = key {
+                if is_noise_key(k) {
+                    return;
+                }
+                if is_title_key(k) {
+                    acc.consider_title(s);
+                    return;
+                }
+                acc.push_block(s, is_content_key(k));
+            } else {
+                acc.push_block(s, false);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 fn finalize_hydration_result(
@@ -1207,7 +1989,7 @@ fn finalize_hydration_result(
         combined_text.push('\n');
     }
     for block in &acc.blocks {
-        combined_text.push_str(block);
+        combined_text.push_str(&block.text);
         combined_text.push('\n');
     }
 
@@ -1238,7 +2020,14 @@ fn finalize_hydration_result(
         let _ = write!(html, "<h1>{}</h1>", escape_html(title));
     }
     for block in &acc.blocks {
-        let _ = write!(html, "<p>{}</p>", escape_html(block));
+        match block.kind {
+            BlockKind::Heading(level) => {
+                let _ = write!(html, "<h{level}>{}</h{level}>", escape_html(&block.text));
+            }
+            BlockKind::Paragraph => {
+                let _ = write!(html, "<p>{}</p>", escape_html(&block.text));
+            }
+        }
     }
     html.push_str("</article></main></body></html>");
 
@@ -1828,6 +2617,9 @@ fn is_noise_key(key: &str) -> bool {
             | "styles"
             | "class"
             | "classname"
+            | "classnames"
+            | "tw"
+            | "sx"
             | "svg"
             | "token"
             | "csrf"
@@ -1839,6 +2631,20 @@ fn is_noise_key(key: &str) -> bool {
             | "buildid"
             | "assetprefix"
             | "scriptloader"
+            | "webpack"
+            | "chunks"
+            | "buildmanifest"
+            | "fontmanifest"
+            | "_errors"
+            | "serverrendered"
+            | "prerenderedat"
+            | "_path"
+            | "_dir"
+            | "_id"
+            | "_file"
+            | "_extension"
+            | "_source"
+            | "_type"
             | "locale"
             | "locales"
             | "lang"
@@ -1909,6 +2715,47 @@ fn normalize_prose(raw: &str) -> String {
     out
 }
 
+/// Fast zero-allocation detector for minified CSS rules, Tailwind/utility class
+/// dumps, and webpack/Next.js bundler chunk noise embedded in RSC/SSR payloads.
+fn looks_like_code_or_css_noise(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if contains_ascii_ci(bytes, b"webpackchunk")
+        || contains_ascii_ci(bytes, b"__webpack_require__")
+        || contains_ascii_ci(bytes, b"/_next/static/")
+        || contains_ascii_ci(bytes, b"static/chunks/")
+        || contains_ascii_ci(bytes, b"node_modules/")
+        || contains_ascii_ci(bytes, b"sourcemappingurl")
+        || contains_ascii_ci(bytes, b"(app-pages-browser)")
+        || contains_ascii_ci(bytes, b"self.__next_f.push([")
+        || contains_ascii_ci(bytes, b"module.exports")
+        || contains_ascii_ci(bytes, b"@media")
+        || contains_ascii_ci(bytes, b"@keyframes")
+        || contains_ascii_ci(bytes, b"@font-face")
+        || contains_ascii_ci(bytes, b"@layer")
+        || contains_ascii_ci(bytes, b":root{")
+        || contains_ascii_ci(bytes, b"var(--")
+        || contains_ascii_ci(bytes, b"!important")
+    {
+        return true;
+    }
+    // Minified CSS rule blocks: `{` + `}` + `:` + `;` in a single string.
+    let mut open_brace = 0usize;
+    let mut close_brace = 0usize;
+    let mut colons = 0usize;
+    let mut semicolons = 0usize;
+    for &b in bytes {
+        match b {
+            b'{' => open_brace += 1,
+            b'}' => close_brace += 1,
+            b':' => colons += 1,
+            b';' => semicolons += 1,
+            _ => {}
+        }
+    }
+    (open_brace >= 1 && close_brace >= 1 && colons >= 2 && semicolons >= 1)
+        || (open_brace >= 2 && close_brace >= 2 && colons >= 2)
+}
+
 /// Heuristic filter rejecting URLs, paths, hashes, CSS/JS snippets, and
 /// non-linguistic tokens while accepting natural Latin and CJK prose.
 fn looks_like_human_text(text: &str) -> bool {
@@ -1925,6 +2772,7 @@ fn looks_like_human_text(text: &str) -> bool {
         || trimmed.starts_with('[')
         || trimmed.starts_with("function(")
         || trimmed.starts_with("function ")
+        || looks_like_code_or_css_noise(trimmed)
     {
         return false;
     }
