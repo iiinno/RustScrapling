@@ -57,6 +57,7 @@ pub struct CdpEvent {
     pub method: String,
     #[serde(rename = "sessionId")]
     pub session_id: Option<String>,
+    #[serde(default)]
     pub params: Value,
 }
 
@@ -82,37 +83,154 @@ pub(crate) fn trace(message: std::fmt::Arguments<'_>) {
     }
 }
 
+/// High-frequency CDP event domain classification for zero-allocation routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventDomain {
+    Network,
+    Page,
+    Target,
+    Fetch,
+    Other,
+}
+
+#[inline]
+pub(crate) fn classify_event_domain(method: &str) -> EventDomain {
+    let b = method.as_bytes();
+    if b.starts_with(b"Network.") {
+        EventDomain::Network
+    } else if b.starts_with(b"Page.") {
+        EventDomain::Page
+    } else if b.starts_with(b"Target.") {
+        EventDomain::Target
+    } else if b.starts_with(b"Fetch.") {
+        EventDomain::Fetch
+    } else {
+        EventDomain::Other
+    }
+}
+
+/// Zero-allocation classification of an incoming CDP WebSocket JSON frame head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameHead<'a> {
+    /// Command response (`{"id":...}`).
+    Response,
+    /// Protocol event (`{"method":"<name>",...}`) borrowing the method slice.
+    Event(&'a str),
+    /// Non-standard key order or malformed JSON; falls back to full parse.
+    Unknown,
+}
+
+/// Zero-allocation byte-level CDP frame head classifier.
+///
+/// Chromium and Obscura emit compact JSON frames starting with either `{"id":`
+/// (command responses) or `{"method":"...` (events). Matching those exact
+/// prefixes handles >99.9% of traffic in O(1) without scanning large payloads
+/// or allocating.
+#[inline]
+pub(crate) fn classify_frame_head(text: &str) -> FrameHead<'_> {
+    let bytes = text.as_bytes();
+    // Ultra-fast compact JSON path: `{"id":`
+    if bytes.starts_with(br#"{"id":"#) {
+        return FrameHead::Response;
+    }
+    // Ultra-fast compact JSON path: `{"method":"<name>"`
+    if bytes.starts_with(br#"{"method":""#) {
+        let rest = &bytes[11..];
+        let mut i = 0;
+        while i < rest.len() {
+            let b = rest[i];
+            if b == b'"' {
+                return FrameHead::Event(&text[11..11 + i]);
+            }
+            if b == b'\\' {
+                return FrameHead::Unknown;
+            }
+            i += 1;
+        }
+        return FrameHead::Unknown;
+    }
+    // Fallback for pretty-printed or whitespace-padded JSON.
+    let trimmed = text.trim_start();
+    if let Some(after_brace) = trimmed.strip_prefix('{') {
+        let after_ws = after_brace.trim_start();
+        if after_ws.starts_with(r#""id""#) {
+            return FrameHead::Response;
+        }
+        if let Some(after_key) = after_ws.strip_prefix(r#""method""#) {
+            let rest = after_key.trim_start();
+            if let Some(rest) = rest.strip_prefix(':') {
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('"') {
+                    if let Some(end) = rest.find('"') {
+                        if !rest.as_bytes()[..end].contains(&b'\\') {
+                            return FrameHead::Event(&rest[..end]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Secondary fallback when `"method"` is not the first key (e.g. `{"params":...,"method":...}`).
+    if let Some(pos) = trimmed.find(r#""method""#) {
+        let rest = trimmed[pos + r#""method""#.len()..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"') {
+                if let Some(end) = rest.find('"') {
+                    if !rest.as_bytes()[..end].contains(&b'\\') {
+                        return FrameHead::Event(&rest[..end]);
+                    }
+                }
+            }
+        }
+    }
+    FrameHead::Unknown
+}
+
+/// O(1) compiled-match check for high-volume CDP events that have no consumer
+/// in `rustscrapling-browser`. All ignored events are in the `Network.` domain,
+/// so `Page.*` / `Target.*` / `Fetch.*` reject in a single prefix check.
+#[inline]
+pub(crate) fn is_unused_event_method(method: &str) -> bool {
+    let Some(suffix) = method.strip_prefix("Network.") else {
+        return false;
+    };
+    matches!(
+        suffix,
+        "dataReceived"
+            | "requestWillBeSentExtraInfo"
+            | "responseReceivedExtraInfo"
+            | "webSocketFrameReceived"
+            | "webSocketFrameSent"
+            | "webSocketFrameError"
+            | "eventSourceMessageReceived"
+            | "resourceChangedPriority"
+            | "requestServedFromCache"
+            | "responseReceivedEarlyHints"
+            | "policyUpdated"
+            | "trustTokenOperationDone"
+            | "reportingApiReportAdded"
+            | "reportingApiReportUpdated"
+            | "reportingApiEndpointsChangedForOrigin"
+            | "webSocketCreated"
+            | "webSocketClosed"
+            | "webSocketWillSendHandshakeRequest"
+            | "webSocketHandshakeResponseReceived"
+    )
+}
+
 /// Fast zero-allocation check for high-volume ignored CDP events before
 /// paying for a full JSON DOM parse. Handles compact and pretty-printed JSON.
 #[inline]
 pub(crate) fn is_unused_event_text(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    // CDP command responses (including large 400KB+ DOM snapshots) always
-    // carry a top-level `"id"` first and never `"method"`. Reject them in O(1)
-    // before scanning the payload.
-    if let Some(after_brace) = trimmed.strip_prefix('{') {
-        let after_ws = after_brace.trim_start();
-        if after_ws.starts_with(r#""id""#) {
-            return false;
-        }
-    }
-    let Some(pos) = trimmed.find(r#""method""#) else {
-        return false;
-    };
-    let rest = &trimmed[pos + r#""method""#.len()..];
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix(':') else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix('"') else {
-        return false;
-    };
-    let Some(end) = rest.find('"') else {
-        return false;
-    };
-    let method = &rest[..end];
-    UNUSED_EVENTS.contains(&method)
+    matches!(classify_frame_head(text), FrameHead::Event(method) if is_unused_event_method(method))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ResponseFrame {
+    pub(crate) id: u64,
+    pub(crate) result: Option<Value>,
+    pub(crate) error: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +242,60 @@ struct IncomingFrame {
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
     params: Option<Value>,
+}
+
+pub(crate) enum ParsedFrame {
+    Response(ResponseFrame),
+    Event(CdpEvent),
+    Ignored,
+}
+
+/// Two-stage CDP frame parser: classifies the frame head without allocation,
+/// drops unused events and unsubscribed events before invoking `serde_json`,
+/// and deserializes responses vs events directly into their specialized types.
+#[inline]
+pub(crate) fn parse_incoming_frame(
+    text: &str,
+    has_event_subscribers: bool,
+    trace_on: bool,
+) -> Option<ParsedFrame> {
+    match classify_frame_head(text) {
+        FrameHead::Response => serde_json::from_str::<ResponseFrame>(text)
+            .ok()
+            .map(ParsedFrame::Response),
+        FrameHead::Event(method) => {
+            if is_unused_event_method(method) {
+                return Some(ParsedFrame::Ignored);
+            }
+            if !has_event_subscribers && !trace_on {
+                return Some(ParsedFrame::Ignored);
+            }
+            serde_json::from_str::<CdpEvent>(text)
+                .ok()
+                .map(ParsedFrame::Event)
+        }
+        FrameHead::Unknown => {
+            let frame = serde_json::from_str::<IncomingFrame>(text).ok()?;
+            if let Some(id) = frame.id {
+                Some(ParsedFrame::Response(ResponseFrame {
+                    id,
+                    result: frame.result,
+                    error: frame.error,
+                }))
+            } else if let Some(method) = frame.method {
+                if is_unused_event_method(&method) || (!has_event_subscribers && !trace_on) {
+                    return Some(ParsedFrame::Ignored);
+                }
+                Some(ParsedFrame::Event(CdpEvent {
+                    method,
+                    session_id: frame.session_id,
+                    params: frame.params.unwrap_or(Value::Null),
+                }))
+            } else {
+                Some(ParsedFrame::Ignored)
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -140,6 +312,39 @@ fn is_plain_json_token(s: &str) -> bool {
     s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
 }
 
+/// Stack-only ASCII decimal formatting for CDP command IDs (avoids `core::fmt`).
+#[inline]
+fn push_u64_ascii_bytes(buf: &mut Vec<u8>, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+fn push_u64_ascii_str(out: &mut String, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: `tmp[i..]` contains only ASCII digits `'0'..='9'`.
+    let digits = std::str::from_utf8(&tmp[i..]).unwrap_or("0");
+    out.push_str(digits);
+}
+
 /// Fast-path CDP JSON command framing when `params_json` is already valid JSON
 /// (e.g. pre-serialized `InitScript` params or `{}`). Avoids constructing an
 /// intermediate `serde_json::Value` tree and pre-sizes the output buffer.
@@ -149,12 +354,11 @@ pub(crate) fn format_cdp_command_raw_params(
     params_json: &str,
     session_id: Option<&str>,
 ) -> String {
-    use std::fmt::Write as _;
     if is_plain_json_token(method) && session_id.is_none_or(is_plain_json_token) {
         let cap = 48 + method.len() + params_json.len() + session_id.map_or(0, |s| s.len() + 16);
         let mut out = String::with_capacity(cap);
         out.push_str(r#"{"id":"#);
-        let _ = write!(&mut out, "{id}");
+        push_u64_ascii_str(&mut out, id);
         out.push_str(r#","method":""#);
         out.push_str(method);
         out.push_str(r#"","params":"#);
@@ -170,7 +374,7 @@ pub(crate) fn format_cdp_command_raw_params(
     let cap = 64 + method.len() + params_json.len() + session_id.map_or(0, |s| s.len() + 20);
     let mut out = String::with_capacity(cap);
     out.push_str(r#"{"id":"#);
-    let _ = write!(&mut out, "{id}");
+    push_u64_ascii_str(&mut out, id);
     out.push_str(r#","method":"#);
     out.push_str(&serde_json::to_string(method).unwrap_or_else(|_| r#""""#.to_owned()));
     out.push_str(r#","params":"#);
@@ -192,14 +396,19 @@ pub(crate) fn format_cdp_command_params<P: Serialize + ?Sized>(
     session_id: Option<&str>,
 ) -> Result<String, BrowserError> {
     if is_plain_json_token(method) && session_id.is_none_or(is_plain_json_token) {
-        use std::io::Write as _;
         let mut buf =
-            Vec::with_capacity(96 + method.len() + session_id.map_or(0, |s| s.len() + 16));
-        let _ = write!(&mut buf, r#"{{"id":{id},"method":"{method}","params":"#);
+            Vec::with_capacity(128 + method.len() + session_id.map_or(0, |s| s.len() + 16));
+        buf.extend_from_slice(br#"{"id":"#);
+        push_u64_ascii_bytes(&mut buf, id);
+        buf.extend_from_slice(br#","method":""#);
+        buf.extend_from_slice(method.as_bytes());
+        buf.extend_from_slice(br#"","params":"#);
         serde_json::to_writer(&mut buf, params)
             .map_err(|e| BrowserError::Protocol(e.to_string()))?;
         if let Some(sid) = session_id {
-            let _ = write!(&mut buf, r#","sessionId":"{sid}""#);
+            buf.extend_from_slice(br#","sessionId":""#);
+            buf.extend_from_slice(sid.as_bytes());
+            buf.push(b'"');
         }
         buf.push(b'}');
         return String::from_utf8(buf).map_err(|e| BrowserError::Protocol(e.to_string()));
@@ -212,22 +421,6 @@ pub(crate) fn format_cdp_command_params<P: Serialize + ?Sized>(
     })
     .map_err(|e| BrowserError::Protocol(e.to_string()))
 }
-
-/// Events that are delivered for every response chunk but are not part of any
-/// consumer here. A page with a few hundred subresources emits thousands of
-/// them, and a fixed-capacity broadcast channel silently drops the oldest
-/// events when the reader falls behind — including the navigation's own
-/// `Network.responseReceived`. Dropping them at the transport keeps the events
-/// the network and page monitors actually replay.
-const UNUSED_EVENTS: &[&str] = &[
-    "Network.dataReceived",
-    "Network.requestWillBeSentExtraInfo",
-    "Network.responseReceivedExtraInfo",
-    "Network.webSocketFrameReceived",
-    "Network.webSocketFrameSent",
-    "Network.webSocketFrameError",
-    "Network.eventSourceMessageReceived",
-];
 
 pub(crate) struct Connection {
     writer: Mutex<Writer>,
@@ -274,45 +467,44 @@ impl Connection {
         let weak = Arc::downgrade(&this);
         let closed = Arc::clone(&this.closed);
         tokio::spawn(async move {
+            let trace_on = trace_enabled();
             while let Some(message) = reader.next().await {
                 let Ok(Message::Text(text)) = message else {
-                    continue;
-                };
-                if is_unused_event_text(&text) {
-                    continue;
-                }
-                let Ok(frame) = serde_json::from_str::<IncomingFrame>(&text) else {
                     continue;
                 };
                 let Some(this) = weak.upgrade() else {
                     break;
                 };
-                if let Some(id) = frame.id {
-                    trace(format_args!("recv id={id}"));
-                    if let Some(sender) = this.pending.lock().await.remove(&id) {
-                        let outcome = if let Some(error) = frame.error {
-                            Err(BrowserError::Protocol(error.to_string()))
-                        } else {
-                            Ok(frame.result.unwrap_or_else(|| json!({})))
-                        };
-                        let _ = sender.send(outcome);
+                let has_subscribers = this.events.receiver_count() > 0;
+                let Some(parsed) = parse_incoming_frame(&text, has_subscribers, trace_on) else {
+                    continue;
+                };
+                match parsed {
+                    ParsedFrame::Response(resp) => {
+                        if trace_on {
+                            trace(format_args!("recv id={}", resp.id));
+                        }
+                        if let Some(sender) = this.pending.lock().await.remove(&resp.id) {
+                            let outcome = if let Some(error) = resp.error {
+                                Err(BrowserError::Protocol(error.to_string()))
+                            } else {
+                                Ok(resp.result.unwrap_or_else(|| json!({})))
+                            };
+                            let _ = sender.send(outcome);
+                        }
                     }
-                } else if let Some(method) = frame.method {
-                    if UNUSED_EVENTS.contains(&method.as_str()) {
-                        continue;
+                    ParsedFrame::Event(event) => {
+                        if trace_on
+                            && matches!(
+                                classify_event_domain(&event.method),
+                                EventDomain::Page | EventDomain::Target
+                            )
+                        {
+                            trace(format_args!("event {}", event.method));
+                        }
+                        let _ = this.events.send(event);
                     }
-                    let event = CdpEvent {
-                        method,
-                        session_id: frame.session_id,
-                        params: frame.params.unwrap_or(Value::Null),
-                    };
-                    if trace_enabled()
-                        && (event.method.starts_with("Page.")
-                            || event.method.starts_with("Target."))
-                    {
-                        trace(format_args!("event {}", event.method));
-                    }
-                    let _ = this.events.send(event);
+                    ParsedFrame::Ignored => {}
                 }
             }
             closed.store(true, Ordering::SeqCst);
@@ -520,5 +712,266 @@ mod tests {
         assert!(evt.id.is_none());
         assert_eq!(evt.method.as_deref(), Some("Page.loadEventFired"));
         assert_eq!(evt.session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn frame_head_classifier_routes_compact_pretty_and_reordered_frames() {
+        assert_eq!(
+            classify_frame_head(r#"{"id":123,"result":{"ok":true}}"#),
+            FrameHead::Response
+        );
+        assert_eq!(
+            classify_frame_head(r#"{ "id" : 456, "result": {} }"#),
+            FrameHead::Response
+        );
+        assert_eq!(
+            classify_frame_head(r#"{"method":"Network.dataReceived","params":{"len":1024}}"#),
+            FrameHead::Event("Network.dataReceived")
+        );
+        assert_eq!(
+            classify_frame_head(r#"{"params":{},"method":"Page.frameNavigated"}"#),
+            FrameHead::Event("Page.frameNavigated")
+        );
+        assert_eq!(classify_frame_head("not json"), FrameHead::Unknown);
+    }
+
+    #[test]
+    fn unused_event_filter_drops_noisy_network_events_and_keeps_active_ones() {
+        for noisy in [
+            "Network.dataReceived",
+            "Network.requestWillBeSentExtraInfo",
+            "Network.responseReceivedExtraInfo",
+            "Network.resourceChangedPriority",
+            "Network.requestServedFromCache",
+            "Network.responseReceivedEarlyHints",
+            "Network.policyUpdated",
+            "Network.reportingApiReportAdded",
+            "Network.webSocketCreated",
+        ] {
+            assert!(
+                is_unused_event_method(noisy),
+                "expected {noisy} to be filtered"
+            );
+        }
+        for active in [
+            "Network.requestWillBeSent",
+            "Network.responseReceived",
+            "Network.loadingFinished",
+            "Network.loadingFailed",
+            "Page.frameNavigated",
+            "Page.lifecycleEvent",
+            "Page.loadEventFired",
+            "Target.attachedToTarget",
+            "Fetch.requestPaused",
+        ] {
+            assert!(
+                !is_unused_event_method(active),
+                "expected {active} to be kept"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_incoming_frame_skips_parse_when_unsubscribed_or_unused() {
+        let noisy = r#"{"method":"Network.resourceChangedPriority","params":{"requestId":"1"}}"#;
+        assert!(matches!(
+            parse_incoming_frame(noisy, true, false),
+            Some(ParsedFrame::Ignored)
+        ));
+
+        let active_evt =
+            r#"{"method":"Page.loadEventFired","sessionId":"s1","params":{"timestamp":1.5}}"#;
+        // Without subscribers or tracing, event is dropped with zero JSON DOM parse.
+        assert!(matches!(
+            parse_incoming_frame(active_evt, false, false),
+            Some(ParsedFrame::Ignored)
+        ));
+        // With subscribers, event parses directly into CdpEvent.
+        match parse_incoming_frame(active_evt, true, false) {
+            Some(ParsedFrame::Event(ev)) => {
+                assert_eq!(ev.method, "Page.loadEventFired");
+                assert_eq!(ev.session_id.as_deref(), Some("s1"));
+                assert_eq!(ev.params["timestamp"], 1.5);
+            }
+            _ => panic!("expected ParsedFrame::Event"),
+        }
+
+        // Responses always parse even when there are no event subscribers.
+        match parse_incoming_frame(r#"{"id":99,"result":{"frameId":"f1"}}"#, false, false) {
+            Some(ParsedFrame::Response(resp)) => {
+                assert_eq!(resp.id, 99);
+                assert_eq!(resp.result.unwrap()["frameId"], "f1");
+            }
+            _ => panic!("expected ParsedFrame::Response"),
+        }
+    }
+
+    #[test]
+    fn event_domain_classifier_identifies_high_frequency_domains() {
+        assert_eq!(
+            classify_event_domain("Network.responseReceived"),
+            EventDomain::Network
+        );
+        assert_eq!(
+            classify_event_domain("Page.lifecycleEvent"),
+            EventDomain::Page
+        );
+        assert_eq!(
+            classify_event_domain("Target.attachedToTarget"),
+            EventDomain::Target
+        );
+        assert_eq!(
+            classify_event_domain("Fetch.requestPaused"),
+            EventDomain::Fetch
+        );
+        assert_eq!(
+            classify_event_domain("Runtime.exceptionThrown"),
+            EventDomain::Other
+        );
+    }
+
+    #[test]
+    fn fast_u64_command_formatting_matches_serde_json() {
+        for id in [0u64, 1, 9, 10, 42, 999_999, u64::MAX] {
+            let raw = format_cdp_command_raw_params(id, "Page.enable", "{}", Some("S1"));
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["id"], id);
+            assert_eq!(parsed["method"], "Page.enable");
+            assert_eq!(parsed["sessionId"], "S1");
+            assert_eq!(parsed["params"], json!({}));
+
+            let via_params = format_cdp_command_params(
+                id,
+                "Page.navigate",
+                &json!({"url": "https://a.test"}),
+                Some("S1"),
+            )
+            .unwrap();
+            let parsed2: Value = serde_json::from_str(&via_params).unwrap();
+            assert_eq!(parsed2["id"], id);
+            assert_eq!(parsed2["method"], "Page.navigate");
+            assert_eq!(parsed2["sessionId"], "S1");
+            assert_eq!(parsed2["params"]["url"], "https://a.test");
+        }
+    }
+
+    /// Release micro-benchmark: 100,000 CDP frame parses/dispatches (legacy vs fast path).
+    /// Run with:
+    ///   CARGO_SAFE_JOBS=2 ./scripts/cargo-safe test --release -p rustscrapling-browser --lib bench_cdp_100k_frames -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_cdp_100k_frames() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Realistic 10-frame mix: 50% noisy Network.* events, 20% command responses,
+        // 30% active Network/Page/Target events.
+        const FRAMES: [&str; 10] = [
+            r#"{"method":"Network.dataReceived","sessionId":"S1","params":{"requestId":"r1","timestamp":1.1,"dataLength":4096,"encodedDataLength":2048}}"#,
+            r#"{"method":"Network.responseReceivedExtraInfo","sessionId":"S1","params":{"requestId":"r1","headers":{"content-type":"text/html","cache-control":"max-age=60"}}}"#,
+            r#"{"method":"Network.resourceChangedPriority","sessionId":"S1","params":{"requestId":"r2","newPriority":"High","timestamp":1.2}}"#,
+            r#"{"method":"Network.requestServedFromCache","sessionId":"S1","params":{"requestId":"r3"}}"#,
+            r#"{"method":"Network.requestWillBeSentExtraInfo","sessionId":"S1","params":{"requestId":"r4","associatedCookies":[],"headers":{"accept":"*/*"}}}"#,
+            r#"{"id":42,"result":{"result":{"type":"object","value":{"href":"https://example.test/","state":"complete","title":"Example","len":2400}}}}"#,
+            r#"{"id":43,"result":{"frameId":"F1","loaderId":"L1"}}"#,
+            r#"{"method":"Network.responseReceived","sessionId":"S1","params":{"requestId":"r5","type":"Document","response":{"url":"https://example.test/","status":200}}}"#,
+            r#"{"method":"Page.lifecycleEvent","sessionId":"S1","params":{"frameId":"F1","loaderId":"L1","name":"DOMContentLoaded","timestamp":1.3}}"#,
+            r#"{"method":"Target.attachedToTarget","params":{"sessionId":"S2","targetInfo":{"targetId":"T2","type":"iframe"}}}"#,
+        ];
+
+        const LEGACY_UNUSED: &[&str] = &[
+            "Network.dataReceived",
+            "Network.requestWillBeSentExtraInfo",
+            "Network.responseReceivedExtraInfo",
+            "Network.webSocketFrameReceived",
+            "Network.webSocketFrameSent",
+            "Network.webSocketFrameError",
+            "Network.eventSourceMessageReceived",
+        ];
+
+        let legacy_unused_check = |text: &str| -> bool {
+            let trimmed = text.trim_start();
+            if let Some(after_brace) = trimmed.strip_prefix('{') {
+                if after_brace.trim_start().starts_with(r#""id""#) {
+                    return false;
+                }
+            }
+            let Some(pos) = trimmed.find(r#""method""#) else {
+                return false;
+            };
+            let rest = trimmed[pos + r#""method""#.len()..].trim_start();
+            let Some(rest) = rest.strip_prefix(':') else {
+                return false;
+            };
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix('"') else {
+                return false;
+            };
+            let Some(end) = rest.find('"') else {
+                return false;
+            };
+            LEGACY_UNUSED.contains(&&rest[..end])
+        };
+
+        let iters = 100_000usize;
+        // BEFORE: legacy linear filter + monolithic IncomingFrame parse on all non-filtered frames.
+        let t0 = Instant::now();
+        let mut legacy_hits = 0usize;
+        for i in 0..iters {
+            let text = black_box(FRAMES[i % FRAMES.len()]);
+            if legacy_unused_check(text) {
+                continue;
+            }
+            if let Ok(frame) = serde_json::from_str::<IncomingFrame>(text) {
+                if frame.id.is_some() {
+                    legacy_hits += 1;
+                } else if let Some(m) = frame.method {
+                    if !LEGACY_UNUSED.contains(&m.as_str()) {
+                        legacy_hits += 1;
+                    }
+                }
+            }
+        }
+        let before_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // AFTER (active subscribers): zero-alloc head classifier + compiled match + specialized parse.
+        let t1 = Instant::now();
+        let mut after_hits = 0usize;
+        for i in 0..iters {
+            let text = black_box(FRAMES[i % FRAMES.len()]);
+            if let Some(parsed) = parse_incoming_frame(text, true, false) {
+                match parsed {
+                    ParsedFrame::Response(_) | ParsedFrame::Event(_) => after_hits += 1,
+                    ParsedFrame::Ignored => {}
+                }
+            }
+        }
+        let after_sub_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // AFTER (unsubscribed fast path): skips event JSON parse entirely.
+        let t2 = Instant::now();
+        let mut after_unsub_hits = 0usize;
+        for i in 0..iters {
+            let text = black_box(FRAMES[i % FRAMES.len()]);
+            if let Some(ParsedFrame::Response(_)) = parse_incoming_frame(text, false, false) {
+                after_unsub_hits += 1;
+            }
+        }
+        let after_unsub_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        println!("=== bench_cdp_100k_frames (100,000 frames, release) ===");
+        println!(
+            "BEFORE (legacy filter + IncomingFrame): {before_ms:.3} ms (dispatched={legacy_hits})"
+        );
+        println!(
+            "AFTER  (fast path, subscribed):         {after_sub_ms:.3} ms ({:.2}x speedup, dispatched={after_hits})",
+            before_ms / after_sub_ms
+        );
+        println!(
+            "AFTER  (fast path, unsubscribed):       {after_unsub_ms:.3} ms ({:.2}x speedup, dispatched={after_unsub_hits})",
+            before_ms / after_unsub_ms
+        );
+        assert_eq!(after_hits, 50_000);
+        assert_eq!(after_unsub_hits, 20_000);
     }
 }

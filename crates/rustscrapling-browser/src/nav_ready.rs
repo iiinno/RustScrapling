@@ -101,11 +101,21 @@ pub(crate) const SUBSTANTIAL_LOADING_CEILING_PROBES: u32 = 12;
 /// allow fast-exit readiness once content stabilizes (avoids waiting extra
 /// probe cycles on rich server-rendered or hydrated pages while keeping thin
 /// SPA shells on the full stability streak).
-pub const RICH_STABLE_FAST_EXIT_TEXT_MIN: u64 = 2_400;
+pub const RICH_STABLE_FAST_EXIT_TEXT_MIN: u64 = 1_200;
 
 /// Consecutive stable probes required on a direct Chrome session when
 /// `text_len >= RICH_STABLE_FAST_EXIT_TEXT_MIN` and no requests are in flight.
 pub const RICH_STABLE_FAST_EXIT_PROBES: u32 = 2;
+
+/// First post-commit readiness probe grace for direct Chrome sessions (vs 750 ms
+/// on Obscura/External), letting clean rich pages exit in <1.5 s even when slow
+/// third-party subresources delay `Page.loadEventFired`.
+pub const CHROME_READY_LOAD_GRACE: Duration = Duration::from_millis(350);
+
+/// Post-commit readiness poll cadence for direct Chrome sessions (vs 400 ms on
+/// Obscura/External), cutting stability confirmation from ~1.2 s to ~200 ms on
+/// rich idle pages.
+pub const CHROME_READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Returns the layout-free readiness probe JavaScript expression.
 pub const fn probe_expression() -> &'static str {
@@ -213,7 +223,7 @@ pub fn parse_nav_probe(value: &Value) -> Option<NavProbe> {
     if value.get("exceptionDetails").is_some() {
         return None;
     }
-    let obj = value.pointer("/result/value")?.as_object()?;
+    let obj = value.get("result")?.get("value")?.as_object()?;
     let href = obj.get("href")?.as_str()?.to_owned();
     let ready_state = obj.get("state")?.as_str()?.to_owned();
     let title = obj
@@ -232,40 +242,120 @@ pub fn parse_nav_probe(value: &Value) -> Option<NavProbe> {
 }
 
 #[inline]
+fn starts_with_ascii_ci(slice: &[u8], needle_lower: &[u8]) -> bool {
+    slice.len() >= needle_lower.len()
+        && slice[..needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+}
+
+#[inline]
 fn is_challenge_probe(href: &str, title: &str) -> bool {
-    use crate::network::contains_ascii_ignore_case;
-    const HREF_MARKERS: [&[u8]; 5] = [
-        b"js_challenge=",
-        b"/cdn-cgi/challenge-platform/",
-        b"/cdn-cgi/l/chk_jschl",
-        b"captcha-delivery.com",
-        b"/_incapsula_resource",
-    ];
-    let href_bytes = href.as_bytes();
-    if HREF_MARKERS
-        .iter()
-        .any(|marker| contains_ascii_ignore_case(href_bytes, marker))
-    {
-        return true;
+    // Single-pass ASCII-case-insensitive href marker scan (min marker len = 13).
+    let hb = href.as_bytes();
+    if hb.len() >= 13 {
+        let limit = hb.len() - 13;
+        let mut i = 0;
+        while i <= limit {
+            let b = hb[i];
+            match b {
+                b'/' => {
+                    let next = hb[i + 1];
+                    if (next == b'c' || next == b'C')
+                        && (starts_with_ascii_ci(&hb[i..], b"/cdn-cgi/challenge-platform/")
+                            || starts_with_ascii_ci(&hb[i..], b"/cdn-cgi/l/chk_jschl"))
+                    {
+                        return true;
+                    }
+                    if next == b'_' && starts_with_ascii_ci(&hb[i..], b"/_incapsula_resource") {
+                        return true;
+                    }
+                }
+                b'j' | b'J' => {
+                    if (hb[i + 1] == b's' || hb[i + 1] == b'S')
+                        && starts_with_ascii_ci(&hb[i..], b"js_challenge=")
+                    {
+                        return true;
+                    }
+                }
+                b'c' | b'C'
+                    if (hb[i + 1] == b'a' || hb[i + 1] == b'A')
+                        && starts_with_ascii_ci(&hb[i..], b"captcha-delivery.com") =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
     }
-    if title.is_empty() {
+
+    // Single-pass ASCII-case-insensitive title marker scan (min marker len = 10).
+    let tb = title.as_bytes();
+    if tb.len() < 10 {
         return false;
     }
-    const TITLE_MARKERS: [&[u8]; 9] = [
-        b"just a moment",
-        b"attention required",
-        b"checking your browser",
-        b"verify you are human",
-        b"human verification",
-        b"pardon our interruption",
-        b"ddos-guard",
-        b"one more step",
-        b"access to this page has been denied",
-    ];
-    let title_bytes = title.as_bytes();
-    TITLE_MARKERS
-        .iter()
-        .any(|marker| contains_ascii_ignore_case(title_bytes, marker))
+    let limit = tb.len() - 10;
+    let mut i = 0;
+    while i <= limit {
+        match tb[i] | 0x20 {
+            b'j' => {
+                if (tb[i + 1] | 0x20) == b'u' && starts_with_ascii_ci(&tb[i..], b"just a moment") {
+                    return true;
+                }
+            }
+            b'a' => {
+                let n = tb[i + 1] | 0x20;
+                if n == b't' && starts_with_ascii_ci(&tb[i..], b"attention required") {
+                    return true;
+                }
+                if n == b'c'
+                    && starts_with_ascii_ci(&tb[i..], b"access to this page has been denied")
+                {
+                    return true;
+                }
+            }
+            b'c' => {
+                if (tb[i + 1] | 0x20) == b'h'
+                    && starts_with_ascii_ci(&tb[i..], b"checking your browser")
+                {
+                    return true;
+                }
+            }
+            b'v' => {
+                if (tb[i + 1] | 0x20) == b'e'
+                    && starts_with_ascii_ci(&tb[i..], b"verify you are human")
+                {
+                    return true;
+                }
+            }
+            b'h' => {
+                if (tb[i + 1] | 0x20) == b'u'
+                    && starts_with_ascii_ci(&tb[i..], b"human verification")
+                {
+                    return true;
+                }
+            }
+            b'p' => {
+                if (tb[i + 1] | 0x20) == b'a'
+                    && starts_with_ascii_ci(&tb[i..], b"pardon our interruption")
+                {
+                    return true;
+                }
+            }
+            b'd' => {
+                if (tb[i + 1] | 0x20) == b'd' && starts_with_ascii_ci(&tb[i..], b"ddos-guard") {
+                    return true;
+                }
+            }
+            b'o' if (tb[i + 1] | 0x20) == b'n'
+                && starts_with_ascii_ci(&tb[i..], b"one more step") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,16 +676,16 @@ fn handle_session_event(
         return false;
     }
     *consecutive_probe_timeouts = 0;
-    if ev.method == "Page.frameNavigated" && ev.params.pointer("/frame/parentId").is_none() {
-        let frame_url = ev
-            .params
-            .pointer("/frame/url")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !frame_url.is_empty() && !frame_url.eq_ignore_ascii_case("about:blank") {
-            let sooner = tokio::time::Instant::now() + commit_probe_grace;
-            if sooner < *next_probe {
-                *next_probe = sooner;
+    if ev.method == "Page.frameNavigated" {
+        if let Some(frame) = ev.params.get("frame") {
+            if frame.get("parentId").is_none() {
+                let frame_url = frame.get("url").and_then(Value::as_str).unwrap_or_default();
+                if !frame_url.is_empty() && !frame_url.eq_ignore_ascii_case("about:blank") {
+                    let sooner = tokio::time::Instant::now() + commit_probe_grace;
+                    if sooner < *next_probe {
+                        *next_probe = sooner;
+                    }
+                }
             }
         }
     }
@@ -1648,5 +1738,153 @@ mod tests {
             }
         }
         assert_eq!(triggered_at, Some(SUBSTANTIAL_LOADING_CEILING_PROBES));
+    }
+
+    #[test]
+    fn chrome_fast_exit_exits_rich_idle_pages_and_blocks_challenges_and_inflight_spas() {
+        let mut tracker = NavReadinessTracker::default();
+        let rich_loading = NavProbe {
+            href: "https://docs.rs/tokio/latest/tokio/".into(),
+            ready_state: "loading".into(),
+            title: "tokio - Rust".into(),
+            text_len: RICH_STABLE_FAST_EXIT_TEXT_MIN,
+        };
+        assert_eq!(
+            tracker.observe_chrome_fast_exit(
+                &rich_loading,
+                "https://docs.rs/tokio/latest/tokio/",
+                None,
+                false,
+            ),
+            PostCommitReadiness::NotReady
+        );
+        assert_eq!(
+            tracker.observe_chrome_fast_exit(
+                &rich_loading,
+                "https://docs.rs/tokio/latest/tokio/",
+                None,
+                false,
+            ),
+            PostCommitReadiness::StableLoading
+        );
+
+        // Mixed-case WAF title/href markers are still rejected by single-pass matcher.
+        let mut waf_tracker = NavReadinessTracker::default();
+        let mixed_waf = NavProbe {
+            href: "https://site.test/CDN-CGI/Challenge-Platform/h/g".into(),
+            ready_state: "complete".into(),
+            title: "Clean Title".into(),
+            text_len: 5_000,
+        };
+        assert_eq!(
+            waf_tracker.observe_chrome_fast_exit(&mixed_waf, "https://site.test/", None, false),
+            PostCommitReadiness::NotReady
+        );
+        let mixed_title = NavProbe {
+            href: "https://site.test/".into(),
+            ready_state: "complete".into(),
+            title: "VERIFY YOU ARE HUMAN please".into(),
+            text_len: 5_000,
+        };
+        assert_eq!(
+            waf_tracker.observe_chrome_fast_exit(&mixed_title, "https://site.test/", None, false),
+            PostCommitReadiness::NotReady
+        );
+    }
+
+    /// Release micro-benchmark: 100,000 readiness evaluations (`observe_chrome_fast_exit`
+    /// and `evaluate_content_readiness`).
+    ///
+    /// Run with:
+    /// `CARGO_SAFE_JOBS=2 ./scripts/cargo-safe test --release -p rustscrapling-browser --lib bench_readiness_100k -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_readiness_100k() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let probes = [
+            NavProbe {
+                href: "https://www.reddit.com/r/rust/?js_challenge=1".into(),
+                ready_state: "loading".into(),
+                title: "Just a moment...".into(),
+                text_len: 600,
+            },
+            NavProbe {
+                href: "https://www.reddit.com/r/rust/".into(),
+                ready_state: "loading".into(),
+                title: "r/rust".into(),
+                text_len: 1350,
+            },
+            NavProbe {
+                href: "https://www.reddit.com/r/rust/".into(),
+                ready_state: "loading".into(),
+                title: "r/rust".into(),
+                text_len: 1360,
+            },
+            NavProbe {
+                href: "https://www.reddit.com/r/rust/".into(),
+                ready_state: "interactive".into(),
+                title: "r/rust".into(),
+                text_len: 1800,
+            },
+            NavProbe {
+                href: "https://www.reddit.com/r/rust/".into(),
+                ready_state: "complete".into(),
+                title: "r/rust".into(),
+                text_len: 2200,
+            },
+        ];
+
+        let target = "https://www.reddit.com/r/rust/";
+        let prior = Some("https://www.reddit.com/r/programming/");
+        let iters = 100_000usize;
+
+        let t0 = Instant::now();
+        let mut ready = 0usize;
+        for _ in 0..iters {
+            let mut tracker = NavReadinessTracker::default();
+            for p in &probes {
+                if tracker.observe_chrome_fast_exit(black_box(p), target, prior, false)
+                    != PostCommitReadiness::NotReady
+                {
+                    ready += 1;
+                }
+            }
+        }
+        let nav_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let mut exits = 0usize;
+        for i in 0..iters {
+            let snap = PageActivity {
+                text: Some(if i % 3 == 0 { 500 } else { 40 }),
+                nodes: Some(42),
+            };
+            let v = evaluate_content_readiness(
+                black_box(crate::BrowserBackend::Chrome),
+                Duration::from_millis(950),
+                black_box(snap),
+                Some(42),
+                false,
+                Duration::from_millis(900),
+            );
+            if v.should_exit() {
+                exits += 1;
+            }
+        }
+        let cw_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        println!("=== bench_readiness_100k (release) ===");
+        println!(
+            "observe_chrome_fast_exit (100,000 seqs = 500,000 probes): {nav_ms:.3} ms ({:.1} ns/probe, ready={ready})",
+            nav_ms * 1e6 / (iters * probes.len()) as f64
+        );
+        println!(
+            "evaluate_content_readiness (100,000 evals):               {cw_ms:.3} ms ({:.1} ns/eval, exits={exits})",
+            cw_ms * 1e6 / iters as f64
+        );
+        assert_eq!(ready, 300_000);
+        assert_eq!(exits, 100_000);
     }
 }
