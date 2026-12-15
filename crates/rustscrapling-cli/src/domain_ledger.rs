@@ -444,6 +444,10 @@ pub struct GraduationConfig {
     pub max_reprobe_cooldown_secs: u64,
     /// Half-life in seconds for decaying consecutive failure penalties (`600` default = 10 min).
     pub failure_decay_half_life_secs: u64,
+    /// Explicit opt-in gate for automatic `ObscuraFallback` demotion and
+    /// fallback selection (`false` by default in Phase A Obscura deprecation;
+    /// enabled via `RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK=1`).
+    pub allow_obscura_fallback: bool,
 }
 
 impl Default for GraduationConfig {
@@ -461,11 +465,21 @@ impl Default for GraduationConfig {
             base_reprobe_cooldown_secs: 300,
             max_reprobe_cooldown_secs: 3_600,
             failure_decay_half_life_secs: 600,
+            allow_obscura_fallback: false,
         }
     }
 }
 
 impl GraduationConfig {
+    /// Return a copy of this configuration with automatic Obscura fallback
+    /// explicitly enabled or disabled.
+    #[allow(dead_code)]
+    #[inline]
+    pub const fn with_obscura_fallback(mut self, allow: bool) -> Self {
+        self.allow_obscura_fallback = allow;
+        self
+    }
+
     /// Compute the time-decayed re-probe cooldown for a given demotion count.
     #[inline]
     pub fn reprobe_cooldown_secs(&self, demotion_count: u32) -> u64 {
@@ -559,28 +573,44 @@ impl DomainBanditState {
             };
 
             if should_demote_to_obscura {
-                let prev_count = match self.stage {
-                    GraduationStage::ObscuraFallback { demotion_count, .. }
-                    | GraduationStage::ReprobingNative { demotion_count, .. } => demotion_count,
-                    _ => 0,
-                };
-                self.stage = GraduationStage::ObscuraFallback {
-                    demoted_at_secs: obs.timestamp_secs,
-                    demotion_count: prev_count.saturating_add(1),
-                };
                 let obscura = self.arms[FetchBackend::Obscura.index()];
+                if cfg.allow_obscura_fallback {
+                    let prev_count = match self.stage {
+                        GraduationStage::ObscuraFallback { demotion_count, .. }
+                        | GraduationStage::ReprobingNative { demotion_count, .. } => demotion_count,
+                        _ => 0,
+                    };
+                    self.stage = GraduationStage::ObscuraFallback {
+                        demoted_at_secs: obs.timestamp_secs,
+                        demotion_count: prev_count.saturating_add(1),
+                    };
+                    return GraduationDecision {
+                        stage: self.stage,
+                        recommended_backend: FetchBackend::Obscura,
+                        promoted_over_obscura: false,
+                        demoted_to_obscura: true,
+                        reprobe_due: false,
+                        effective_yield: arm.blended_yield(),
+                        ewma_latency_ms: arm.ewma_latency_ms,
+                        obscura_yield: (obscura.observations > 0).then(|| obscura.blended_yield()),
+                        obscura_latency_ms: (obscura.observations > 0)
+                            .then_some(obscura.ewma_latency_ms),
+                        reason: "demoted_on_consecutive_regression",
+                    };
+                }
+                self.stage = GraduationStage::Exploring;
                 return GraduationDecision {
                     stage: self.stage,
-                    recommended_backend: FetchBackend::Obscura,
+                    recommended_backend: FetchBackend::NativeChrome,
                     promoted_over_obscura: false,
-                    demoted_to_obscura: true,
+                    demoted_to_obscura: false,
                     reprobe_due: false,
                     effective_yield: arm.blended_yield(),
                     ewma_latency_ms: arm.ewma_latency_ms,
                     obscura_yield: (obscura.observations > 0).then(|| obscura.blended_yield()),
                     obscura_latency_ms: (obscura.observations > 0)
                         .then_some(obscura.ewma_latency_ms),
-                    reason: "demoted_on_consecutive_regression",
+                    reason: "native_regression_obscura_fallback_disabled",
                 };
             }
         }
@@ -630,25 +660,42 @@ impl DomainBanditState {
                         reason: "reprobe_success_confirming",
                     };
                 } else if obs.outcome.is_content_regression() {
-                    // Single content regression during re-probe immediately returns to Obscura
-                    // with increased backoff.
-                    self.stage = GraduationStage::ObscuraFallback {
-                        demoted_at_secs: obs.timestamp_secs,
-                        demotion_count: demotion_count.saturating_add(1),
-                    };
                     let obscura = self.arms[FetchBackend::Obscura.index()];
+                    if cfg.allow_obscura_fallback {
+                        // Single content regression during re-probe immediately returns to Obscura
+                        // with increased backoff.
+                        self.stage = GraduationStage::ObscuraFallback {
+                            demoted_at_secs: obs.timestamp_secs,
+                            demotion_count: demotion_count.saturating_add(1),
+                        };
+                        return GraduationDecision {
+                            stage: self.stage,
+                            recommended_backend: FetchBackend::Obscura,
+                            promoted_over_obscura: false,
+                            demoted_to_obscura: true,
+                            reprobe_due: false,
+                            effective_yield: arm.blended_yield(),
+                            ewma_latency_ms: arm.ewma_latency_ms,
+                            obscura_yield: (obscura.observations > 0)
+                                .then(|| obscura.blended_yield()),
+                            obscura_latency_ms: (obscura.observations > 0)
+                                .then_some(obscura.ewma_latency_ms),
+                            reason: "reprobe_regressed_back_to_obscura",
+                        };
+                    }
+                    self.stage = GraduationStage::Exploring;
                     return GraduationDecision {
                         stage: self.stage,
-                        recommended_backend: FetchBackend::Obscura,
+                        recommended_backend: FetchBackend::NativeChrome,
                         promoted_over_obscura: false,
-                        demoted_to_obscura: true,
+                        demoted_to_obscura: false,
                         reprobe_due: false,
                         effective_yield: arm.blended_yield(),
                         ewma_latency_ms: arm.ewma_latency_ms,
                         obscura_yield: (obscura.observations > 0).then(|| obscura.blended_yield()),
                         obscura_latency_ms: (obscura.observations > 0)
                             .then_some(obscura.ewma_latency_ms),
-                        reason: "reprobe_regressed_back_to_obscura",
+                        reason: "reprobe_regressed_obscura_fallback_disabled",
                     };
                 }
             }
@@ -751,46 +798,49 @@ pub fn evaluate_obscura_graduation(
     let obscura_yield = (obscura.observations > 0).then(|| obscura.blended_yield());
     let obscura_latency_ms = (obscura.observations > 0).then_some(obscura.ewma_latency_ms);
 
-    // 1. Check active Obscura fallback cooldown / time-decayed re-probe window.
-    if let GraduationStage::ObscuraFallback {
-        demoted_at_secs,
-        demotion_count,
-    } = state.stage
-    {
-        let cooldown = cfg.reprobe_cooldown_secs(demotion_count);
-        let anchor = demoted_at_secs.max(state.last_reprobe_secs);
-        let elapsed = now_secs.saturating_sub(anchor);
-        if elapsed >= cooldown {
-            let candidate = best_reprobe_native_candidate(state, now_secs, cfg);
-            let cand_arm = state.arms[candidate.index()];
+    // 1. Check active Obscura fallback cooldown / time-decayed re-probe window
+    //    (only honored when automatic Obscura fallback is explicitly opted in).
+    if cfg.allow_obscura_fallback {
+        if let GraduationStage::ObscuraFallback {
+            demoted_at_secs,
+            demotion_count,
+        } = state.stage
+        {
+            let cooldown = cfg.reprobe_cooldown_secs(demotion_count);
+            let anchor = demoted_at_secs.max(state.last_reprobe_secs);
+            let elapsed = now_secs.saturating_sub(anchor);
+            if elapsed >= cooldown {
+                let candidate = best_reprobe_native_candidate(state, now_secs, cfg);
+                let cand_arm = state.arms[candidate.index()];
+                return GraduationDecision {
+                    stage: GraduationStage::ReprobingNative {
+                        candidate,
+                        demotion_count,
+                    },
+                    recommended_backend: candidate,
+                    promoted_over_obscura: false,
+                    demoted_to_obscura: false,
+                    reprobe_due: true,
+                    effective_yield: cand_arm.blended_yield(),
+                    ewma_latency_ms: cand_arm.ewma_latency_ms,
+                    obscura_yield,
+                    obscura_latency_ms,
+                    reason: "time_decayed_reprobe_window_open",
+                };
+            }
             return GraduationDecision {
-                stage: GraduationStage::ReprobingNative {
-                    candidate,
-                    demotion_count,
-                },
-                recommended_backend: candidate,
+                stage: state.stage,
+                recommended_backend: FetchBackend::Obscura,
                 promoted_over_obscura: false,
-                demoted_to_obscura: false,
-                reprobe_due: true,
-                effective_yield: cand_arm.blended_yield(),
-                ewma_latency_ms: cand_arm.ewma_latency_ms,
+                demoted_to_obscura: true,
+                reprobe_due: false,
+                effective_yield: obscura_yield.unwrap_or(0.0),
+                ewma_latency_ms: obscura_latency_ms.unwrap_or(0.0),
                 obscura_yield,
                 obscura_latency_ms,
-                reason: "time_decayed_reprobe_window_open",
+                reason: "obscura_cooldown_active",
             };
         }
-        return GraduationDecision {
-            stage: state.stage,
-            recommended_backend: FetchBackend::Obscura,
-            promoted_over_obscura: false,
-            demoted_to_obscura: true,
-            reprobe_due: false,
-            effective_yield: obscura_yield.unwrap_or(0.0),
-            ewma_latency_ms: obscura_latency_ms.unwrap_or(0.0),
-            obscura_yield,
-            obscura_latency_ms,
-            reason: "obscura_cooldown_active",
-        };
     }
 
     // 2. If currently re-probing and not yet confirmed, keep probing candidate.
@@ -919,17 +969,33 @@ pub fn evaluate_obscura_graduation(
         }
     }
 
-    GraduationDecision {
-        stage: GraduationStage::Exploring,
-        recommended_backend: FetchBackend::Obscura,
-        promoted_over_obscura: false,
-        demoted_to_obscura: false,
-        reprobe_due: false,
-        effective_yield: obscura_yield.unwrap_or(0.0),
-        ewma_latency_ms: obscura_latency_ms.unwrap_or(0.0),
-        obscura_yield,
-        obscura_latency_ms,
-        reason: "native_tiers_failing_obscura_ready",
+    if cfg.allow_obscura_fallback {
+        GraduationDecision {
+            stage: GraduationStage::Exploring,
+            recommended_backend: FetchBackend::Obscura,
+            promoted_over_obscura: false,
+            demoted_to_obscura: false,
+            reprobe_due: false,
+            effective_yield: obscura_yield.unwrap_or(0.0),
+            ewma_latency_ms: obscura_latency_ms.unwrap_or(0.0),
+            obscura_yield,
+            obscura_latency_ms,
+            reason: "native_tiers_failing_obscura_ready",
+        }
+    } else {
+        let chrome = state.arms[FetchBackend::NativeChrome.index()];
+        GraduationDecision {
+            stage: GraduationStage::Exploring,
+            recommended_backend: FetchBackend::NativeChrome,
+            promoted_over_obscura: false,
+            demoted_to_obscura: false,
+            reprobe_due: false,
+            effective_yield: chrome.blended_yield(),
+            ewma_latency_ms: chrome.ewma_latency_ms,
+            obscura_yield,
+            obscura_latency_ms,
+            reason: "native_tiers_failing_chrome_default",
+        }
     }
 }
 
@@ -962,17 +1028,53 @@ const fn cold_start_graduation_decision() -> GraduationDecision {
     }
 }
 
+/// Filter candidate backends according to `cfg.allow_obscura_fallback` with
+/// zero heap allocations.
+///
+/// When `cfg.allow_obscura_fallback` is `false`, `FetchBackend::Obscura` is
+/// excluded from automatic selection/fallback unless the caller explicitly
+/// pinned Obscura as the sole candidate (e.g. `--obscura-path`).
+#[inline]
+fn effective_candidates(
+    available: &[FetchBackend],
+    cfg: &GraduationConfig,
+) -> ([FetchBackend; FetchBackend::COUNT], usize) {
+    let mut buf = [FetchBackend::Http; FetchBackend::COUNT];
+    let mut len = 0usize;
+    let source = if available.is_empty() {
+        if cfg.allow_obscura_fallback {
+            &FetchBackend::ALL[..]
+        } else {
+            &FetchBackend::NATIVE_TIERS[..]
+        }
+    } else {
+        available
+    };
+    let has_native = source.iter().any(|b| b.is_native());
+    for &b in source {
+        if !cfg.allow_obscura_fallback && b == FetchBackend::Obscura && has_native {
+            continue;
+        }
+        if len < FetchBackend::COUNT && !buf[..len].contains(&b) {
+            buf[len] = b;
+            len += 1;
+        }
+    }
+    if len == 0 {
+        buf[0] = FetchBackend::NativeChrome;
+        len = 1;
+    }
+    (buf, len)
+}
+
 /// Zero-allocation cold-start backend selection for unseen domains.
 #[inline]
 fn cold_start_backend_selection(
     available: &[FetchBackend],
     cfg: &GraduationConfig,
 ) -> BackendSelection {
-    let candidates = if available.is_empty() {
-        &FetchBackend::ALL[..]
-    } else {
-        available
-    };
+    let (cand_buf, cand_len) = effective_candidates(available, cfg);
+    let candidates = &cand_buf[..cand_len];
     let ucb_scores = cold_start_ucb_scores(cfg);
     // Cold-start priors are strictly ordered Http > Tier15Ssr > NativeChrome > Obscura,
     // so the candidate with the smallest `index()` is always the UCB winner.
@@ -1078,11 +1180,8 @@ pub fn choose_optimal_backend(
     now_secs: u64,
     cfg: &GraduationConfig,
 ) -> BackendSelection {
-    let candidates = if available.is_empty() {
-        &FetchBackend::ALL[..]
-    } else {
-        available
-    };
+    let (cand_buf, cand_len) = effective_candidates(available, cfg);
+    let candidates = &cand_buf[..cand_len];
 
     let graduation = evaluate_obscura_graduation(state, now_secs, cfg);
     let ucb_scores = compute_ucb_scores(state, now_secs, cfg);
@@ -1374,7 +1473,11 @@ static GLOBAL_DOMAIN_LEDGER: OnceLock<RwLock<DomainLedger>> = OnceLock::new();
 
 #[inline]
 pub(crate) fn global_ledger() -> &'static RwLock<DomainLedger> {
-    GLOBAL_DOMAIN_LEDGER.get_or_init(|| RwLock::new(DomainLedger::default()))
+    GLOBAL_DOMAIN_LEDGER.get_or_init(|| {
+        let cfg = GraduationConfig::default()
+            .with_obscura_fallback(rustscrapling_browser::obscura_fallback_allowed());
+        RwLock::new(DomainLedger::new(cfg))
+    })
 }
 
 #[inline]
@@ -1402,8 +1505,21 @@ mod tests {
         assert_eq!(sel.graduation.stage, GraduationStage::Exploring);
         assert!(!sel.is_reprobe);
         let chain: Vec<FetchBackend> = sel.fallbacks().collect();
+        // Default config excludes Obscura from automatic fallback chain.
         assert_eq!(
             chain,
+            vec![FetchBackend::Tier15Ssr, FetchBackend::NativeChrome]
+        );
+        // Explicit opt-in restores Obscura at the tail of the fallback chain.
+        let opt_in = DomainLedger::new(GraduationConfig::default().with_obscura_fallback(true));
+        let sel_opt_in = opt_in.choose_optimal_backend(
+            "https://docs.rust-lang.org/std/",
+            &FetchBackend::ALL,
+            1_700_000_000,
+        );
+        let chain_opt_in: Vec<FetchBackend> = sel_opt_in.fallbacks().collect();
+        assert_eq!(
+            chain_opt_in,
             vec![
                 FetchBackend::Tier15Ssr,
                 FetchBackend::NativeChrome,
@@ -1568,7 +1684,7 @@ mod tests {
 
     #[test]
     fn consecutive_bot_wall_demotes_immediately_and_recovers_via_time_decayed_reprobe() {
-        let mut ledger = DomainLedger::default();
+        let mut ledger = DomainLedger::new(GraduationConfig::default().with_obscura_fallback(true));
         let domain = "protected.example.com";
         let t0 = 1_700_000_000u64;
 
@@ -1682,7 +1798,7 @@ mod tests {
 
     #[test]
     fn failed_reprobe_returns_to_obscura_with_exponential_backoff() {
-        let mut ledger = DomainLedger::default();
+        let mut ledger = DomainLedger::new(GraduationConfig::default().with_obscura_fallback(true));
         let domain = "waf.example.com";
         let t0 = 1_700_000_000u64;
 
@@ -2002,5 +2118,84 @@ mod tests {
             ledger.evaluate_obscura_graduation("unseen.example.net", t0),
             evaluate_obscura_graduation(&empty, t0, &ledger.config)
         );
+    }
+
+    #[test]
+    fn l6_02_default_ledger_never_auto_demotes_or_selects_obscura() {
+        let mut ledger = DomainLedger::default();
+        assert!(!ledger.config.allow_obscura_fallback);
+        let domain = "protected-default.example.com";
+        let t0 = 1_700_000_000u64;
+
+        // Graduate NativeChrome first.
+        for i in 0..4 {
+            ledger.record_observation(
+                domain,
+                BackendObservation {
+                    backend: FetchBackend::NativeChrome,
+                    outcome: OutcomeKind::EffectiveSuccess,
+                    latency_ms: 400,
+                    meaningful_chars: 5_000,
+                    timestamp_secs: t0 + i,
+                },
+            );
+        }
+
+        // Consecutive bot-wall regressions on NativeChrome must NOT demote to ObscuraFallback.
+        let mut last = None;
+        for i in 0..3 {
+            last = Some(ledger.record_observation(
+                domain,
+                BackendObservation {
+                    backend: FetchBackend::NativeChrome,
+                    outcome: OutcomeKind::BotWallOrSoft404,
+                    latency_ms: 350,
+                    meaningful_chars: 0,
+                    timestamp_secs: t0 + 10 + i,
+                },
+            ));
+        }
+        let dec = last.unwrap();
+        assert!(!dec.demoted_to_obscura);
+        assert_ne!(dec.recommended_backend, FetchBackend::Obscura);
+        assert!(!matches!(
+            dec.stage,
+            GraduationStage::ObscuraFallback { .. }
+        ));
+
+        // Even with FetchBackend::ALL passed, Obscura is never selected as primary or fallback.
+        let sel = ledger.choose_optimal_backend(domain, &FetchBackend::ALL, t0 + 20);
+        assert_ne!(sel.primary, FetchBackend::Obscura);
+        assert!(!sel.fallbacks().any(|b| b == FetchBackend::Obscura));
+
+        // Legacy persisted JSON with `obscura_fallback` stage also never routes to Obscura by default.
+        let legacy_json = serde_json::json!({
+            "legacy.example.com": {
+                "stage": {
+                    "kind": "obscura_fallback",
+                    "demoted_at_secs": t0,
+                    "demotion_count": 1
+                },
+                "total_observations": 2,
+                "arms": {}
+            }
+        });
+        let restored = DomainLedger::from_json(&legacy_json);
+        let legacy_sel =
+            restored.choose_optimal_backend("legacy.example.com", &FetchBackend::ALL, t0 + 10);
+        assert_ne!(legacy_sel.primary, FetchBackend::Obscura);
+        assert!(!legacy_sel.fallbacks().any(|b| b == FetchBackend::Obscura));
+    }
+
+    #[test]
+    fn l6_02_explicit_obscura_pin_still_works_when_fallback_disabled() {
+        let ledger = DomainLedger::default();
+        let sel = ledger.choose_optimal_backend(
+            "pinned.example.com",
+            &[FetchBackend::Obscura],
+            1_700_000_000,
+        );
+        assert_eq!(sel.primary, FetchBackend::Obscura);
+        assert_eq!(sel.fallbacks().count(), 0);
     }
 }

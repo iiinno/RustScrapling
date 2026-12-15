@@ -6,6 +6,8 @@
 //! explicit [`BrowserBackend`] / [`BackendCapabilities`] descriptor so direct
 //! Chrome CDP sessions take the fast path without paying Obscura penalties.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::content_wait::{ACTIVE_EXTENSION_GRACE, MAX_ACTIVE_CONTENT_WAIT_MS};
@@ -232,6 +234,75 @@ impl BackendCapabilities {
     }
 }
 
+/// Environment variable that explicitly opts in to automatic Obscura fallback
+/// (`1`, `true`, `yes`, or `on`, case-insensitive). Defaults to `false` now
+/// that Native Chrome has graduated over Obscura (`GRADUATED_OVER_OBSCURA`).
+pub const OBSCURA_ALLOW_FALLBACK_ENV: &str = "RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK";
+
+/// Structured event token emitted to stderr once per process when Obscura is
+/// explicitly invoked.
+pub const OBSCURA_DEPRECATION_EVENT: &str = "obscura_backend_deprecated";
+
+static OBSCURA_DEPRECATION_EMITTED: AtomicBool = AtomicBool::new(false);
+
+/// Unconditional default browser backend after Native Chrome graduation
+/// (Phase A Obscura Deprecation).
+#[inline]
+pub const fn default_browser_backend() -> BrowserBackend {
+    BrowserBackend::Chrome
+}
+
+/// Pure evaluation of whether Obscura fallback is enabled given an explicit
+/// `--obscura-path` flag and the raw `RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK`
+/// environment value. Defaults to `false` when neither is set.
+#[inline]
+pub fn is_obscura_fallback_enabled(explicit_obscura_path: bool, env_value: Option<&str>) -> bool {
+    explicit_obscura_path || crate::sandbox::parse_env_opt_in(env_value)
+}
+
+/// Returns `true` ONLY when `RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK` is
+/// explicitly set to a truthy value (`1`, `true`, `yes`, `on`, case-insensitive).
+///
+/// Defaults to `false` so Native Chrome is unconditionally the default browser
+/// engine and automatic Obscura fallback/probing is skipped on the hot path.
+#[inline]
+pub fn obscura_fallback_allowed() -> bool {
+    crate::sandbox::parse_env_opt_in(std::env::var(OBSCURA_ALLOW_FALLBACK_ENV).ok().as_deref())
+}
+
+/// Returns `true` when Obscura is explicitly opted in either via an explicit
+/// `--obscura-path` argument or `RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK=1`.
+#[inline]
+pub fn obscura_fallback_allowed_for(explicit_obscura_path: Option<&Path>) -> bool {
+    explicit_obscura_path.is_some() || obscura_fallback_allowed()
+}
+
+/// Format the structured deprecation notice emitted to stderr when Obscura is
+/// explicitly invoked. Never written to stdout so JSON/Markdown output stays clean.
+pub fn format_obscura_deprecation_notice(trigger: &str) -> String {
+    format!(
+        "rustscrapling: [DEPRECATED] event={OBSCURA_DEPRECATION_EVENT} trigger={trigger} message=\"Native Chrome has graduated over Obscura as the default browser engine; automatic Obscura fallback is disabled by default. Migrate off --obscura-path and {OBSCURA_ALLOW_FALLBACK_ENV}.\""
+    )
+}
+
+fn emit_deprecation_with_flag(flag: &AtomicBool, trigger: &str, emit: impl FnOnce(&str)) -> bool {
+    if flag.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    let notice = format_obscura_deprecation_notice(trigger);
+    emit(&notice);
+    true
+}
+
+/// Emit a structured one-time Obscura deprecation notice to stderr (never
+/// stdout). Returns `true` on the first emission in this process and `false`
+/// on subsequent calls.
+pub fn emit_obscura_deprecation_notice_once(trigger: &str) -> bool {
+    emit_deprecation_with_flag(&OBSCURA_DEPRECATION_EMITTED, trigger, |notice| {
+        eprintln!("{notice}");
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +389,55 @@ mod tests {
         let custom = BrowserBackend::Custom("servo-cdp");
         assert_eq!(custom.name(), "servo-cdp");
         assert_eq!(custom.capabilities(), BackendCapabilities::CONSERVATIVE);
+    }
+
+    #[test]
+    fn default_backend_is_unconditionally_chrome() {
+        assert_eq!(default_browser_backend(), BrowserBackend::Chrome);
+    }
+
+    #[test]
+    fn obscura_fallback_gate_defaults_false_and_honors_explicit_opt_in() {
+        // Default path never auto-selects Obscura.
+        assert!(!is_obscura_fallback_enabled(false, None));
+        assert!(!is_obscura_fallback_enabled(false, Some("")));
+        assert!(!is_obscura_fallback_enabled(false, Some("0")));
+        assert!(!is_obscura_fallback_enabled(false, Some("false")));
+        assert!(!is_obscura_fallback_enabled(false, Some("no")));
+        assert!(!is_obscura_fallback_enabled(false, Some("off")));
+
+        // Explicit env opt-in works cleanly.
+        assert!(is_obscura_fallback_enabled(false, Some("1")));
+        assert!(is_obscura_fallback_enabled(false, Some("true")));
+        assert!(is_obscura_fallback_enabled(false, Some("YES")));
+        assert!(is_obscura_fallback_enabled(false, Some(" on ")));
+
+        // Explicit --obscura-path always works cleanly regardless of env var.
+        assert!(is_obscura_fallback_enabled(true, None));
+        assert!(is_obscura_fallback_enabled(true, Some("0")));
+        assert!(obscura_fallback_allowed_for(Some(Path::new(
+            "/tmp/obscura"
+        ))));
+    }
+
+    #[test]
+    fn obscura_deprecation_notice_is_structured_and_emits_once() {
+        let flag = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+        assert!(emit_deprecation_with_flag(
+            &flag,
+            "explicit_obscura_path",
+            |msg| emitted.push(msg.to_owned()),
+        ));
+        assert!(!emit_deprecation_with_flag(
+            &flag,
+            "explicit_obscura_path",
+            |msg| emitted.push(msg.to_owned()),
+        ));
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0].contains("[DEPRECATED]"));
+        assert!(emitted[0].contains("event=obscura_backend_deprecated"));
+        assert!(emitted[0].contains("trigger=explicit_obscura_path"));
+        assert!(emitted[0].contains(OBSCURA_ALLOW_FALLBACK_ENV));
     }
 }
