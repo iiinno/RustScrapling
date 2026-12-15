@@ -19,6 +19,21 @@ const SHARD_COUNT: usize = 64;
 const SHARD_MASK: usize = SHARD_COUNT - 1;
 const MILLI_SCALE: u32 = 1_000;
 
+/// Baseline minimum spacing for Crossref Polite Pool (3 req/s ≈ 334 ms).
+pub const CROSSREF_POLITE_INTERVAL: Duration = Duration::from_millis(334);
+/// Baseline minimum spacing for arXiv Atom API (1 req / 3 s).
+pub const ARXIV_API_INTERVAL: Duration = Duration::from_secs(3);
+/// Baseline minimum spacing for Wikipedia MediaWiki REST API (500 req/h = 7.2 s).
+pub const WIKIPEDIA_API_INTERVAL: Duration = Duration::from_millis(7_200);
+/// Baseline minimum spacing for OpenAlex free tier (10 req/s = 100 ms).
+pub const OPENALEX_FREE_INTERVAL: Duration = Duration::from_millis(100);
+/// Baseline minimum spacing for GitHub REST API unauthenticated/polite traffic (1 req/s).
+pub const GITHUB_API_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Wikimedia User-Agent policy compliant descriptive client identifier.
+pub const WIKIPEDIA_COMPLIANT_USER_AGENT: &str =
+    "RustScrapling/1.0 (https://github.com/iiinno/RustScrapling; mailto:polite@rustscrapling.dev)";
+
 /// Configuration for [`HostPacer`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HostPacerConfig {
@@ -45,6 +60,10 @@ pub struct HostPacerConfig {
     /// Backoff policy used when a 429/503 omits `Retry-After` or to clamp
     /// server-supplied `Retry-After` values.
     pub backoff: RetryBackoffPolicy,
+    /// Automatically apply built-in primary-source API politeness profiles
+    /// (Crossref Polite 3 req/s, arXiv 1 req/3s, Wikipedia 500 req/h, OpenAlex,
+    /// GitHub REST API) when initializing matching hosts (default: `true`).
+    pub apply_builtin_api_profiles: bool,
 }
 
 impl Default for HostPacerConfig {
@@ -60,7 +79,104 @@ impl Default for HostPacerConfig {
             max_interval: Duration::from_secs(5),
             max_hosts: 4096,
             backoff: RetryBackoffPolicy::default(),
+            apply_builtin_api_profiles: true,
         }
+    }
+}
+
+impl HostPacerConfig {
+    /// Crossref REST API Polite Pool pacing profile (3 req/s, bounded concurrency).
+    pub fn crossref_polite() -> Self {
+        Self {
+            initial_concurrency: 2,
+            min_concurrency: 1,
+            max_concurrency: 3,
+            base_interval: CROSSREF_POLITE_INTERVAL,
+            throttle_min_interval: Duration::from_secs(1),
+            max_interval: Duration::from_secs(15),
+            ..Self::default()
+        }
+    }
+
+    /// arXiv Atom API pacing profile (strict 1 request per 3 seconds, single connection).
+    pub fn arxiv_api() -> Self {
+        Self {
+            initial_concurrency: 1,
+            min_concurrency: 1,
+            max_concurrency: 1,
+            base_interval: ARXIV_API_INTERVAL,
+            throttle_min_interval: Duration::from_secs(5),
+            max_interval: Duration::from_secs(30),
+            ..Self::default()
+        }
+    }
+
+    /// Wikipedia MediaWiki REST API pacing profile (500 req/h sustained ≈ 7.2 s spacing).
+    pub fn wikipedia_api() -> Self {
+        Self {
+            initial_concurrency: 1,
+            min_concurrency: 1,
+            max_concurrency: 2,
+            base_interval: WIKIPEDIA_API_INTERVAL,
+            throttle_min_interval: Duration::from_secs(10),
+            max_interval: Duration::from_secs(60),
+            ..Self::default()
+        }
+    }
+
+    /// OpenAlex free-tier single-DOI lookup pacing profile (polite 10 req/s).
+    pub fn openalex_free() -> Self {
+        Self {
+            initial_concurrency: 2,
+            min_concurrency: 1,
+            max_concurrency: 4,
+            base_interval: OPENALEX_FREE_INTERVAL,
+            throttle_min_interval: Duration::from_millis(500),
+            max_interval: Duration::from_secs(10),
+            ..Self::default()
+        }
+    }
+
+    /// GitHub REST API pacing profile (1 req/s polite spacing).
+    pub fn github_api() -> Self {
+        Self {
+            initial_concurrency: 2,
+            min_concurrency: 1,
+            max_concurrency: 4,
+            base_interval: GITHUB_API_INTERVAL,
+            throttle_min_interval: Duration::from_secs(2),
+            max_interval: Duration::from_secs(30),
+            ..Self::default()
+        }
+    }
+}
+
+/// Look up the built-in primary-source API politeness pacing profile for `host`
+/// (zero heap allocations on typical hostnames <= 256 bytes).
+pub fn builtin_api_pacing_profile(host: &str) -> Option<HostPacerConfig> {
+    let mut stack_buf = [0u8; 256];
+    let normalized_owned;
+    let normalized: &str = match normalize_host_stack(host, &mut stack_buf) {
+        Some(s) => s,
+        None => {
+            normalized_owned = crate::guard::normalize_host(host);
+            &normalized_owned
+        }
+    };
+    builtin_api_pacing_profile_normalized(normalized)
+}
+
+#[inline]
+fn builtin_api_pacing_profile_normalized(normalized: &str) -> Option<HostPacerConfig> {
+    match normalized {
+        "api.crossref.org" => Some(HostPacerConfig::crossref_polite()),
+        "export.arxiv.org" => Some(HostPacerConfig::arxiv_api()),
+        "api.openalex.org" => Some(HostPacerConfig::openalex_free()),
+        "api.github.com" => Some(HostPacerConfig::github_api()),
+        h if h.ends_with(".wikipedia.org") && h.len() > ".wikipedia.org".len() => {
+            Some(HostPacerConfig::wikipedia_api())
+        }
+        _ => None,
     }
 }
 
@@ -381,6 +497,7 @@ pub struct HostPacer {
     epoch: Instant,
     shards: [Shard; SHARD_COUNT],
     max_hosts_per_shard: usize,
+    host_profiles: RwLock<HashMap<Box<str>, HostPacerConfig>>,
 }
 
 impl HostPacer {
@@ -393,12 +510,60 @@ impl HostPacer {
             epoch: Instant::now(),
             shards,
             max_hosts_per_shard,
+            host_profiles: RwLock::new(HashMap::new()),
         })
     }
 
-    /// Create a new [`HostPacer`] with default polite AIMD settings.
+    /// Create a new [`HostPacer`] with default polite AIMD settings and
+    /// built-in primary-source API politeness profiles enabled.
     pub fn with_defaults() -> Arc<Self> {
         Self::new(HostPacerConfig::default())
+    }
+
+    /// Register an explicit per-host pacing profile override. If `host` has
+    /// not yet been initialized, its first slot uses `profile`; if already
+    /// tracked, subsequent resets or newly registered hosts use `profile`.
+    pub fn register_host_profile(&self, host: &str, profile: HostPacerConfig) {
+        let normalized = crate::guard::normalize_host(host);
+        if normalized.is_empty() {
+            return;
+        }
+        let mut profiles = self
+            .host_profiles
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        profiles.insert(normalized.into_boxed_str(), profile);
+    }
+
+    /// Return the effective [`HostPacerConfig`] for `host` (explicit override >
+    /// built-in API profile when enabled > default pacer config).
+    pub fn profile_for_host(&self, host: &str) -> HostPacerConfig {
+        let mut stack_buf = [0u8; 256];
+        let normalized_owned;
+        let normalized: &str = match normalize_host_stack(host, &mut stack_buf) {
+            Some(s) => s,
+            None => {
+                normalized_owned = crate::guard::normalize_host(host);
+                &normalized_owned
+            }
+        };
+        self.effective_config_for_normalized(normalized)
+    }
+
+    #[inline]
+    fn effective_config_for_normalized(&self, normalized: &str) -> HostPacerConfig {
+        {
+            let profiles = self.host_profiles.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cfg) = profiles.get(normalized) {
+                return cfg;
+            }
+        }
+        if self.config.apply_builtin_api_profiles {
+            if let Some(cfg) = builtin_api_pacing_profile_normalized(normalized) {
+                return cfg;
+            }
+        }
+        self.config
     }
 
     /// Active configuration.
@@ -431,6 +596,7 @@ impl HostPacer {
         }
 
         // Slow path: first request for this host.
+        let effective_cfg = self.effective_config_for_normalized(normalized);
         let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = guard.get(normalized) {
             return Arc::clone(state);
@@ -444,7 +610,7 @@ impl HostPacer {
                 guard.remove(&evict_key);
             }
         }
-        let state = Arc::new(HostState::new(self.config, self.epoch));
+        let state = Arc::new(HostState::new(effective_cfg, self.epoch));
         guard.insert(normalized.into(), Arc::clone(&state));
         state
     }
@@ -663,5 +829,60 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(permit);
         waiter.await.unwrap();
+    }
+
+    #[test]
+    fn builtin_api_politeness_profiles_apply_to_crossref_arxiv_wikipedia() {
+        let pacer = HostPacer::with_defaults();
+
+        let crossref = pacer.profile_for_host("API.CROSSREF.ORG");
+        assert_eq!(crossref.base_interval, CROSSREF_POLITE_INTERVAL);
+        assert_eq!(crossref.max_concurrency, 3);
+
+        let arxiv = pacer.profile_for_host("export.arxiv.org");
+        assert_eq!(arxiv.base_interval, ARXIV_API_INTERVAL);
+        assert_eq!(arxiv.initial_concurrency, 1);
+        assert_eq!(arxiv.max_concurrency, 1);
+
+        let wiki = pacer.profile_for_host("en.wikipedia.org");
+        assert_eq!(wiki.base_interval, WIKIPEDIA_API_INTERVAL);
+        assert_eq!(wiki.initial_concurrency, 1);
+        assert!(WIKIPEDIA_COMPLIANT_USER_AGENT.contains("RustScrapling"));
+        assert!(WIKIPEDIA_COMPLIANT_USER_AGENT.contains("mailto:"));
+
+        let openalex = pacer.profile_for_host("api.openalex.org");
+        assert_eq!(openalex.base_interval, OPENALEX_FREE_INTERVAL);
+
+        let github = pacer.profile_for_host("api.github.com");
+        assert_eq!(github.base_interval, GITHUB_API_INTERVAL);
+
+        assert!(builtin_api_pacing_profile("example.com").is_none());
+
+        // First acquire on export.arxiv.org succeeds; immediate second acquire is paced ~3s.
+        let p1 = match pacer.try_acquire("export.arxiv.org") {
+            TryAcquireOutcome::Acquired(p) => p,
+            other => panic!("expected first arxiv permit, got {other:?}"),
+        };
+        drop(p1);
+        match pacer.try_acquire("export.arxiv.org") {
+            TryAcquireOutcome::Paced(wait) => {
+                assert!(
+                    wait >= Duration::from_secs(2),
+                    "expected ~3s spacing for arXiv, got {wait:?}"
+                );
+            }
+            other => panic!("expected arXiv pacing delay, got {other:?}"),
+        }
+
+        // Explicit custom profile overrides built-in profile.
+        let custom = HostPacerConfig {
+            base_interval: Duration::from_millis(500),
+            ..HostPacerConfig::default()
+        };
+        pacer.register_host_profile("api.crossref.org", custom);
+        assert_eq!(
+            pacer.profile_for_host("api.crossref.org").base_interval,
+            Duration::from_millis(500)
+        );
     }
 }

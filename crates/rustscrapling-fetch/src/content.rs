@@ -121,6 +121,18 @@ impl<'a> ContentInput<'a> {
         !self.browser_dom() && rustscrapling_http::is_markdown_content_type(self.content_type())
     }
 
+    /// Returns `true` when native Markdown was served without `ETag` or
+    /// `Last-Modified` validators (edge HTML-to-Markdown conversion stripped them).
+    pub fn etag_stripped_by_edge(&self) -> bool {
+        !self.browser_dom() && rustscrapling_http::is_etag_stripped_by_edge(self.headers)
+    }
+
+    /// Parse Cloudflare `Content-Signal` and IETF AIPREF `Content-Usage`
+    /// directives from response headers (zero allocations).
+    pub fn content_signals(&self) -> rustscrapling_http::ContentSignals {
+        rustscrapling_http::parse_content_signals_from_headers(self.headers)
+    }
+
     /// Returns `true` when the response is a direct Markdown payload on a
     /// non-browser tier (`text/markdown`, `text/x-markdown`, or `text/plain`
     /// serving `/llms.txt`, `/llms-full.txt`, `.md`/`.mdx`, or Markdown-formatted

@@ -129,8 +129,9 @@ pub use limitbreak::{
 };
 pub use login_wall::{detect_login_wall, is_login_url, LoginWallReason};
 pub use mirror_router::{
-    builtin_mirror_rules, MirrorAttempt, MirrorConfig, MirrorFormat, MirrorHealthSnapshot,
-    MirrorMetadata, MirrorRouter, MirrorRule, ResolvedMirrorCandidate, MIRROR_CONFIG_ENV,
+    api_pacing_profile_for_url, builtin_mirror_rules, MirrorAttempt, MirrorConfig, MirrorFormat,
+    MirrorHealthSnapshot, MirrorMetadata, MirrorRouter, MirrorRule, ResolvedMirrorCandidate,
+    DEFAULT_POLITE_MAILTO, MIRROR_CONFIG_ENV, POLITE_MAILTO_ENV,
 };
 pub use persona::{
     diff_personas, BrowserFamily, ClientHints, HardwareSignals, OsFamily, Persona,
