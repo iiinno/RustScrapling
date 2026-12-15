@@ -886,6 +886,9 @@ fn has_generic_interactive_challenge_markers(body_prefix: &[u8]) -> bool {
         || contains_ascii_ci(body_prefix, b"complete the captcha")
         || contains_ascii_ci(body_prefix, b"solve the captcha")
         || contains_ascii_ci(body_prefix, b"security check to access")
+        || contains_ascii_ci(body_prefix, b"checking your browser - recaptcha")
+        || (contains_ascii_ci(body_prefix, b"checking your browser before accessing")
+            && contains_ascii_ci(body_prefix, b"automatically redirected"))
 }
 
 #[inline]
@@ -1886,5 +1889,20 @@ mod tests {
             challenge_elapsed.as_nanos() as f64 / N as f64,
             N as f64 / challenge_elapsed.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn classifies_http_200_checking_your_browser_recaptcha_interstitial() {
+        let headers = vec![(
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        )];
+        let body = b"<!doctype html><html><head><title>Checking your browser - reCAPTCHA</title></head>\
+            <body><h1>Checking your browser - reCAPTCHA</h1>\
+            <p>Checking your browser before accessing ncbi.nlm.nih.gov ...</p>\
+            <p>Click here if you are not automatically redirected after 5 seconds.</p></body></html>";
+        let diag = classify_challenge(200, &headers, body)
+            .expect("HTTP 200 browser-check reCAPTCHA interstitial must be classified");
+        assert_eq!(diag.kind, ChallengeKind::InteractiveChallenge);
     }
 }

@@ -323,6 +323,18 @@ pub(super) async fn fetch_one_timed(
         ));
     }
 
+    // Reject HTTP 200 browser-check / reCAPTCHA interstitials (e.g. NCBI/PMC
+    // "Checking your browser - reCAPTCHA") before they pollute cited research output.
+    if let Some(challenge) =
+        rustscrapling_fetch::classify_challenge(resp.status, &resp.headers, &resp.body)
+    {
+        return Err(skipped(
+            &url,
+            "source_refused",
+            format!("challenge interstitial ({})", challenge.kind.as_str()),
+        ));
+    }
+
     if let Err(reason) = filters.check_site(&resp.final_url) {
         return Err(skipped(&url, "filtered_site", reason));
     }
