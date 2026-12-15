@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use rustscrapling_http::fetcher::{FetcherConfig, FetcherSession, RequestArgs};
 use rustscrapling_http::{
-    check_header_coherence_zero_alloc, validate_header_coherence, BrowserFamily, CoherenceMismatch,
-    CoherentFingerprintProfile, HandoffCookie, HttpClient, HttpOptions, HttpRequest,
-    SessionHandoffJar,
+    check_header_coherence_zero_alloc, decode_body_cow, decode_body_owned,
+    validate_header_coherence, BrowserFamily, CoherenceMismatch, CoherentFingerprintProfile,
+    HandoffCookie, HttpClient, HttpOptions, HttpRequest, SessionHandoffJar,
+    CHROME_NAVIGATION_HEADER_ORDER,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -566,7 +567,7 @@ fn bench_10k_handoff_and_coherence_microbenchmarks() {
     let check_elapsed = start_check.elapsed();
     assert_eq!(ok_count, N);
 
-    // Benchmark 3: 10,000 cached CoherentFingerprintProfile derivations.
+    // Benchmark 3: 10,000 cached CoherentFingerprintProfile derivations (Arc + clone).
     let start_profile = Instant::now();
     let mut maj_sum = 0u64;
     for _ in 0..N {
@@ -576,17 +577,45 @@ fn bench_10k_handoff_and_coherence_microbenchmarks() {
     let profile_elapsed = start_profile.elapsed();
     assert_eq!(maj_sum, (N as u64) * 149);
 
+    let start_profile_arc = Instant::now();
+    let mut maj_arc_sum = 0u64;
+    for _ in 0..N {
+        let p = CoherentFingerprintProfile::from_impersonate_arc(black_box("chrome")).unwrap();
+        maj_arc_sum += u64::from(p.major_version.unwrap_or(0));
+    }
+    let profile_arc_elapsed = start_profile_arc.elapsed();
+    assert_eq!(maj_arc_sum, (N as u64) * 149);
+
+    // Benchmark 4: 10,000 zero-alloc Chrome navigation header assemblies.
+    let start_nav = Instant::now();
+    let mut nav_count = 0usize;
+    let mut nav_bytes = 0usize;
+    for _ in 0..N {
+        black_box(&profile).apply_navigation_headers(|k, v| {
+            let (bk, bv) = black_box((k, v));
+            nav_count += 1;
+            nav_bytes += bk.len() + bv.len();
+        });
+    }
+    let nav_elapsed = start_nav.elapsed();
+    assert_eq!(nav_count, N * CHROME_NAVIGATION_HEADER_ORDER.len());
+    assert!(black_box(nav_bytes) > 0);
+
     let handoff_ns = handoff_elapsed.as_nanos() as f64 / N as f64;
     let check_ns = check_elapsed.as_nanos() as f64 / N as f64;
     let profile_ns = profile_elapsed.as_nanos() as f64 / N as f64;
+    let profile_arc_ns = profile_arc_elapsed.as_nanos() as f64 / N as f64;
+    let nav_ns = nav_elapsed.as_nanos() as f64 / N as f64;
 
     eprintln!(
-        "\n[L4-04 micro-benchmarks (N={N})]\n\
+        "\n[L5-04 micro-benchmarks (N={N})]\n\
          | Benchmark | Total (ms) | ns/op | Throughput (ops/s) |\n\
          |---|---:|---:|---:|\n\
          | SessionHandoffJar lookup+format | {:.3} | {:.1} | {:.0} |\n\
          | CoherentFingerprintProfile::check_request_zero_alloc | {:.3} | {:.1} | {:.0} |\n\
-         | CoherentFingerprintProfile::from_impersonate (cached) | {:.3} | {:.1} | {:.0} |",
+         | CoherentFingerprintProfile::from_impersonate (cached) | {:.3} | {:.1} | {:.0} |\n\
+         | CoherentFingerprintProfile::from_impersonate_arc (cached) | {:.3} | {:.1} | {:.0} |\n\
+         | CoherentFingerprintProfile::apply_navigation_headers (12 hdrs) | {:.3} | {:.1} | {:.0} |",
         handoff_elapsed.as_secs_f64() * 1e3,
         handoff_ns,
         N as f64 / handoff_elapsed.as_secs_f64(),
@@ -596,5 +625,374 @@ fn bench_10k_handoff_and_coherence_microbenchmarks() {
         profile_elapsed.as_secs_f64() * 1e3,
         profile_ns,
         N as f64 / profile_elapsed.as_secs_f64(),
+        profile_arc_elapsed.as_secs_f64() * 1e3,
+        profile_arc_ns,
+        N as f64 / profile_arc_elapsed.as_secs_f64(),
+        nav_elapsed.as_secs_f64() * 1e3,
+        nav_ns,
+        N as f64 / nav_elapsed.as_secs_f64(),
+    );
+}
+
+#[test]
+fn canonical_chrome_navigation_header_order_and_zero_duplicates() {
+    let chrome = CoherentFingerprintProfile::chrome_default().with_locale("ja-JP");
+    let mut emitted_names = Vec::with_capacity(12);
+    chrome.apply_navigation_headers(|name, value| {
+        assert!(!value.is_empty(), "empty value for {name}");
+        emitted_names.push(name);
+    });
+    assert_eq!(emitted_names.as_slice(), &CHROME_NAVIGATION_HEADER_ORDER);
+
+    // Firefox and Safari must never emit Sec-CH-UA* client hints.
+    for non_chromium in ["firefox", "safari"] {
+        let profile = CoherentFingerprintProfile::from_impersonate(non_chromium).unwrap();
+        profile.apply_navigation_headers(|name, _| {
+            assert!(
+                !name.starts_with("sec-ch-ua"),
+                "{non_chromium} leaked client hint {name}"
+            );
+        });
+    }
+
+    // `apply_navigation_headers_to_request` deduplicates case-insensitively and preserves explicit Accept.
+    let mut req = HttpRequest::get("https://example.com/")
+        .header("user-agent", "stale")
+        .header("User-Agent", "also-stale")
+        .header("Accept", "text/markdown, text/html;q=0.9");
+    chrome.apply_navigation_headers_to_request(&mut req);
+    let ua_count = req
+        .headers
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case("user-agent"))
+        .count();
+    assert_eq!(ua_count, 1);
+    assert_eq!(
+        req.headers.get("Accept").map(String::as_str),
+        Some("text/markdown, text/html;q=0.9")
+    );
+    assert!(chrome.check_request_zero_alloc(&req).is_ok());
+}
+
+#[tokio::test]
+async fn wire_request_emits_exact_chrome_navigation_header_order() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let base = recording_server(requests.clone()).await;
+
+    let client = HttpClient::new(HttpOptions {
+        direct: true,
+        retries: 0,
+        timeout: Duration::from_secs(5),
+        impersonate: Some("chrome".to_owned()),
+        stealthy_headers: true,
+        ..HttpOptions::default()
+    })
+    .unwrap();
+
+    client.get(&base).await.unwrap();
+    let raw = requests.lock().unwrap()[0].clone();
+    let wire_names: Vec<String> = raw
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(k, _)| k.trim().to_ascii_lowercase())
+        })
+        .collect();
+
+    // Verify no duplicate header names on the wire.
+    let unique: std::collections::HashSet<&str> = wire_names.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        wire_names.len(),
+        "duplicate wire headers emitted: {wire_names:?}"
+    );
+
+    // Every canonical Chrome navigation header present on the wire must appear
+    // in exact `CHROME_NAVIGATION_HEADER_ORDER` relative sequence.
+    let positions: Vec<usize> = CHROME_NAVIGATION_HEADER_ORDER
+        .iter()
+        .map(|expected| {
+            wire_names
+                .iter()
+                .position(|actual| actual == expected)
+                .unwrap_or_else(|| {
+                    panic!("missing Chrome navigation header '{expected}' in {wire_names:?}")
+                })
+        })
+        .collect();
+    for pair in positions.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "Chrome navigation headers out of order on wire: {wire_names:?}"
+        );
+    }
+}
+
+#[test]
+fn ingest_browser_cookies_normalizes_filters_and_replays() {
+    let jar = SessionHandoffJar::default();
+    let t0 = Instant::now();
+    let now_unix: u64 = 1_750_000_000;
+
+    let accepted = jar
+        .ingest_browser_cookies_at(
+            "https://www.shop.test/items",
+            None,
+            vec![
+                HandoffCookie::new("cf_clearance", "tok_ok", ".shop.test")
+                    .with_secure(true)
+                    .with_http_only(true)
+                    .with_expires_unix_secs(now_unix + 3600),
+                HandoffCookie::new("sid", "s_123", "www.shop.test")
+                    .with_path("/items")
+                    .with_secure(true),
+                // Should be filtered out: empty name, expired, cross-domain.
+                HandoffCookie::new("   ", "bad", "www.shop.test"),
+                HandoffCookie::new("expired", "old", "www.shop.test")
+                    .with_expires_unix_secs(now_unix - 10),
+                HandoffCookie::new("evil", "nope", "other.test"),
+            ],
+            Some(Duration::from_secs(600)),
+            t0,
+            now_unix,
+        )
+        .unwrap();
+    assert_eq!(accepted, 2);
+
+    let mut req = HttpRequest::get("https://www.shop.test/items/42");
+    assert!(jar.apply_to_request_at(&mut req, t0, now_unix).unwrap());
+    assert_eq!(
+        req.headers.get("Cookie").map(String::as_str),
+        Some("sid=s_123; cf_clearance=tok_ok")
+    );
+    assert!(req.headers.contains_key("User-Agent"));
+    assert!(req.headers.contains_key("Sec-CH-UA"));
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 64);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    let mut offset = 0;
+    while offset < data.len() || offset == 0 {
+        let end = (offset + 65535).min(data.len());
+        let is_final = end == data.len();
+        let len = (end - offset) as u16;
+        let nlen = !len;
+        out.push(u8::from(is_final));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&data[offset..end]);
+        offset = end;
+        if is_final {
+            break;
+        }
+    }
+    out.extend_from_slice(&crc32_ieee(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+fn brotli_uncompressed(data: &[u8]) -> Vec<u8> {
+    struct BitWriter {
+        buf: Vec<u8>,
+        acc: u64,
+        bits: u32,
+    }
+    impl BitWriter {
+        fn new(cap: usize) -> Self {
+            Self {
+                buf: Vec::with_capacity(cap),
+                acc: 0,
+                bits: 0,
+            }
+        }
+        fn push_bits(&mut self, val: u64, count: u32) {
+            self.acc |= (val & ((1u64 << count) - 1)) << self.bits;
+            self.bits += count;
+            while self.bits >= 8 {
+                self.buf.push((self.acc & 0xff) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn align_byte(&mut self) {
+            if self.bits > 0 {
+                self.buf.push((self.acc & 0xff) as u8);
+                self.acc = 0;
+                self.bits = 0;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            self.align_byte();
+            self.buf
+        }
+    }
+    let mut bw = BitWriter::new(data.len() + 32);
+    bw.push_bits(0, 1);
+    let mut offset = 0;
+    while offset < data.len() {
+        let chunk_len = (data.len() - offset).min(65536);
+        bw.push_bits(0, 1);
+        bw.push_bits(0, 2);
+        bw.push_bits((chunk_len - 1) as u64, 16);
+        bw.push_bits(1, 1);
+        bw.align_byte();
+        bw.buf.extend_from_slice(&data[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    bw.push_bits(1, 1);
+    bw.push_bits(1, 1);
+    bw.finish()
+}
+
+async fn spawn_encoded_server(content_encoding: &'static str, body: Arc<Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: {content_encoding}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            body.len()
+        );
+        let header_bytes = header.into_bytes();
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = socket.set_nodelay(true);
+            let header_bytes = header_bytes.clone();
+            let body = Arc::clone(&body);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    if socket.write_all(&header_bytes).await.is_err() {
+                        break;
+                    }
+                    if socket.write_all(&body).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}/page")
+}
+
+#[tokio::test]
+async fn bench_512kb_decode_utf8_shift_jis_euc_jp_gzip_brotli() {
+    const TARGET: usize = 512 * 1024;
+    let mut html = String::with_capacity(TARGET + 512);
+    html.push_str("<!DOCTYPE html><html><head><title>512KB Bench</title></head><body>\n");
+    while html.len() < TARGET {
+        html.push_str("<p>RustScrapling L5-04 zero-copy decode benchmark: 日本語テキストとHTMLマークアップの混合ペイロード。</p>\n");
+    }
+    html.push_str("</body></html>");
+
+    let utf8_bytes = html.as_bytes().to_vec();
+    let (sjis_cow, _, _) = encoding_rs::SHIFT_JIS.encode(&html);
+    let sjis_bytes = sjis_cow.into_owned();
+    let (euc_cow, _, _) = encoding_rs::EUC_JP.encode(&html);
+    let euc_bytes = euc_cow.into_owned();
+
+    let utf8_headers = vec![(
+        "content-type".to_owned(),
+        "text/html; charset=utf-8".to_owned(),
+    )];
+    let sjis_headers = vec![(
+        "content-type".to_owned(),
+        "text/html; charset=Shift_JIS".to_owned(),
+    )];
+    let euc_headers = vec![(
+        "content-type".to_owned(),
+        "text/html; charset=EUC-JP".to_owned(),
+    )];
+    let url = "https://example.co.jp/article";
+
+    // 1. 512 KB UTF-8 zero-copy cow decode.
+    let iters = 200u32;
+    let start_utf8 = Instant::now();
+    for _ in 0..iters {
+        let (txt, enc) = decode_body_cow(black_box(&utf8_headers), black_box(&utf8_bytes), url);
+        assert!(matches!(txt, std::borrow::Cow::Borrowed(_)));
+        black_box((txt.len(), enc));
+    }
+    let utf8_us = start_utf8.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+    // 2. 512 KB Shift_JIS pre-sized decode.
+    let start_sjis = Instant::now();
+    for _ in 0..50u32 {
+        let (txt, enc) = decode_body_cow(black_box(&sjis_headers), black_box(&sjis_bytes), url);
+        black_box((txt.len(), enc));
+    }
+    let sjis_us = start_sjis.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+    // 3. 512 KB EUC-JP pre-sized decode.
+    let start_euc = Instant::now();
+    for _ in 0..50u32 {
+        let (txt, enc) = decode_body_cow(black_box(&euc_headers), black_box(&euc_bytes), url);
+        black_box((txt.len(), enc));
+    }
+    let euc_us = start_euc.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+    // 4. 512 KB gzip & brotli end-to-end transport + pre-sized decode.
+    let gzip_url = spawn_encoded_server("gzip", Arc::new(gzip_stored(&utf8_bytes))).await;
+    let br_url = spawn_encoded_server("br", Arc::new(brotli_uncompressed(&utf8_bytes))).await;
+    let client = HttpClient::new(HttpOptions {
+        direct: true,
+        impersonate: None,
+        retries: 0,
+        ip_family_failover: false,
+        ..HttpOptions::default()
+    })
+    .unwrap();
+
+    let mut gzip_us = 0.0;
+    let mut br_us = 0.0;
+    for (slot, target_url) in [
+        (&mut gzip_us, gzip_url.as_str()),
+        (&mut br_us, br_url.as_str()),
+    ] {
+        for _ in 0..3 {
+            let resp = client.get(target_url).await.unwrap();
+            let (txt, _) = decode_body_owned(&resp.headers, resp.body, &resp.final_url);
+            assert_eq!(txt.len(), html.len());
+        }
+        let n = 40u32;
+        let start = Instant::now();
+        for _ in 0..n {
+            let resp = client.get(target_url).await.unwrap();
+            let (txt, enc) = decode_body_owned(&resp.headers, resp.body, &resp.final_url);
+            black_box((txt.len(), enc));
+        }
+        *slot = start.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+    }
+
+    eprintln!(
+        "\n[L5-04 512 KB decode benchmarks]\n\
+         | Benchmark | us/op |\n\
+         |---|---:|\n\
+         | decode_body_cow UTF-8 (512 KB, zero-copy) | {:.1} |\n\
+         | decode_body_cow Shift_JIS (512 KB, pre-sized) | {:.1} |\n\
+         | decode_body_cow EUC-JP (512 KB, pre-sized) | {:.1} |\n\
+         | http_fetch + decode_body_owned gzip (512 KB) | {:.1} |\n\
+         | http_fetch + decode_body_owned brotli (512 KB) | {:.1} |",
+        utf8_us, sjis_us, euc_us, gzip_us, br_us
     );
 }

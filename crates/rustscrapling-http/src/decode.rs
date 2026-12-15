@@ -1,12 +1,80 @@
 //! Response charset detection and zero-copy UTF-8 body decoding.
 
-use encoding_rs::Encoding;
+use encoding_rs::{CoderResult, Encoding};
 use std::borrow::Cow;
 use wreq::header::HeaderValue;
 
 /// Maximum number of leading bytes scanned for an inline HTML `<meta charset>`
 /// or `http-equiv` declaration without converting the body into a `String`.
 pub(crate) const META_PRESCAN_LIMIT: usize = 2048;
+
+/// Upper bound on upfront pre-allocated response / decompression buffer size (1 MiB).
+pub(crate) const MAX_PRESIZED_BODY_CAP: usize = 1024 * 1024;
+
+/// Compute a strict, bounded initial buffer capacity for streaming/decompressed
+/// HTTP response bodies when `Content-Length` is known or absent.
+#[inline]
+pub(crate) fn pre_sized_stream_capacity(observed_bytes: usize, max_body_bytes: usize) -> usize {
+    let cap_limit = max_body_bytes.min(MAX_PRESIZED_BODY_CAP);
+    if cap_limit == 0 {
+        return 0;
+    }
+    let target = if observed_bytes >= 32 * 1024 {
+        512 * 1024
+    } else if observed_bytes >= 8 * 1024 {
+        256 * 1024
+    } else {
+        observed_bytes.saturating_mul(4).max(16 * 1024)
+    };
+    target.min(cap_limit)
+}
+
+/// Pre-size the UTF-8 output `String` for non-UTF-8 character encodings without
+/// over-allocating `encoding_rs`'s worst-case 3x multiplier on HTML documents.
+#[inline]
+fn pre_sized_utf8_capacity(encoding: &'static Encoding, input_len: usize) -> usize {
+    if encoding == encoding_rs::SHIFT_JIS
+        || encoding == encoding_rs::EUC_JP
+        || encoding == encoding_rs::GBK
+        || encoding == encoding_rs::GB18030
+        || encoding == encoding_rs::BIG5
+        || encoding == encoding_rs::EUC_KR
+        || encoding == encoding_rs::ISO_2022_JP
+    {
+        // Typical Japanese/CJK HTML is a mix of ASCII markup and 2-byte chars
+        // expanding to 3-byte UTF-8 (~1.2x-1.5x input bytes).
+        input_len.saturating_add(input_len / 2).saturating_add(16)
+    } else {
+        // Single-byte Latin/Cyrillic encodings expand by at most 1.0x-1.25x on HTML.
+        input_len.saturating_add(input_len / 4).saturating_add(16)
+    }
+}
+
+/// Decode a non-UTF-8 byte slice into a tightly pre-sized `String` using
+/// `encoding_rs::Decoder::decode_to_string`, avoiding intermediate `Vec<u8>` or
+/// `String` clones and avoiding worst-case 3x peak allocation on 256 KB–1 MB
+/// Shift_JIS / EUC-JP responses.
+fn decode_with_pre_sized_buffer(encoding: &'static Encoding, body: &[u8]) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    let mut decoder = encoding.new_decoder_with_bom_removal();
+    let mut out = String::with_capacity(pre_sized_utf8_capacity(encoding, body.len()));
+    let mut src = body;
+    loop {
+        let (result, read, _) = decoder.decode_to_string(src, &mut out, true);
+        src = &src[read..];
+        match result {
+            CoderResult::InputEmpty => break,
+            CoderResult::OutputFull => {
+                // Grow proportionally to remaining input bytes (at least 4 KiB).
+                let extra = src.len().saturating_add(src.len() / 2).max(4096);
+                out.reserve(extra);
+            }
+        }
+    }
+    out
+}
 
 pub(crate) fn header_value_to_string(value: &HeaderValue) -> String {
     match value.to_str() {
@@ -105,7 +173,8 @@ fn resolve_explicit_encoding(
 }
 
 /// Zero-copy variant of [`decode_body`]: borrows `body` directly when the
-/// resolved encoding is UTF-8 (or unspecified) and the bytes are valid UTF-8.
+/// resolved encoding is UTF-8 (or unspecified) and the bytes are valid UTF-8,
+/// or when an ASCII-compatible encoding receives pure ASCII bytes.
 pub fn decode_body_cow<'a>(
     headers: &[(String, String)],
     body: &'a [u8],
@@ -127,9 +196,18 @@ pub fn decode_body_cow<'a>(
         if let Ok(utf8) = std::str::from_utf8(trimmed) {
             return (Cow::Borrowed(utf8), encoding.name());
         }
+        let (text, _) = encoding.decode_without_bom_handling(trimmed);
+        return (text, encoding.name());
     }
-    let (text, _, _) = encoding.decode(body);
-    (text, encoding.name())
+    if encoding.is_ascii_compatible() && body.is_ascii() {
+        if let Ok(ascii) = std::str::from_utf8(body) {
+            return (Cow::Borrowed(ascii), encoding.name());
+        }
+    }
+    (
+        Cow::Owned(decode_with_pre_sized_buffer(encoding, body)),
+        encoding.name(),
+    )
 }
 
 /// Decode an HTTP body into text, resolving the charset from the response header,
@@ -145,7 +223,9 @@ pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (Str
 
 /// Owned-buffer variant of [`decode_body`]: reuses the `Vec<u8>` allocation in
 /// place without copying when the response is valid UTF-8 (including with a
-/// leading UTF-8 BOM, which is stripped in place).
+/// leading UTF-8 BOM, which is stripped in place) or pure ASCII under an
+/// ASCII-compatible encoding, and uses tightly pre-sized buffers for Shift_JIS
+/// / EUC-JP and other legacy encodings.
 pub fn decode_body_owned(
     headers: &[(String, String)],
     mut body: Vec<u8>,
@@ -159,8 +239,8 @@ pub fn decode_body_owned(
                 let valid_up_to = err.utf8_error().valid_up_to();
                 let bytes = err.into_bytes();
                 let encoding = guess_encoding(&bytes, valid_up_to, url);
-                let (text, _, _) = encoding.decode(&bytes);
-                (text.into_owned(), encoding.name())
+                let text = decode_with_pre_sized_buffer(encoding, &bytes);
+                (text, encoding.name())
             }
         },
         Some(encoding) if encoding == encoding_rs::UTF_8 => {
@@ -179,8 +259,14 @@ pub fn decode_body_owned(
             }
         }
         Some(encoding) => {
-            let (text, _, _) = encoding.decode(&body);
-            (text.into_owned(), encoding.name())
+            if encoding.is_ascii_compatible() && body.is_ascii() {
+                if let Ok(utf8) = String::from_utf8(body) {
+                    return (utf8, encoding.name());
+                }
+                unreachable!("ASCII bytes are always valid UTF-8");
+            }
+            let text = decode_with_pre_sized_buffer(encoding, &body);
+            (text, encoding.name())
         }
     }
 }
@@ -191,11 +277,10 @@ fn charset_from_headers_ref(headers: &[(String, String)]) -> Option<&str> {
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .and_then(|(_, value)| {
             value.split(';').find_map(|part| {
-                let trimmed = part.trim();
-                let prefix = trimmed.get(..8)?;
-                prefix
-                    .eq_ignore_ascii_case("charset=")
-                    .then(|| trimmed[8..].trim())
+                let (key, val) = part.split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("charset")
+                    .then(|| val.trim())
             })
         })
 }
@@ -207,7 +292,8 @@ pub fn charset_from_headers(headers: &[(String, String)]) -> Option<String> {
 }
 
 /// Zero-copy variant of [`decode_with_label`]: borrows `body` directly when
-/// `label` resolves to UTF-8 and the bytes are valid UTF-8.
+/// `label` resolves to UTF-8 and the bytes are valid UTF-8, or when an
+/// ASCII-compatible encoding receives pure ASCII bytes.
 pub fn decode_with_label_cow<'a>(label: &str, body: &'a [u8]) -> Option<Cow<'a, str>> {
     let encoding = Encoding::for_label(label.trim().trim_matches(['"', '\'']).as_bytes())?;
     if encoding == encoding_rs::UTF_8 {
@@ -215,8 +301,14 @@ pub fn decode_with_label_cow<'a>(label: &str, body: &'a [u8]) -> Option<Cow<'a, 
         if let Ok(utf8) = std::str::from_utf8(trimmed) {
             return Some(Cow::Borrowed(utf8));
         }
+        return Some(encoding.decode_without_bom_handling(trimmed).0);
     }
-    Some(encoding.decode(body).0)
+    if encoding.is_ascii_compatible() && body.is_ascii() {
+        if let Ok(ascii) = std::str::from_utf8(body) {
+            return Some(Cow::Borrowed(ascii));
+        }
+    }
+    Some(Cow::Owned(decode_with_pre_sized_buffer(encoding, body)))
 }
 
 /// Decode `body` with an explicit encoding label, which is how upstream
