@@ -29,8 +29,11 @@ pub use actions::{
 };
 pub use ad_domains::{ad_domains, is_ad_domain, resolve_blocked_domains, AD_DOMAINS};
 pub use backend::{
-    BackendCapabilities, BrowserBackend, CHROME_PENDING_NAV_PROBE_GRACE, CHROME_THIN_PAGE_QUIET,
-    CHROME_UNRESPONSIVE_PROBE_LIMIT,
+    default_browser_backend, emit_obscura_deprecation_notice_once,
+    format_obscura_deprecation_notice, is_obscura_fallback_enabled, obscura_fallback_allowed,
+    obscura_fallback_allowed_for, BackendCapabilities, BrowserBackend,
+    CHROME_PENDING_NAV_PROBE_GRACE, CHROME_THIN_PAGE_QUIET, CHROME_UNRESPONSIVE_PROBE_LIMIT,
+    OBSCURA_ALLOW_FALLBACK_ENV, OBSCURA_DEPRECATION_EVENT,
 };
 pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
 pub use init_script::{InitScript, InitScriptError, INIT_SCRIPT_CDP_METHOD};
@@ -970,6 +973,7 @@ impl BrowserClient {
                 options.obscura_path.display()
             )));
         }
+        backend::emit_obscura_deprecation_notice_once("launch_obscura");
         validate_proxy(options.proxy.as_deref())?;
         let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
         let profile = private_temp_dir().await?;
