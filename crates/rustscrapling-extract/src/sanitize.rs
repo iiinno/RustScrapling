@@ -1,6 +1,8 @@
 //! Safe rendering into HTML/text. Attribute and URL allow-lists prevent the
 //! original HTML from entering a second parser with active markup intact.
 
+use std::borrow::Cow;
+
 use rustscrapling_dom::{Dom, NodeId, NodeKind};
 use url::Url;
 
@@ -45,6 +47,7 @@ pub(crate) struct DomScan {
     pub(crate) order_index: Vec<usize>,
     pub(crate) eff_excluded: Vec<bool>,
     pub(crate) script_ids: Vec<NodeId>,
+    pub(crate) meta_ids: Vec<NodeId>,
 }
 
 /// Per-node text statistics computed once during content selection and reused by
@@ -95,14 +98,24 @@ impl Exclusions {
         let mut order_index = vec![0usize; n_nodes];
         let mut eff_excluded = vec![false; n_nodes];
         let mut script_ids = Vec::with_capacity(8);
+        let mut meta_ids = Vec::with_capacity(24);
         for (idx, &id) in order.iter().enumerate() {
             let u = id as usize;
             order_index[u] = idx;
             let parent_excl = dom.parent(id).is_some_and(|p| eff_excluded[p as usize]);
             eff_excluded[u] = excl.0[u] || parent_excl;
             let node = dom.node(id);
-            if node.kind == NodeKind::Element && node.tag.as_ref() == "script" {
-                script_ids.push(id);
+            if node.kind == NodeKind::Element {
+                match node.tag.as_ref() {
+                    "script" => {
+                        script_ids.push(id);
+                        meta_ids.push(id);
+                    }
+                    "html" | "title" | "h1" | "meta" | "link" | "time" => {
+                        meta_ids.push(id);
+                    }
+                    _ => {}
+                }
             }
         }
         (
@@ -112,6 +125,7 @@ impl Exclusions {
                 order_index,
                 eff_excluded,
                 script_ids,
+                meta_ids,
             },
         )
     }
@@ -580,7 +594,14 @@ fn boilerplate_flags(text: &str) -> u8 {
                 }
                 _ => {}
             }
-            i += 1;
+            // Advance past the full UTF-8 multi-byte sequence (always in-bounds for valid `&str`).
+            i += if b < 0xE0 {
+                2
+            } else if b < 0xF0 {
+                3
+            } else {
+                4
+            };
         }
     }
     flags
@@ -1048,7 +1069,18 @@ pub(crate) fn visible_text_into(
                                 break;
                             }
                             let start = i;
-                            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                            while i < bytes.len() {
+                                let b = bytes[i];
+                                if b.is_ascii_whitespace() {
+                                    if b == b' '
+                                        && i + 1 < bytes.len()
+                                        && !bytes[i + 1].is_ascii_whitespace()
+                                    {
+                                        i += 2;
+                                        continue;
+                                    }
+                                    break;
+                                }
                                 i += 1;
                             }
                             if need_space || pushed_any {
@@ -1148,7 +1180,15 @@ fn push_plain_segment(
                 break;
             }
             let start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() {
+                    if b == b' ' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
                 i += 1;
             }
             if *need_newline {
@@ -1465,7 +1505,63 @@ pub(crate) fn parse_base_url(page_url: Option<&str>) -> Option<ParsedBaseUrl> {
 /// original page supplied them as attributes or entity-escaped values.
 pub(crate) fn safe_url(raw: &str, page_url: Option<&str>) -> Option<String> {
     let parsed_base = parse_base_url(page_url);
-    safe_url_with_base(raw, parsed_base.as_ref())
+    safe_url_with_base(raw, parsed_base.as_ref()).map(Cow::into_owned)
+}
+
+#[inline]
+fn is_clean_absolute_http_ascii(raw: &str) -> bool {
+    let rest = if let Some(r) = raw.strip_prefix("https://") {
+        r
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let Some(slash) = bytes.iter().position(|&b| b == b'/') else {
+        return false;
+    };
+    let host = &bytes[..slash];
+    if host.is_empty()
+        || !host[0].is_ascii_lowercase() && !host[0].is_ascii_digit()
+        || !host[host.len() - 1].is_ascii_lowercase() && !host[host.len() - 1].is_ascii_digit()
+    {
+        return false;
+    }
+    let mut has_alpha = false;
+    let mut prev_dot = false;
+    for &b in host {
+        if b.is_ascii_lowercase() {
+            has_alpha = true;
+            prev_dot = false;
+        } else if b.is_ascii_digit() || b == b'-' {
+            prev_dot = false;
+        } else if b == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+        } else {
+            return false;
+        }
+    }
+    if !has_alpha {
+        return false;
+    }
+    let path_and_more = &bytes[slash..];
+    let mut prev = b'/';
+    for &b in &path_and_more[1..] {
+        if !(0x21..=0x7E).contains(&b)
+            || matches!(b, b'\\' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'^')
+        {
+            return false;
+        }
+        if prev == b'/' && b == b'.' {
+            return false;
+        }
+        prev = b;
+    }
+    true
 }
 
 #[inline]
@@ -1492,10 +1588,14 @@ fn is_clean_root_relative_ascii(raw: &str) -> bool {
     true
 }
 
-fn safe_url_with_base(raw: &str, base: Option<&ParsedBaseUrl>) -> Option<String> {
+fn safe_url_with_base<'a>(raw: &'a str, base: Option<&ParsedBaseUrl>) -> Option<Cow<'a, str>> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
+    }
+    // Zero-alloc fast path for clean canonical `http(s)://host/path` ASCII URLs.
+    if is_clean_absolute_http_ascii(raw) {
+        return Some(Cow::Borrowed(raw));
     }
     // Browsers normalize backslashes into separators for special schemes.
     // Do not let a seemingly relative URL turn into an authority-bearing URL.
@@ -1515,7 +1615,7 @@ fn safe_url_with_base(raw: &str, base: Option<&ParsedBaseUrl>) -> Option<String>
             return (matches!(parsed.scheme(), "http" | "https")
                 && parsed.username().is_empty()
                 && parsed.password().is_none())
-            .then(|| parsed.to_string());
+            .then(|| Cow::Owned(parsed.to_string()));
         }
     }
     // A protocol-relative reference is an absolute authority URL in a browser.
@@ -1540,7 +1640,7 @@ fn safe_url_with_base(raw: &str, base: Option<&ParsedBaseUrl>) -> Option<String>
             let mut out = String::with_capacity(origin.len() + raw.len());
             out.push_str(origin);
             out.push_str(raw);
-            return Some(out);
+            return Some(Cow::Owned(out));
         }
         return base
             .url
@@ -1551,9 +1651,9 @@ fn safe_url_with_base(raw: &str, base: Option<&ParsedBaseUrl>) -> Option<String>
                     && u.username().is_empty()
                     && u.password().is_none()
             })
-            .map(|u| u.to_string());
+            .map(|u| Cow::Owned(u.to_string()));
     }
-    Some(raw.to_owned())
+    Some(Cow::Borrowed(raw))
 }
 
 #[inline]
@@ -1692,10 +1792,10 @@ fn is_permalink_anchor_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> boo
     let Some(href) = dom.attr(id, "href") else {
         return false;
     };
-    let href_trimmed = href.trim();
-    if !href_trimmed.starts_with('#') && !href_trimmed.contains('#') {
+    if !href.as_bytes().contains(&b'#') {
         return false;
     }
+    let href_trimmed = href.trim();
     let children = dom.children(id);
     // Fast path for the common case: a single text node child (zero Vec/String allocation).
     if children.len() == 1 {
@@ -2054,16 +2154,13 @@ pub(crate) fn sanitized_html_with_base(
                     output.push('<');
                     output.push_str(tag);
                     for (name, value) in &node.attrs {
-                        let safe_value: Option<std::borrow::Cow<'_, str>> =
-                            match (tag, name.as_ref()) {
-                                ("a", "href") | ("img", "src") => {
-                                    safe_url_with_base(value, base_url).map(std::borrow::Cow::Owned)
-                                }
-                                ("img", "alt") | (_, "title") | (_, "lang") => {
-                                    Some(std::borrow::Cow::Borrowed(value.as_str()))
-                                }
-                                _ => None,
-                            };
+                        let safe_value: Option<Cow<'_, str>> = match (tag, name.as_ref()) {
+                            ("a", "href") | ("img", "src") => safe_url_with_base(value, base_url),
+                            ("img", "alt") | (_, "title") | (_, "lang") => {
+                                Some(Cow::Borrowed(value.as_str()))
+                            }
+                            _ => None,
+                        };
                         if let Some(value) = safe_value {
                             output.push(' ');
                             output.push_str(name);
@@ -2189,7 +2286,18 @@ pub(crate) fn dom_to_markdown_with_base(
                         break;
                     }
                     let start = i;
-                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if b.is_ascii_whitespace() {
+                            if b == b' '
+                                && i + 1 < bytes.len()
+                                && !bytes[i + 1].is_ascii_whitespace()
+                            {
+                                i += 2;
+                                continue;
+                            }
+                            break;
+                        }
                         i += 1;
                     }
                     if !wrote_any {
@@ -2232,7 +2340,7 @@ pub(crate) fn dom_to_markdown_with_base(
         CloseHeading,
         CloseWrap(&'static str, usize, usize), // (close_marker, start_len_before_open, open_len)
         CloseCode(usize, usize),
-        CloseLink(Option<String>, Option<&'a str>, usize, usize),
+        CloseLink(Option<Cow<'a, str>>, Option<&'a str>, usize, usize),
         CloseQ,
         CloseBlockquote,
         CloseList,
@@ -2359,11 +2467,27 @@ pub(crate) fn dom_to_markdown_with_base(
             }
             Frame::CloseCell(start_len) => {
                 w.inline_depth = w.inline_depth.saturating_sub(1);
-                // Replace any newlines inside cell with spaces
-                if w.out.len() > start_len && w.out[start_len..].contains('\n') {
-                    let fixed = w.out[start_len..].replace('\n', " ");
-                    w.out.truncate(start_len);
-                    w.out.push_str(fixed.trim());
+                // Replace any newlines inside cell with spaces in-place (zero allocation).
+                if w.out.len() > start_len && w.out.as_bytes()[start_len..].contains(&b'\n') {
+                    // SAFETY: replacing ASCII `b'\n'` with ASCII `b' '` preserves UTF-8 validity.
+                    unsafe {
+                        for b in &mut w.out.as_bytes_mut()[start_len..] {
+                            if *b == b'\n' {
+                                *b = b' ';
+                            }
+                        }
+                    }
+                    let slice = &w.out[start_len..];
+                    let trimmed_start = slice.len() - slice.trim_start().len();
+                    let trimmed_end = slice.trim_end().len();
+                    if trimmed_start >= trimmed_end {
+                        w.out.truncate(start_len);
+                    } else {
+                        w.out.truncate(start_len + trimmed_end);
+                        if trimmed_start > 0 {
+                            w.out.drain(start_len..start_len + trimmed_start);
+                        }
+                    }
                 }
                 w.out.push_str(" |");
                 w.pending_space = false;

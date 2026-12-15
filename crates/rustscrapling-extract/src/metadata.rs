@@ -53,7 +53,7 @@ pub(crate) fn extract_metadata_with_scan(
     let mut canonical = None;
     let mut time_date = None;
 
-    for &id in &scan.order {
+    for &id in &scan.meta_ids {
         let node = dom.node(id);
         match node.tag.as_ref() {
             "html" => {

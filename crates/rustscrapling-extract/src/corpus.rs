@@ -402,8 +402,7 @@ impl CorpusDocument {
             .get(..markdown.len().min(4000))
             .unwrap_or(&markdown);
         let tier = classify_primary_source_tier(&url, Some(&title), Some(sample));
-        let raw_chars = markdown.chars().count();
-        let raw_tokens = estimate_tokens(&markdown);
+        let (raw_chars, raw_tokens) = count_chars_and_tokens(&markdown);
 
         let parsed_sections = parse_markdown_sections(&markdown);
         let sections = if parsed_sections.is_empty() {
@@ -850,11 +849,11 @@ pub fn build_corpus_map(docs: &[CorpusDocument], max_key_terms: usize) -> Corpus
     let mut tier_breakdown: BTreeMap<PrimarySourceTier, usize> = BTreeMap::new();
     let mut document_index = Vec::with_capacity(docs.len());
 
-    // Corpus term frequencies (doc_freq, total_freq) for key terms.
-    let mut term_stats: HashMap<String, (usize, usize)> = HashMap::with_capacity(512);
-    let mut doc_seen_terms: HashSet<String> = HashSet::with_capacity(128);
+    // Corpus term frequencies (doc_freq, total_freq, last_doc_idx) for key terms.
+    let mut term_stats: HashMap<String, (usize, usize, usize)> = HashMap::with_capacity(512);
+    let mut word_buf = String::with_capacity(64);
 
-    for doc in docs {
+    for (doc_idx, doc) in docs.iter().enumerate() {
         total_sections += doc.sections.len();
         raw_chars += doc.raw_chars;
         raw_tokens += doc.raw_tokens;
@@ -884,16 +883,18 @@ pub fn build_corpus_map(docs: &[CorpusDocument], max_key_terms: usize) -> Corpus
         });
 
         // Sample up to 6,000 bytes per doc for fast corpus-level term frequency.
-        doc_seen_terms.clear();
         let sample = slice_utf8_prefix(&doc.markdown, 6_000);
-        for tok in extract_key_tokens(sample) {
-            let is_new_in_doc = doc_seen_terms.insert(tok.clone());
-            let entry = term_stats.entry(tok).or_insert((0, 0));
-            if is_new_in_doc {
-                entry.0 += 1;
+        stream_key_tokens(sample, &mut word_buf, |tok| {
+            if let Some(entry) = term_stats.get_mut(tok) {
+                if entry.2 != doc_idx {
+                    entry.0 += 1;
+                    entry.2 = doc_idx;
+                }
+                entry.1 += 1;
+            } else {
+                term_stats.insert(tok.to_owned(), (1, 1, doc_idx));
             }
-            entry.1 += 1;
-        }
+        });
     }
 
     let mut domain_breakdown: Vec<DomainCount> = domain_counts
@@ -908,7 +909,7 @@ pub fn build_corpus_map(docs: &[CorpusDocument], max_key_terms: usize) -> Corpus
 
     let mut key_terms: Vec<TermFrequency> = term_stats
         .into_iter()
-        .map(|(term, (doc_freq, total_freq))| TermFrequency {
+        .map(|(term, (doc_freq, total_freq, _))| TermFrequency {
             term,
             doc_freq,
             total_freq,
@@ -959,17 +960,18 @@ fn extract_l1_evidence_cards(
 
     // 1. Segment every document section into verbatim paragraphs and Markdown tables.
     let mut candidates: Vec<CandidateBlock<'_>> = Vec::with_capacity(docs.len() * 8);
+    let mut blocks_buf: Vec<(EvidenceKind, &str)> = Vec::with_capacity(16);
     let mut block_order = 0usize;
     for (doc_idx, doc) in docs.iter().enumerate() {
         for section in &doc.sections {
-            for (kind, verbatim) in split_verbatim_blocks(&section.content) {
-                let chars = verbatim.chars().count();
+            split_verbatim_blocks_into(&section.content, &mut blocks_buf);
+            for &(kind, verbatim) in &blocks_buf {
+                let (chars, est_tokens) = count_chars_and_tokens(verbatim);
                 if kind == EvidenceKind::Paragraph
                     && (chars < 28 || looks_like_boilerplate(verbatim))
                 {
                     continue;
                 }
-                let est_tokens = estimate_tokens(verbatim);
                 candidates.push(CandidateBlock {
                     doc_idx,
                     section_idx: section.section_idx,
@@ -1025,10 +1027,10 @@ fn extract_l1_evidence_cards(
             cand.bm25_score + density_bonus * 0.35
         } else {
             // Check if the section heading matches query terms when body doesn't directly.
-            let heading_low = doc.sections[cand.section_idx].heading.to_ascii_lowercase();
+            let heading = doc.sections[cand.section_idx].heading.as_str();
             let heading_hit = query_terms
                 .iter()
-                .any(|qt| heading_low.contains(qt.as_str()));
+                .any(|qt| contains_ascii_icase(heading, qt.as_str()));
             if heading_hit {
                 0.25 + density_bonus * 0.2
             } else {
@@ -1169,8 +1171,8 @@ fn extract_l1_evidence_cards(
 
 /// Split a Markdown section body into exact verbatim substrings:
 /// Markdown tables (intact) and prose paragraphs (blank-line separated).
-fn split_verbatim_blocks(content: &str) -> Vec<(EvidenceKind, &str)> {
-    let mut blocks = Vec::new();
+fn split_verbatim_blocks_into<'a>(content: &'a str, blocks: &mut Vec<(EvidenceKind, &'a str)>) {
+    blocks.clear();
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -1269,8 +1271,57 @@ fn split_verbatim_blocks(content: &str) -> Vec<(EvidenceKind, &str)> {
             blocks.push((EvidenceKind::Paragraph, slice));
         }
     }
+}
 
-    blocks
+#[inline]
+fn count_chars_and_tokens(text: &str) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    if text.is_ascii() {
+        let len = text.len();
+        return (len, len.div_ceil(4).max(1));
+    }
+    let mut ascii_chars = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for &b in text.as_bytes() {
+        if b < 0x80 {
+            ascii_chars += 1;
+        } else if b >= 0xC0 {
+            non_ascii_chars += 1;
+        }
+    }
+    let chars = ascii_chars + non_ascii_chars;
+    let tokens = (ascii_chars.div_ceil(4) + (non_ascii_chars * 2).div_ceil(3)).max(1);
+    (chars, tokens)
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first = nb[0];
+    if first < 0x80 {
+        let first_upper = first.to_ascii_uppercase();
+        let limit = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= limit {
+            let b = hb[i];
+            if (b == first || b == first_upper) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.contains(needle_lower)
+    }
 }
 
 fn peek_line(content: &str, start: usize) -> Option<&str> {
@@ -1304,7 +1355,9 @@ fn is_heading_only(slice: &str) -> bool {
 }
 
 fn looks_like_boilerplate(text: &str) -> bool {
-    let low = text.to_ascii_lowercase();
+    if text.len() >= 180 {
+        return false;
+    }
     const BOILERPLATE: &[&str] = &[
         "accept all cookies",
         "cookie policy",
@@ -1316,7 +1369,7 @@ fn looks_like_boilerplate(text: &str) -> bool {
         "skip to main content",
         "javascript is required",
     ];
-    text.len() < 180 && BOILERPLATE.iter().any(|p| low.contains(p))
+    BOILERPLATE.iter().any(|p| contains_ascii_icase(text, p))
 }
 
 fn factual_density_bonus(text: &str) -> f64 {
@@ -1333,6 +1386,237 @@ fn factual_density_bonus(text: &str) -> f64 {
     bonus
 }
 
+struct CorpusQueryIndex<'a> {
+    ascii_words: Vec<(&'a [u8], usize)>,
+    ascii_len_mask: u64,
+    ascii_first_mask: u64,
+    cjk_bigrams: Vec<(u64, usize)>,
+    cjk_first_mask: u64,
+    cjk_unigrams: Vec<(char, usize)>,
+    other_words: HashMap<&'a str, usize>,
+}
+
+impl<'a> CorpusQueryIndex<'a> {
+    fn new(query_terms: &'a [String]) -> Self {
+        let mut ascii_words = Vec::new();
+        let mut ascii_len_mask = 0u64;
+        let mut ascii_first_mask = 0u64;
+        let mut cjk_bigrams = Vec::new();
+        let mut cjk_first_mask = 0u64;
+        let mut cjk_unigrams = Vec::new();
+        let mut other_words = HashMap::new();
+
+        for (i, term) in query_terms.iter().enumerate() {
+            if term.is_ascii() {
+                let bytes = term.as_bytes();
+                if !bytes.is_empty() {
+                    ascii_words.push((bytes, i));
+                    ascii_len_mask |= 1u64 << bytes.len().min(63);
+                    ascii_first_mask |= 1u64 << (bytes[0] & 63);
+                }
+            } else {
+                let mut chars = term.chars();
+                if let Some(c1) = chars.next() {
+                    if is_cjk(c1) {
+                        match (chars.next(), chars.next()) {
+                            (None, _) => cjk_unigrams.push((c1, i)),
+                            (Some(c2), None) if is_cjk(c2) => {
+                                let key = ((c1 as u64) << 32) | (c2 as u64);
+                                cjk_bigrams.push((key, i));
+                                cjk_first_mask |= 1u64 << ((c1 as u32) & 63);
+                            }
+                            _ => {
+                                other_words.insert(term.as_str(), i);
+                            }
+                        }
+                    } else {
+                        other_words.insert(term.as_str(), i);
+                    }
+                }
+            }
+        }
+
+        Self {
+            ascii_words,
+            ascii_len_mask,
+            ascii_first_mask,
+            cjk_bigrams,
+            cjk_first_mask,
+            cjk_unigrams,
+            other_words,
+        }
+    }
+
+    #[inline]
+    fn match_ascii_raw(&self, word: &[u8], cur_tf: &mut [usize]) {
+        if self.ascii_words.is_empty() {
+            return;
+        }
+        let len_bit = 1u64 << word.len().min(63);
+        if self.ascii_len_mask & len_bit == 0 {
+            return;
+        }
+        let first_lower = word[0].to_ascii_lowercase();
+        if self.ascii_first_mask & (1u64 << (first_lower & 63)) == 0 {
+            return;
+        }
+        for &(target, q_idx) in &self.ascii_words {
+            if target.len() == word.len() && word.eq_ignore_ascii_case(target) {
+                cur_tf[q_idx] += 1;
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn match_word_lower(&self, word: &str, cur_tf: &mut [usize]) {
+        if word.is_ascii() {
+            let bytes = word.as_bytes();
+            let len_bit = 1u64 << bytes.len().min(63);
+            if self.ascii_len_mask & len_bit == 0 {
+                return;
+            }
+            if self.ascii_first_mask & (1u64 << (bytes[0] & 63)) == 0 {
+                return;
+            }
+            for &(target, q_idx) in &self.ascii_words {
+                if target == bytes {
+                    cur_tf[q_idx] += 1;
+                    return;
+                }
+            }
+        } else if !self.other_words.is_empty() {
+            if let Some(&q_idx) = self.other_words.get(word) {
+                cur_tf[q_idx] += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn match_cjk_bigram(&self, prev: char, cur: char, cur_tf: &mut [usize]) {
+        if self.cjk_first_mask & (1u64 << ((prev as u32) & 63)) == 0 {
+            return;
+        }
+        let key = ((prev as u64) << 32) | (cur as u64);
+        for &(target, q_idx) in &self.cjk_bigrams {
+            if target == key {
+                cur_tf[q_idx] += 1;
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn match_cjk_unigram(&self, c: char, cur_tf: &mut [usize]) {
+        for &(target, q_idx) in &self.cjk_unigrams {
+            if target == c {
+                cur_tf[q_idx] += 1;
+                return;
+            }
+        }
+    }
+}
+
+fn stream_tokenize_bm25_counts(
+    input: &str,
+    q_index: &CorpusQueryIndex<'_>,
+    word_buf: &mut String,
+    cur_tf: &mut [usize],
+) -> usize {
+    if input.is_ascii() {
+        let bytes = input.as_bytes();
+        let mut total_tokens = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            total_tokens += 1;
+            q_index.match_ascii_raw(&bytes[start..i], cur_tf);
+        }
+        return total_tokens;
+    }
+
+    let mut total_tokens = 0usize;
+    let mut prev_cjk: Option<char> = None;
+    let mut cjk_run_len = 0usize;
+
+    let flush_word = |word: &mut String, total: &mut usize, tf: &mut [usize]| {
+        if !word.is_empty() {
+            *total += 1;
+            q_index.match_word_lower(word.as_str(), tf);
+            word.clear();
+        }
+    };
+
+    word_buf.clear();
+    for raw_c in input.chars() {
+        if raw_c.is_ascii() {
+            if cjk_run_len == 1 {
+                total_tokens += 1;
+                q_index.match_cjk_unigram(prev_cjk.unwrap(), cur_tf);
+            }
+            cjk_run_len = 0;
+            prev_cjk = None;
+            let c = raw_c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() {
+                word_buf.push(c);
+            } else {
+                flush_word(word_buf, &mut total_tokens, cur_tf);
+            }
+        } else if is_cjk(raw_c) {
+            flush_word(word_buf, &mut total_tokens, cur_tf);
+            if let Some(prev) = prev_cjk {
+                total_tokens += 1;
+                q_index.match_cjk_bigram(prev, raw_c, cur_tf);
+            }
+            prev_cjk = Some(raw_c);
+            cjk_run_len += 1;
+        } else {
+            for c in raw_c.to_lowercase() {
+                if is_cjk(c) {
+                    flush_word(word_buf, &mut total_tokens, cur_tf);
+                    if let Some(prev) = prev_cjk {
+                        total_tokens += 1;
+                        q_index.match_cjk_bigram(prev, c, cur_tf);
+                    }
+                    prev_cjk = Some(c);
+                    cjk_run_len += 1;
+                } else if c.is_alphanumeric() {
+                    if cjk_run_len == 1 {
+                        total_tokens += 1;
+                        q_index.match_cjk_unigram(prev_cjk.unwrap(), cur_tf);
+                    }
+                    cjk_run_len = 0;
+                    prev_cjk = None;
+                    word_buf.push(c);
+                } else {
+                    if cjk_run_len == 1 {
+                        total_tokens += 1;
+                        q_index.match_cjk_unigram(prev_cjk.unwrap(), cur_tf);
+                    }
+                    cjk_run_len = 0;
+                    prev_cjk = None;
+                    flush_word(word_buf, &mut total_tokens, cur_tf);
+                }
+            }
+        }
+    }
+    if cjk_run_len == 1 {
+        total_tokens += 1;
+        q_index.match_cjk_unigram(prev_cjk.unwrap(), cur_tf);
+    }
+    flush_word(word_buf, &mut total_tokens, cur_tf);
+    total_tokens
+}
+
 /// Okapi BM25 (`k1 = 1.2, b = 0.75`) over candidate blocks using fast streaming counts.
 fn score_candidates_bm25(candidates: &mut [CandidateBlock<'_>], query_terms: &[String]) {
     let q_len = query_terms.len();
@@ -1341,32 +1625,22 @@ fn score_candidates_bm25(candidates: &mut [CandidateBlock<'_>], query_terms: &[S
         return;
     }
 
+    let q_index = CorpusQueryIndex::new(query_terms);
     let mut df = vec![0usize; q_len];
     let mut doc_lengths = Vec::with_capacity(n_docs);
     let mut total_tokens = 0usize;
     let mut doc_tf_ranges = Vec::with_capacity(n_docs);
     let mut sparse_tfs: Vec<(usize, usize)> = Vec::with_capacity(n_docs * 2);
     let mut cur_tf = vec![0usize; q_len];
-
-    // Fast lookup map for query terms.
-    let q_map: HashMap<&str, usize> = query_terms
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.as_str(), i))
-        .collect();
+    let mut word_buf = String::with_capacity(64);
 
     for cand in candidates.iter() {
         cur_tf.fill(0);
-        let tokens = tokenize_bm25(cand.verbatim);
-        let doc_len = tokens.len();
+        let doc_len =
+            stream_tokenize_bm25_counts(cand.verbatim, &q_index, &mut word_buf, &mut cur_tf);
         doc_lengths.push(doc_len);
         total_tokens += doc_len;
 
-        for tok in &tokens {
-            if let Some(&q_idx) = q_map.get(tok.as_str()) {
-                cur_tf[q_idx] += 1;
-            }
-        }
         let start = sparse_tfs.len();
         for (q_idx, &freq) in cur_tf.iter().enumerate() {
             if freq > 0 {
@@ -1406,33 +1680,126 @@ fn score_candidates_bm25(candidates: &mut [CandidateBlock<'_>], query_terms: &[S
 }
 
 /// Compute a 64-bit SimHash fingerprint over word/CJK shingles with zero heap
-/// accumulator allocations.
+/// allocations.
 pub fn compute_simhash64(text: &str) -> u64 {
     let mut weights = [0i32; 64];
     let mut shingle_count = 0usize;
+    let mut prev_hash: Option<u64> = None;
 
-    let mut add_hash = |h: u64| {
+    let mut feed_token_hash = |h: u64| {
+        let combined = if let Some(ph) = prev_hash {
+            ph.rotate_left(7) ^ h
+        } else {
+            h
+        };
+        prev_hash = Some(h);
         shingle_count += 1;
         for (bit, weight) in weights.iter_mut().enumerate() {
-            if (h >> bit) & 1 == 1 {
-                *weight += 1;
-            } else {
-                *weight -= 1;
-            }
+            *weight += (((combined >> bit) & 1) as i32) * 2 - 1;
         }
     };
 
-    // Stream tokens and hash overlapping 2-word shingles + individual tokens.
-    let mut prev_hash: Option<u64> = None;
-    for tok in tokenize_bm25(text) {
-        let h = fnv1a64(tok.as_bytes());
-        if let Some(ph) = prev_hash {
-            let combined = ph.rotate_left(7) ^ h;
-            add_hash(combined);
-        } else {
-            add_hash(h);
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            let mut hash = FNV_OFFSET_BASIS;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                hash ^= u64::from(bytes[i].to_ascii_lowercase());
+                hash = hash.wrapping_mul(FNV_PRIME);
+                i += 1;
+            }
+            if i > start {
+                feed_token_hash(hash);
+            }
         }
-        prev_hash = Some(h);
+    } else {
+        let mut word_hash = FNV_OFFSET_BASIS;
+        let mut word_len = 0usize;
+        let mut prev_cjk: Option<char> = None;
+        let mut cjk_run_len = 0usize;
+
+        macro_rules! flush_word {
+            () => {
+                if word_len > 0 {
+                    feed_token_hash(word_hash);
+                    word_hash = FNV_OFFSET_BASIS;
+                    word_len = 0;
+                }
+            };
+        }
+        macro_rules! flush_cjk {
+            () => {
+                if cjk_run_len == 1 {
+                    let mut buf = [0u8; 4];
+                    let s = prev_cjk.unwrap().encode_utf8(&mut buf);
+                    feed_token_hash(fnv1a64(s.as_bytes()));
+                }
+                cjk_run_len = 0;
+                prev_cjk = None;
+            };
+        }
+        macro_rules! push_cjk {
+            ($c:expr) => {
+                flush_word!();
+                if let Some(prev) = prev_cjk {
+                    let mut buf = [0u8; 8];
+                    let n1 = prev.encode_utf8(&mut buf[..4]).len();
+                    let n2 = $c.encode_utf8(&mut buf[n1..n1 + 4]).len();
+                    feed_token_hash(fnv1a64(&buf[..n1 + n2]));
+                }
+                prev_cjk = Some($c);
+                cjk_run_len += 1;
+            };
+        }
+
+        for raw_c in text.chars() {
+            if raw_c.is_ascii() {
+                flush_cjk!();
+                let b = (raw_c as u8).to_ascii_lowercase();
+                if b.is_ascii_alphanumeric() {
+                    word_hash ^= u64::from(b);
+                    word_hash = word_hash.wrapping_mul(FNV_PRIME);
+                    word_len += 1;
+                } else {
+                    flush_word!();
+                }
+            } else if is_cjk(raw_c) {
+                push_cjk!(raw_c);
+            } else {
+                for c in raw_c.to_lowercase() {
+                    if is_cjk(c) {
+                        push_cjk!(c);
+                    } else if c.is_alphanumeric() {
+                        flush_cjk!();
+                        let mut buf = [0u8; 4];
+                        for &b in c.encode_utf8(&mut buf).as_bytes() {
+                            word_hash ^= u64::from(b);
+                            word_hash = word_hash.wrapping_mul(FNV_PRIME);
+                        }
+                        word_len += 1;
+                    } else {
+                        flush_cjk!();
+                        flush_word!();
+                    }
+                }
+            }
+        }
+        if cjk_run_len == 1 {
+            let mut buf = [0u8; 4];
+            let s = prev_cjk.unwrap().encode_utf8(&mut buf);
+            feed_token_hash(fnv1a64(s.as_bytes()));
+        }
+        if word_len > 0 {
+            feed_token_hash(word_hash);
+        }
     }
 
     if shingle_count == 0 {
@@ -1467,6 +1834,22 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 fn normalized_fnv1a64(text: &str) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
     let mut prev_ws = true;
+    if text.is_ascii() {
+        for &b in text.as_bytes() {
+            if b.is_ascii_whitespace() {
+                if !prev_ws {
+                    hash ^= u64::from(b' ');
+                    hash = hash.wrapping_mul(FNV_PRIME);
+                    prev_ws = true;
+                }
+            } else {
+                prev_ws = false;
+                hash ^= u64::from(b.to_ascii_lowercase());
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+        return hash;
+    }
     for ch in text.chars() {
         if ch.is_whitespace() {
             if !prev_ws {
@@ -1476,11 +1859,16 @@ fn normalized_fnv1a64(text: &str) -> u64 {
             }
         } else {
             prev_ws = false;
-            for lower in ch.to_lowercase() {
-                let mut buf = [0u8; 4];
-                for &b in lower.encode_utf8(&mut buf).as_bytes() {
-                    hash ^= u64::from(b);
-                    hash = hash.wrapping_mul(FNV_PRIME);
+            if ch.is_ascii() {
+                hash ^= u64::from((ch as u8).to_ascii_lowercase());
+                hash = hash.wrapping_mul(FNV_PRIME);
+            } else {
+                for lower in ch.to_lowercase() {
+                    let mut buf = [0u8; 4];
+                    for &b in lower.encode_utf8(&mut buf).as_bytes() {
+                        hash ^= u64::from(b);
+                        hash = hash.wrapping_mul(FNV_PRIME);
+                    }
                 }
             }
         }
@@ -1557,27 +1945,187 @@ fn tokenize_bm25(input: &str) -> Vec<String> {
     out
 }
 
-fn extract_key_tokens(sample: &str) -> Vec<String> {
-    const STOPWORDS: &[&str] = &[
-        "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "have", "has",
-        "had", "not", "but", "can", "will", "into", "more", "than", "their", "they", "them",
-        "which", "when", "where", "what", "who", "how", "also", "been", "being", "about", "over",
-        "such", "only", "most", "some", "other", "each", "used", "using", "http", "https", "www",
-        "com", "org", "html", "true", "false", "null", "none",
-    ];
-    tokenize_bm25(sample)
-        .into_iter()
-        .filter(|t| {
-            let is_ascii_word = t.is_ascii();
-            if is_ascii_word {
-                t.len() >= 3
-                    && !t.bytes().all(|b| b.is_ascii_digit())
-                    && !STOPWORDS.contains(&t.as_str())
-            } else {
-                t.chars().count() >= 2
+#[inline]
+fn is_key_stopword(b: &[u8]) -> bool {
+    match b.len() {
+        3 => matches!(
+            b,
+            b"the"
+                | b"and"
+                | b"for"
+                | b"are"
+                | b"was"
+                | b"has"
+                | b"had"
+                | b"not"
+                | b"but"
+                | b"can"
+                | b"who"
+                | b"how"
+                | b"www"
+                | b"com"
+                | b"org"
+        ),
+        4 => matches!(
+            b,
+            b"that"
+                | b"this"
+                | b"with"
+                | b"from"
+                | b"were"
+                | b"have"
+                | b"will"
+                | b"into"
+                | b"more"
+                | b"than"
+                | b"they"
+                | b"them"
+                | b"when"
+                | b"what"
+                | b"also"
+                | b"been"
+                | b"over"
+                | b"such"
+                | b"only"
+                | b"most"
+                | b"some"
+                | b"each"
+                | b"used"
+                | b"http"
+                | b"html"
+                | b"true"
+                | b"null"
+                | b"none"
+        ),
+        5 => matches!(
+            b,
+            b"their"
+                | b"which"
+                | b"where"
+                | b"being"
+                | b"about"
+                | b"other"
+                | b"using"
+                | b"https"
+                | b"false"
+        ),
+        _ => false,
+    }
+}
+
+fn stream_key_tokens<F: FnMut(&str)>(sample: &str, word_buf: &mut String, mut emit: F) {
+    if sample.is_ascii() {
+        let bytes = sample.as_bytes();
+        let mut stack_buf = [0u8; 64];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
             }
-        })
-        .collect()
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            let mut all_digits = true;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                if !bytes[i].is_ascii_digit() {
+                    all_digits = false;
+                }
+                i += 1;
+            }
+            let len = i - start;
+            if len < 3 || all_digits {
+                continue;
+            }
+            if len <= stack_buf.len() {
+                for (dst, &src) in stack_buf[..len].iter_mut().zip(&bytes[start..i]) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let lower = &stack_buf[..len];
+                if !is_key_stopword(lower) {
+                    // SAFETY: `lower` contains only ASCII lowercase alphanumeric bytes.
+                    emit(unsafe { std::str::from_utf8_unchecked(lower) });
+                }
+            } else {
+                word_buf.clear();
+                for &b in &bytes[start..i] {
+                    word_buf.push(b.to_ascii_lowercase() as char);
+                }
+                emit(word_buf.as_str());
+            }
+        }
+        return;
+    }
+
+    let mut prev_cjk: Option<char> = None;
+    let mut cjk_run_len = 0usize;
+    word_buf.clear();
+
+    macro_rules! flush_word {
+        () => {
+            if !word_buf.is_empty() {
+                let accept = if word_buf.is_ascii() {
+                    let b = word_buf.as_bytes();
+                    b.len() >= 3 && !b.iter().all(u8::is_ascii_digit) && !is_key_stopword(b)
+                } else {
+                    word_buf.chars().count() >= 2
+                };
+                if accept {
+                    emit(word_buf.as_str());
+                }
+                word_buf.clear();
+            }
+        };
+    }
+    macro_rules! flush_cjk {
+        () => {
+            // Single CJK char has char count 1 (< 2), so only bigrams are emitted.
+            cjk_run_len = 0;
+            prev_cjk = None;
+        };
+    }
+    macro_rules! push_cjk {
+        ($c:expr) => {
+            flush_word!();
+            if let Some(prev) = prev_cjk {
+                let mut buf = [0u8; 8];
+                let n1 = prev.encode_utf8(&mut buf[..4]).len();
+                let n2 = $c.encode_utf8(&mut buf[n1..n1 + 4]).len();
+                // SAFETY: `buf[..n1 + n2]` holds two valid UTF-8 encoded `char`s.
+                emit(unsafe { std::str::from_utf8_unchecked(&buf[..n1 + n2]) });
+            }
+            prev_cjk = Some($c);
+            cjk_run_len += 1;
+        };
+    }
+
+    for raw_c in sample.chars() {
+        if raw_c.is_ascii() {
+            flush_cjk!();
+            let c = raw_c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() {
+                word_buf.push(c);
+            } else {
+                flush_word!();
+            }
+        } else if is_cjk(raw_c) {
+            push_cjk!(raw_c);
+        } else {
+            for c in raw_c.to_lowercase() {
+                if is_cjk(c) {
+                    push_cjk!(c);
+                } else if c.is_alphanumeric() {
+                    flush_cjk!();
+                    word_buf.push(c);
+                } else {
+                    flush_cjk!();
+                    flush_word!();
+                }
+            }
+        }
+    }
+    let _ = (cjk_run_len, prev_cjk);
+    flush_word!();
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

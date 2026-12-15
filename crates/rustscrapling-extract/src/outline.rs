@@ -78,16 +78,20 @@ struct Fence {
 
 /// Deterministic lightweight token count heuristic (ASCII ~4 chars/tok,
 /// non-ASCII ~1.5 chars/tok).
+#[inline]
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
+    if text.is_ascii() {
+        return text.len().div_ceil(4).max(1);
+    }
     let mut ascii_chars = 0usize;
     let mut non_ascii_chars = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
+    for &b in text.as_bytes() {
+        if b < 0x80 {
             ascii_chars += 1;
-        } else {
+        } else if b >= 0xC0 {
             non_ascii_chars += 1;
         }
     }
