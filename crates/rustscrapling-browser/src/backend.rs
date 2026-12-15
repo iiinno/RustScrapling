@@ -19,7 +19,10 @@ use crate::{CONTENT_WAIT_MS, READY_LOAD_GRACE};
 /// Quiet window (no in-flight data/script/stylesheet requests, no DOM/text
 /// mutations, no main-frame navigation) after which a direct Chrome session can
 /// exit thin-page `content_wait` early without paying Obscura's 8 s D-048 floor.
-pub const CHROME_THIN_PAGE_QUIET: Duration = Duration::from_millis(1_500);
+/// Stays above `CHROME_SPA_HYDRATION_GRACE` (600 ms) so late-hydrated SPAs
+/// still have their full hydration window, while letting static/clean pages
+/// finish in <1.5 s end-to-end.
+pub const CHROME_THIN_PAGE_QUIET: Duration = Duration::from_millis(900);
 
 /// Probe grace period for direct Chrome navigations. Chrome answers
 /// `Page.navigate` as soon as the navigation commits rather than holding it

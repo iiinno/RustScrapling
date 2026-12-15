@@ -33,6 +33,9 @@ pub const CHROME_RICH_FAST_EXIT_TEXT: u64 = 400;
 /// SPA shell (`text < THIN_PAGE_TEXT`), so late-hydrated SPAs that kick off a
 /// microtask/fetch right after `load` are still caught.
 pub const CHROME_SPA_HYDRATION_GRACE: Duration = Duration::from_millis(600);
+/// Tighter post-load poll cadence for direct Chrome sessions so stabilized
+/// pages exit within ~120 ms instead of waiting a full 300 ms Obscura tick.
+pub const CHROME_CONTENT_POLL: Duration = Duration::from_millis(120);
 
 /// Pure verdict from [`evaluate_content_readiness`] describing whether
 /// post-load content wait should exit immediately or continue polling.
@@ -67,6 +70,7 @@ impl FastExitVerdict {
 /// Direct Chrome sessions exit immediately once rich content stabilizes (never
 /// paying Obscura's 8 s D-048 floor), while still waiting for late-hydrated
 /// SPAs whose DOM is empty/mutating or whose data/script fetches are in flight.
+#[inline]
 pub fn evaluate_content_readiness(
     backend: BrowserBackend,
     elapsed: Duration,
@@ -75,24 +79,25 @@ pub fn evaluate_content_readiness(
     in_flight: bool,
     quiet: Duration,
 ) -> FastExitVerdict {
-    let caps = backend.capabilities();
     if elapsed.as_millis() >= MAX_ACTIVE_CONTENT_WAIT_MS as u128 {
         return FastExitVerdict::ExitBudget;
     }
 
-    let nodes_mutating = snap.nodes.is_some() && last_nodes.is_some() && snap.nodes != last_nodes;
-    let text = snap.text.unwrap_or(0);
+    let nodes_mutating = match (snap.nodes, last_nodes) {
+        (Some(cur), Some(prev)) => cur != prev,
+        _ => false,
+    };
+    let text = match snap.text {
+        Some(len) => {
+            if len >= CHROME_RICH_FAST_EXIT_TEXT || (len >= THIN_PAGE_TEXT && !nodes_mutating) {
+                return FastExitVerdict::ExitRich;
+            }
+            len
+        }
+        None => 0,
+    };
 
-    // Rich content already rendered: exit immediately on any backend once
-    // text crosses THIN_PAGE_TEXT (or CHROME_RICH_FAST_EXIT_TEXT when Chrome).
-    if snap
-        .text
-        .is_some_and(|len| len >= CHROME_RICH_FAST_EXIT_TEXT)
-        || (snap.text.is_some_and(|len| len >= THIN_PAGE_TEXT) && !nodes_mutating)
-    {
-        return FastExitVerdict::ExitRich;
-    }
-
+    let caps = backend.capabilities();
     if let Some(quiet_exit) = caps.thin_page_quiet_exit {
         // Direct Chrome fast-exit path: never pay Obscura's 8 s D-048 floor,
         // but protect late-hydrated SPAs (empty shell, mutating DOM, or
@@ -309,6 +314,81 @@ mod tests {
         assert_eq!(
             extension_reason(Duration::from_secs(9), true, Duration::from_millis(500)),
             Some("requests+dom")
+        );
+    }
+
+    #[test]
+    fn chrome_fast_exit_exits_rich_immediately_and_protects_hydrating_spas() {
+        let rich = PageActivity {
+            text: Some(CHROME_RICH_FAST_EXIT_TEXT),
+            nodes: Some(120),
+        };
+        assert_eq!(
+            evaluate_content_readiness(
+                BrowserBackend::Chrome,
+                Duration::from_millis(120),
+                rich,
+                Some(100),
+                true,
+                Duration::ZERO,
+            ),
+            FastExitVerdict::ExitRich
+        );
+
+        // Empty SPA shell inside 600ms grace keeps waiting even if idle.
+        let thin_spa = PageActivity {
+            text: Some(12),
+            nodes: Some(15),
+        };
+        assert_eq!(
+            evaluate_content_readiness(
+                BrowserBackend::Chrome,
+                Duration::from_millis(400),
+                thin_spa,
+                Some(15),
+                false,
+                Duration::from_millis(900),
+            ),
+            FastExitVerdict::WaitHydration
+        );
+
+        // After hydration grace + 900ms quiet with no in-flight requests: exits settled.
+        assert_eq!(
+            evaluate_content_readiness(
+                BrowserBackend::Chrome,
+                Duration::from_millis(950),
+                thin_spa,
+                Some(15),
+                false,
+                crate::CHROME_THIN_PAGE_QUIET,
+            ),
+            FastExitVerdict::ExitSettled
+        );
+
+        // In-flight request keeps Chrome waiting.
+        assert_eq!(
+            evaluate_content_readiness(
+                BrowserBackend::Chrome,
+                Duration::from_millis(950),
+                thin_spa,
+                Some(15),
+                true,
+                crate::CHROME_THIN_PAGE_QUIET,
+            ),
+            FastExitVerdict::WaitInFlight
+        );
+
+        // Obscura still honors the full 8s D-048 base floor on thin pages.
+        assert_eq!(
+            evaluate_content_readiness(
+                BrowserBackend::Obscura,
+                Duration::from_secs(2),
+                thin_spa,
+                Some(15),
+                false,
+                crate::CHROME_THIN_PAGE_QUIET,
+            ),
+            FastExitVerdict::WaitBaseFloor
         );
     }
 }

@@ -143,6 +143,53 @@ impl LaunchOptions {
     }
 }
 
+/// Chromium background-subsystem diet switches applied by default to cut
+/// cold-launch latency and Peak RSS while preserving 100% stealth parity
+/// (never adding bot-flagged switches such as `--disable-web-security` or
+/// `--enable-automation`, and never weakening sandbox or `headless=new`).
+pub const CHROME_DIET_BASE_FLAGS: &[&str] = &[
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-domain-reliability",
+    "--disable-sync",
+    "--metrics-recording-only",
+    "--mute-audio",
+    "--disable-extensions",
+    "--disable-hang-monitor",
+    "--disable-client-side-phishing-detection",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
+];
+
+/// Default renderer process cap to bound multi-process Peak RSS without
+/// breaking OOPIF/Turnstile iframes (callers may override via `extra_args`).
+pub const CHROME_DEFAULT_RENDERER_PROCESS_LIMIT: &str = "--renderer-process-limit=2";
+
+#[inline]
+fn is_chrome_diet_base_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--no-first-run"
+            | "--no-default-browser-check"
+            | "--disable-background-networking"
+            | "--disable-component-update"
+            | "--disable-default-apps"
+            | "--disable-domain-reliability"
+            | "--disable-sync"
+            | "--metrics-recording-only"
+            | "--mute-audio"
+            | "--disable-extensions"
+            | "--disable-hang-monitor"
+            | "--disable-client-side-phishing-detection"
+            | "--disable-popup-blocking"
+            | "--disable-prompt-on-repost"
+            | "about:blank"
+    )
+}
+
 /// Build the Chromium command-line arguments for a [`LaunchOptions`] launch
 /// (excluding destination-guard switches appended right after). `--no-sandbox`
 /// is never added unless `options.no_sandbox` is explicitly `true` (D-011).
@@ -155,12 +202,12 @@ pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String
     let effective_profile = options.user_data_dir.as_deref().unwrap_or(profile);
     let persistent = options.user_data_dir.is_some();
     let merged_extra = merge_feature_switches(&options.extra_args);
-    let mut args = Vec::with_capacity(11 + merged_extra.len());
+    let mut args = Vec::with_capacity(CHROME_DIET_BASE_FLAGS.len() + 10 + merged_extra.len());
     args.push(format!("--user-data-dir={}", effective_profile.display()));
     args.push("--remote-debugging-port=0".to_owned());
-    args.push("--no-first-run".to_owned());
-    args.push("--no-default-browser-check".to_owned());
-    args.push("--disable-background-networking".to_owned());
+    for &flag in CHROME_DIET_BASE_FLAGS {
+        args.push(flag.to_owned());
+    }
     args.push(window_size_switch().to_owned());
     args.push("about:blank".to_owned());
     if options.headless {
@@ -171,18 +218,14 @@ pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String
     }
     let mut has_blink_automation = false;
     let mut has_no_sandbox = false;
+    let mut has_renderer_limit = false;
+    let mut has_password_store = false;
+    let mut has_mock_keychain = false;
     for arg in merged_extra {
         if arg == "--enable-automation" {
             continue;
         }
-        if matches!(
-            arg.as_str(),
-            "--no-first-run"
-                | "--no-default-browser-check"
-                | "--disable-background-networking"
-                | "about:blank"
-        ) || (options.headless && arg == "--headless=new")
-        {
+        if is_chrome_diet_base_flag(&arg) || (options.headless && arg == "--headless=new") {
             continue;
         }
         if persistent {
@@ -195,6 +238,12 @@ pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String
         }
         if arg == "--no-sandbox" {
             has_no_sandbox = true;
+        } else if arg.starts_with("--renderer-process-limit=") {
+            has_renderer_limit = true;
+        } else if arg.starts_with("--password-store=") {
+            has_password_store = true;
+        } else if arg == "--use-mock-keychain" {
+            has_mock_keychain = true;
         }
         if let Some(rest) = arg.strip_prefix("--disable-blink-features=") {
             has_blink_automation = true;
@@ -212,6 +261,17 @@ pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String
             continue;
         }
         args.push(arg);
+    }
+    if !has_renderer_limit {
+        args.push(CHROME_DEFAULT_RENDERER_PROCESS_LIMIT.to_owned());
+    }
+    if !persistent {
+        if !has_password_store {
+            args.push("--password-store=basic".to_owned());
+        }
+        if !has_mock_keychain {
+            args.push("--use-mock-keychain".to_owned());
+        }
     }
     if !has_blink_automation {
         args.push("--disable-blink-features=AutomationControlled".to_owned());
@@ -524,6 +584,8 @@ async fn wait_after_load(
                 let mut logged_extension: Option<&'static str> = None;
                 let poll = if after_solve {
                     SOLVED_CONTENT_POLL
+                } else if page.capabilities().thin_page_quiet_exit.is_some() {
+                    content_wait::CHROME_CONTENT_POLL
                 } else {
                     CONTENT_POLL
                 };
@@ -2499,6 +2561,17 @@ impl BrowserPage {
             // in "loading" still times out at the caller's deadline.
             let mut ready_poll: Option<tokio::time::Instant> = None;
             let mut tracker = nav_ready::NavReadinessTracker::default();
+            let chrome_fast_exit = self.capabilities().supports_isolated_world;
+            let ready_load_grace = if chrome_fast_exit {
+                nav_ready::CHROME_READY_LOAD_GRACE
+            } else {
+                READY_LOAD_GRACE
+            };
+            let ready_poll_interval = if chrome_fast_exit {
+                nav_ready::CHROME_READY_POLL_INTERVAL
+            } else {
+                READY_POLL_INTERVAL
+            };
             loop {
                 let received = {
                     let recv = receiver.recv();
@@ -2527,12 +2600,28 @@ impl BrowserPage {
                             0
                         };
                         let readiness = match self.probe_post_commit_readiness(probe_budget).await {
-                            Some(Ok(probe)) => tracker.observe_post_commit(
-                                &probe,
-                                url,
-                                prior_url.as_deref(),
-                                stable_loading_probes,
-                            ),
+                            Some(Ok(probe)) => {
+                                if chrome_fast_exit && allow_early_ready {
+                                    let in_flight = if self.network_enabled {
+                                        !self.snapshot_in_flight().await.is_empty()
+                                    } else {
+                                        false
+                                    };
+                                    tracker.observe_chrome_fast_exit(
+                                        &probe,
+                                        url,
+                                        prior_url.as_deref(),
+                                        in_flight,
+                                    )
+                                } else {
+                                    tracker.observe_post_commit(
+                                        &probe,
+                                        url,
+                                        prior_url.as_deref(),
+                                        stable_loading_probes,
+                                    )
+                                }
+                            }
                             Some(Err(state)) => tracker.observe_ready_state_only(Some(&state)),
                             None => {
                                 tracker.reset();
@@ -2544,7 +2633,7 @@ impl BrowserPage {
                             nav_ready::PostCommitReadiness::StableLoading => return Ok(true),
                             nav_ready::PostCommitReadiness::NotReady => {
                                 ready_poll =
-                                    Some(tokio::time::Instant::now() + READY_POLL_INTERVAL);
+                                    Some(tokio::time::Instant::now() + ready_poll_interval);
                                 continue;
                             }
                         }
@@ -2571,7 +2660,7 @@ impl BrowserPage {
                                 {
                                     committed = true;
                                     ready_poll.get_or_insert_with(|| {
-                                        tokio::time::Instant::now() + READY_LOAD_GRACE
+                                        tokio::time::Instant::now() + ready_load_grace
                                     });
                                 }
                             }
@@ -2603,7 +2692,7 @@ impl BrowserPage {
                                     if matches!(name, "commit" | "DOMContentLoaded") {
                                         committed = true;
                                         ready_poll.get_or_insert_with(|| {
-                                            tokio::time::Instant::now() + READY_LOAD_GRACE
+                                            tokio::time::Instant::now() + ready_load_grace
                                         });
                                     }
                                     if committed && name == "load" {
@@ -4016,12 +4105,12 @@ async fn private_temp_dir() -> Result<PathBuf, BrowserError> {
 /// `{"pid":..,"host":"127.0.0.1","port":N,"websocket_path":"/devtools/browser"}`
 /// once V8 is initialized and the port is bound.
 /// Startup polling backoff shared by the Obscura / Chrome ready waits:
-/// start at 10 ms and double up to the 100 ms cadence the fixed-interval
-/// loops used before, so a ready endpoint is noticed quickly without
-/// busy-spinning for the whole wait.
+/// start at 5 ms and double up to the 100 ms cadence (5, 10, 20, 40, 80, 100 ms)
+/// so a ready `DevToolsActivePort` / `ready.json` is detected faster on cold
+/// launch without busy-spinning for the whole wait.
 fn startup_poll_interval(attempt: usize) -> Duration {
-    let shift = attempt.min(4) as u32;
-    Duration::from_millis((10u64 << shift).min(100))
+    let shift = attempt.min(5) as u32;
+    Duration::from_millis((5u64 << shift).min(100))
 }
 
 async fn read_obscura_ready_file(path: &Path, child: &mut Child) -> Result<String, BrowserError> {
@@ -4283,3 +4372,61 @@ pub mod bench_support {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod launch_diet_tests {
+    use super::*;
+
+    #[test]
+    fn chrome_launch_args_applies_memory_diet_flags_without_duplicates_or_stealth_regressions() {
+        let mut options = LaunchOptions::new("/usr/bin/chromium");
+        options.extra_args = upstream_launch_args(true);
+        let args = chrome_launch_args(&options, Path::new("/tmp/ephemeral-diet"));
+
+        for &flag in CHROME_DIET_BASE_FLAGS {
+            assert_eq!(
+                args.iter().filter(|a| a.as_str() == flag).count(),
+                1,
+                "expected diet flag {flag} exactly once"
+            );
+        }
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.as_str() == CHROME_DEFAULT_RENDERER_PROCESS_LIMIT)
+                .count(),
+            1
+        );
+        assert!(args.iter().any(|a| a == "--password-store=basic"));
+        assert!(args.iter().any(|a| a == "--use-mock-keychain"));
+        assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("--disable-blink-features=")
+                && a.contains("AutomationControlled")));
+        // Never add bot-flagged or sandbox-weakening switches by default.
+        assert!(!args.iter().any(|a| a == "--disable-web-security"));
+        assert!(!args.iter().any(|a| a == "--enable-automation"));
+        assert!(!args.iter().any(|a| a == "--no-sandbox"));
+
+        // Caller-provided --renderer-process-limit overrides the default cleanly.
+        let mut custom = LaunchOptions::new("/usr/bin/chromium");
+        custom.extra_args = vec!["--renderer-process-limit=4".to_owned()];
+        let custom_args = chrome_launch_args(&custom, Path::new("/tmp/ephemeral-custom"));
+        assert_eq!(
+            custom_args
+                .iter()
+                .filter(|a| a.starts_with("--renderer-process-limit="))
+                .count(),
+            1
+        );
+        assert!(custom_args
+            .iter()
+            .any(|a| a == "--renderer-process-limit=4"));
+
+        // Startup poll backoff starts at 5 ms and caps at 100 ms.
+        assert_eq!(startup_poll_interval(0), Duration::from_millis(5));
+        assert_eq!(startup_poll_interval(1), Duration::from_millis(10));
+        assert_eq!(startup_poll_interval(5), Duration::from_millis(100));
+        assert_eq!(startup_poll_interval(20), Duration::from_millis(100));
+    }
+}
