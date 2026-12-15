@@ -44,6 +44,15 @@ enum Action {
         #[command(flatten)]
         limitbreak: crate::limitbreak::LimitBreakArgs,
     },
+    /// Open, reuse, or persist named browser/HTTP sessions hosted by the daemon.
+    Session(crate::sessions::SessionArgs),
+    /// Search recent upstream requests recorded by the daemon.
+    Network(crate::sessions::NetworkArgs),
+    /// Inspect, export, or import per-domain tier learning statistics (no URLs or bodies).
+    Learning {
+        #[command(subcommand)]
+        action: crate::cli_args::LearningAction,
+    },
 }
 
 fn config(path: Option<PathBuf>) -> DaemonConfig {
@@ -117,6 +126,18 @@ pub(crate) fn typed_error(err: &DaemonError) -> String {
 }
 
 pub fn run(args: DaemonArgs) -> Result<(), String> {
+    match args.action {
+        Action::Session(session_args) => {
+            return crate::sessions::run_session(session_args, args.state_file);
+        }
+        Action::Network(network_args) => {
+            return crate::sessions::run_network(network_args, args.state_file);
+        }
+        Action::Learning { action } => {
+            return crate::admin_cmds::run_learning(action);
+        }
+        _ => {}
+    }
     let cfg = config(args.state_file);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all().build()
@@ -145,6 +166,7 @@ pub fn run(args: DaemonArgs) -> Result<(), String> {
             Ok(())
         }),
         Action::Serve { direct, limitbreak } => runtime.block_on(serve(cfg, direct, limitbreak)),
+        Action::Session(_) | Action::Network(_) | Action::Learning { .. } => unreachable!(),
     }
 }
 

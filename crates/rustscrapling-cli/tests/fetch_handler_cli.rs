@@ -528,7 +528,13 @@ fn get_and_stdin_batch_also_use_fetch_handler() {
     let get_out = run_cli(
         &plugin_dir,
         &home_dir,
-        &["get", "https://api.example.test/repos/a/b", "--direct"],
+        &[
+            "auto",
+            "--tier",
+            "http",
+            "https://api.example.test/repos/a/b",
+            "--direct",
+        ],
     );
     assert!(
         get_out.status.success(),

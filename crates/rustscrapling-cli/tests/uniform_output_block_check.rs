@@ -132,7 +132,9 @@ fn bot_check_and_empty_pages_fail_uniformly_across_all_formats_and_commands() {
         (&empty_url, "empty"),
     ] {
         for format in ["json", "ndjson", "md", "text", "html"] {
-            let output = run_cli(&["get", url, "--direct", "--format", format]);
+            let output = run_cli(&[
+                "auto", "--tier", "http", url, "--direct", "--format", format,
+            ]);
             assert_structured_failure(
                 &output,
                 expected_kind,
@@ -183,7 +185,15 @@ fn bot_check_and_empty_pages_fail_uniformly_across_all_formats_and_commands() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let get_204 = run_cli(&["get", &no_content_url, "--direct", "--format", "json"]);
+    let get_204 = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &no_content_url,
+        "--direct",
+        "--format",
+        "json",
+    ]);
     assert!(
         get_204.status.success(),
         "get 204 should succeed, stderr={}",

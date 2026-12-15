@@ -28,7 +28,9 @@ fn cli_error_json_distinguishes_refused_tls_handshake_and_eof() {
     drop(dead_listener);
 
     let refused = run_cli_error(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         "--direct",
         "--retries",
         "0",
@@ -50,7 +52,9 @@ fn cli_error_json_distinguishes_refused_tls_handshake_and_eof() {
         }
     });
     let tls_err = run_cli_error(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         "--direct",
         "--retries",
         "0",
@@ -75,7 +79,9 @@ fn cli_error_json_distinguishes_refused_tls_handshake_and_eof() {
         }
     });
     let eof_err = run_cli_error(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         "--direct",
         "--retries",
         "0",

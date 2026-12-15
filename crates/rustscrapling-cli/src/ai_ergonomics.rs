@@ -11,72 +11,11 @@ use serde_json::{json, Value};
 
 /// Canonical CLI subcommands used for fuzzy typo recovery (`did_you_mean_subcommand`).
 pub const KNOWN_CLI_SUBCOMMANDS: &[&str] = &[
-    "auto",
-    "get",
-    "fetch",
-    "stealth",
-    "post",
-    "put",
-    "delete",
-    "md",
-    "extract",
-    "scrape",
-    "select",
-    "similar",
-    "relocate",
-    "selector-gen",
-    "research",
-    "brain",
-    "verify",
-    "map",
-    "dossier",
-    "ledger",
-    "crawl",
-    "replay",
-    "media",
-    "social",
-    "official",
-    "auth",
-    "daemon",
-    "session",
-    "network",
-    "learning",
-    "mcp",
-    "skills",
-    "shell",
-    "plugin",
-    "vault",
-    "adapter",
-    "app",
-    "install",
-    "doctor",
-    "persona",
-    "x",
+    "auto", "research", "crawl", "source", "select", "extract", "playbook", "auth", "daemon",
+    "mcp", "skills", "install", "doctor", "shell",
 ];
 
-const FORMAT_COMMANDS: &[&str] = &[
-    "auto",
-    "get",
-    "fetch",
-    "stealth",
-    "post",
-    "put",
-    "delete",
-    "md",
-    "select",
-    "similar",
-    "relocate",
-    "selector-gen",
-    "research",
-    "brain",
-    "verify",
-    "dossier",
-    "replay",
-    "media",
-    "social",
-    "official",
-    "adapter",
-];
+const FORMAT_COMMANDS: &[&str] = &["auto", "research", "crawl", "source", "select", "playbook"];
 
 const UPSTREAM_PASSTHROUGH_COMMANDS: &[&str] = &["extract", "shell"];
 
@@ -111,7 +50,9 @@ pub fn preprocess_args(raw: Vec<OsString>) -> Result<Vec<OsString>, String> {
         return Ok(staged);
     }
 
-    let supports_format_shorthand = FORMAT_COMMANDS.contains(&subcmd);
+    let sub2 = staged.get(2).and_then(|s| s.to_str()).unwrap_or("");
+    let supports_format_shorthand =
+        FORMAT_COMMANDS.contains(&subcmd) && !(subcmd == "crawl" && sub2 == "map");
     let mut has_explicit_format = false;
     let mut shorthand_flags: Vec<&'static str> = Vec::new();
     for arg in staged.iter().skip(2) {
@@ -195,13 +136,12 @@ pub fn preprocess_args(raw: Vec<OsString>) -> Result<Vec<OsString>, String> {
 
 fn command_group(name: &str) -> &'static str {
     match name {
-        "auto" | "get" | "fetch" | "stealth" | "post" | "put" | "delete" => "fetch",
-        "md" | "extract" | "scrape" | "select" | "similar" | "relocate" | "selector-gen"
-        | "media" => "extract",
-        "research" | "brain" | "verify" | "map" | "dossier" | "ledger" | "crawl" | "replay"
-        | "social" | "official" => "crawl_and_research",
-        "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
-        "mcp" | "skills" | "shell" | "plugin" | "vault" | "adapter" | "app" => "ai_and_integration",
+        "auto" => "fetch",
+        "extract" | "select" | "similar" | "relocate" | "selector-gen" => "extract",
+        "research" | "crawl" | "map" | "replay" | "source" | "x" | "reddit" | "social"
+        | "media" | "images" | "official" => "crawl_and_research",
+        "auth" | "vault" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
+        "playbook" | "distill" | "adapter" | "mcp" | "skills" | "shell" => "ai_and_integration",
         "install" | "doctor" | "persona" | "help" => "setup",
         _ => "other",
     }
@@ -295,40 +235,43 @@ pub fn build_help_json(root: &clap::Command) -> Value {
 /// schema JSON to stdout and return `true`.
 pub fn maybe_print_help_json(raw: &[OsString], root: &clap::Command) -> bool {
     let tail: Vec<Option<&str>> = raw.iter().skip(1).map(|s| s.to_str()).collect();
-    match tail.as_slice() {
-        [Some("--help-json")] => {
-            let payload = build_help_json(root);
-            use std::io::Write as _;
-            let text =
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-            let _ = writeln!(std::io::stdout(), "{text}");
-            true
-        }
-        [Some(sub), Some("--help-json")] => {
-            let Some(found) = root.find_subcommand(sub) else {
+    if tail.as_slice() == [Some("--help-json")] {
+        let payload = build_help_json(root);
+        use std::io::Write as _;
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        let _ = writeln!(std::io::stdout(), "{text}");
+        return true;
+    }
+    if tail.len() >= 2 && tail.last() == Some(&Some("--help-json")) {
+        let mut current = root;
+        for seg in &tail[..tail.len() - 1] {
+            let Some(name) = seg else {
                 return false;
             };
-            let payload = json!({
-                "schema_version": 1,
-                "name": root.get_name(),
-                "aliases": ["rscr"],
-                "version": env!("CARGO_PKG_VERSION"),
-                "shorthands": {
-                    "--md": "--format md",
-                    "-o": "--out"
-                },
-                "command": serialize_command(found),
-                "exit_codes": crate::error_meta::exit_codes_catalog(),
-                "error_kinds": error_kinds_catalog(),
-            });
-            use std::io::Write as _;
-            let text =
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-            let _ = writeln!(std::io::stdout(), "{text}");
-            true
+            let Some(next) = current.find_subcommand(name) else {
+                return false;
+            };
+            current = next;
         }
-        _ => false,
+        let payload = json!({
+            "schema_version": 1,
+            "name": root.get_name(),
+            "aliases": ["rscr"],
+            "version": env!("CARGO_PKG_VERSION"),
+            "shorthands": {
+                "--md": "--format md",
+                "-o": "--out"
+            },
+            "command": serialize_command(current),
+            "exit_codes": crate::error_meta::exit_codes_catalog(),
+            "error_kinds": error_kinds_catalog(),
+        });
+        use std::io::Write as _;
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        let _ = writeln!(std::io::stdout(), "{text}");
+        return true;
     }
+    false
 }
 
 /// Render the bundled default `SKILL.md` guide (full or `--compact` low-token form).
@@ -641,15 +584,15 @@ mod tests {
     #[test]
     fn did_you_mean_subcommand_recovers_common_typos_and_rejects_distant_words() {
         for (typo, expected) in [
-            ("fethc", "fetch"),
-            ("staelth", "stealth"),
+            ("auot", "auto"),
+            ("crwal", "crawl"),
             ("resaerch", "research"),
             ("doctr", "doctor"),
             ("instll", "install"),
-            ("auot", "auto"),
+            ("soruce", "source"),
             ("extarct", "extract"),
-            ("verfiy", "verify"),
-            ("FETCH", "fetch"),
+            ("plyabook", "playbook"),
+            ("AUTO", "auto"),
         ] {
             assert_eq!(did_you_mean_subcommand(typo), Some(expected), "typo={typo}");
         }
@@ -660,8 +603,8 @@ mod tests {
         assert_eq!(did_you_mean_subcommand(""), None);
 
         assert_eq!(
-            format_did_you_mean_hint("fethc", KNOWN_CLI_SUBCOMMANDS),
-            Some("Did you mean `fetch`?".to_owned())
+            format_did_you_mean_hint("crwal", KNOWN_CLI_SUBCOMMANDS),
+            Some("Did you mean `crawl`?".to_owned())
         );
     }
 }

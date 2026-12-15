@@ -105,7 +105,7 @@ fn outline_returns_heading_tree_and_ignores_code_fence_hashes() {
 
     // Default JSON outline
     let out_json = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--outline"])
+        .args(["auto", page.to_str().unwrap(), "--outline"])
         .output()
         .expect("run md --outline");
     let stdout = assert_ok(&out_json, "md --outline");
@@ -151,7 +151,13 @@ fn outline_returns_heading_tree_and_ignores_code_fence_hashes() {
 
     // Markdown bullet outline (`--format md` and `--md` shorthand)
     let out_md = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--outline", "--format", "md"])
+        .args([
+            "auto",
+            page.to_str().unwrap(),
+            "--outline",
+            "--format",
+            "md",
+        ])
         .output()
         .expect("run md --outline --format md");
     let md_stdout = assert_ok(&out_md, "md --outline --format md");
@@ -161,7 +167,7 @@ fn outline_returns_heading_tree_and_ignores_code_fence_hashes() {
     assert!(!md_stdout.contains("Fake heading inside code block"));
 
     let out_md_short = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--outline", "--md"])
+        .args(["auto", page.to_str().unwrap(), "--outline", "--md"])
         .output()
         .expect("run md --outline --md");
     assert_eq!(out_md_short.stdout, out_md.stdout);
@@ -169,7 +175,7 @@ fn outline_returns_heading_tree_and_ignores_code_fence_hashes() {
     // Localhost HTTP `get` and `auto` both honor `--outline`
     let url = spawn_one_shot_html_server(sample_article_html().to_owned());
     let http_out = bin_cmd()
-        .args(["get", &url, "--direct", "--outline"])
+        .args(["auto", "--tier", "http", &url, "--direct", "--outline"])
         .output()
         .expect("run get --outline");
     let http_doc: Value = serde_json::from_str(&assert_ok(&http_out, "get --outline")).unwrap();
@@ -182,7 +188,7 @@ fn outline_returns_heading_tree_and_ignores_code_fence_hashes() {
         "<html><body><main><p>Just a plain paragraph without any headings at all.</p></main></body></html>",
     );
     let empty_out = bin_cmd()
-        .args(["md", empty_page.to_str().unwrap(), "--outline"])
+        .args(["auto", empty_page.to_str().unwrap(), "--outline"])
         .output()
         .expect("run md --outline no headings");
     let empty_doc: Value =
@@ -192,7 +198,7 @@ fn outline_returns_heading_tree_and_ignores_code_fence_hashes() {
     // `--outline` + `--max-chars` returns a valid truncated JSON envelope
     let capped_out = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--outline",
             "--max-chars",
@@ -220,7 +226,7 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
 
     // Fetch outline first to cross-check exact `chars` count.
     let outline_out = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--outline"])
+        .args(["auto", page.to_str().unwrap(), "--outline"])
         .output()
         .unwrap();
     let outline_doc: Value =
@@ -229,7 +235,7 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
 
     // 1. By 1-based index (section 2 = Installation, includes child H3 Linux Notes, stops before H2 API)
     let sec2_json_out = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section", "2"])
+        .args(["auto", page.to_str().unwrap(), "--section", "2"])
         .output()
         .unwrap();
     let sec2_stdout = assert_ok(&sec2_json_out, "md --section 2");
@@ -258,7 +264,7 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
     // 2. `--section` with `--format md`
     let sec2_md_out = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--section",
             "2",
@@ -272,7 +278,7 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
 
     // 3. Case-insensitive substring match (`linux` -> section 3)
     let sub_out = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section", "LiNuX"])
+        .args(["auto", page.to_str().unwrap(), "--section", "LiNuX"])
         .output()
         .unwrap();
     let sub_doc: Value = serde_json::from_str(&assert_ok(&sub_out, "md --section LiNuX")).unwrap();
@@ -285,7 +291,7 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
 
     // 4. Exact case-insensitive match preferred over earlier longer prefix (`api` -> section 5 "API")
     let exact_out = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section", "api"])
+        .args(["auto", page.to_str().unwrap(), "--section", "api"])
         .output()
         .unwrap();
     let exact_doc: Value =
@@ -299,7 +305,7 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
 
     // 5. Multibyte substring match
     let ja_out = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section", "日本語"])
+        .args(["auto", page.to_str().unwrap(), "--section", "日本語"])
         .output()
         .unwrap();
     let ja_doc: Value = serde_json::from_str(&assert_ok(&ja_out, "md --section 日本語")).unwrap();
@@ -312,7 +318,7 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
     // 6. Missing section returns typed `not_found` error for 0, out-of-range, and unknown query
     for query in ["0", "99", "no-such-heading"] {
         let missing = bin_cmd()
-            .args(["md", page.to_str().unwrap(), "--section", query])
+            .args(["auto", page.to_str().unwrap(), "--section", query])
             .output()
             .unwrap();
         assert!(!missing.status.success(), "query={query} must fail");
@@ -324,7 +330,7 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
 
     // 7. Empty `--section ""` returns typed `invalid_arguments`
     let empty_q = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section", "   "])
+        .args(["auto", page.to_str().unwrap(), "--section", "   "])
         .output()
         .unwrap();
     assert!(!empty_q.status.success());
@@ -333,7 +339,13 @@ fn section_selects_by_index_and_substring_and_reports_not_found() {
 
     // 8. `--outline` and `--section` conflict is rejected
     let conflict = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--outline", "--section", "1"])
+        .args([
+            "auto",
+            page.to_str().unwrap(),
+            "--outline",
+            "--section",
+            "1",
+        ])
         .output()
         .unwrap();
     assert!(!conflict.status.success());
@@ -347,7 +359,7 @@ fn fields_whitelists_top_level_keys_and_rejects_unknown_keys() {
 
     // Keeps only requested keys plus `schema_version`
     let out = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--fields", "url, content"])
+        .args(["auto", page.to_str().unwrap(), "--fields", "url, content"])
         .output()
         .unwrap();
     let doc: Value = serde_json::from_str(&assert_ok(&out, "md --fields")).unwrap();
@@ -364,7 +376,7 @@ fn fields_whitelists_top_level_keys_and_rejects_unknown_keys() {
     // Works with `--outline`
     let out_outline = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--outline",
             "--fields",
@@ -398,7 +410,7 @@ fn fields_whitelists_top_level_keys_and_rejects_unknown_keys() {
     // Unknown field returns typed `invalid_arguments`
     let bad = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--fields",
             "url,nonexistent_key",
@@ -415,7 +427,7 @@ fn fields_whitelists_top_level_keys_and_rejects_unknown_keys() {
 
     // Malformed empty segment in `--fields` returns typed `invalid_arguments`
     let empty_seg = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--fields", "url,"])
+        .args(["auto", page.to_str().unwrap(), "--fields", "url,"])
         .output()
         .unwrap();
     assert!(!empty_seg.status.success());
@@ -425,7 +437,7 @@ fn fields_whitelists_top_level_keys_and_rejects_unknown_keys() {
     // `--fields` with non-JSON format fails with typed `invalid_arguments` (never silently ignored)
     let wrong_fmt = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--format",
             "md",
@@ -462,7 +474,7 @@ fn wrap_untrusted_bounds_content_escapes_collisions_and_preserves_sanitize_stats
 
     // JSON mode preserves extraction stats and escapes spoofed markers.
     let out = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--wrap-untrusted"])
+        .args(["auto", page.to_str().unwrap(), "--wrap-untrusted"])
         .output()
         .unwrap();
     let doc: Value = serde_json::from_str(&assert_ok(&out, "md --wrap-untrusted")).unwrap();
@@ -507,7 +519,7 @@ fn wrap_untrusted_bounds_content_escapes_collisions_and_preserves_sanitize_stats
     // Markdown mode (`--format md --wrap-untrusted`) emits wrapped markdown directly.
     let md_out = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--format",
             "md",
@@ -521,7 +533,7 @@ fn wrap_untrusted_bounds_content_escapes_collisions_and_preserves_sanitize_stats
     // Combined `--section` + `--wrap-untrusted` + `--fields`
     let combo = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--section",
             "1",
@@ -549,11 +561,11 @@ fn default_output_is_unchanged_and_help_json_exposes_new_flags() {
     let (dir, page) = write_temp_html("default", sample_article_html());
 
     let run1 = bin_cmd()
-        .args(["md", page.to_str().unwrap()])
+        .args(["auto", page.to_str().unwrap()])
         .output()
         .unwrap();
     let run2 = bin_cmd()
-        .args(["md", page.to_str().unwrap()])
+        .args(["auto", page.to_str().unwrap()])
         .output()
         .unwrap();
     let s1 = assert_ok(&run1, "default run 1");
@@ -610,7 +622,7 @@ fn outline_includes_slug_tokens_preview_and_section_resolves_slug() {
     let (dir, page) = write_temp_html("outline-slug-tokens", sample_article_html());
 
     let out = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--outline"])
+        .args(["auto", page.to_str().unwrap(), "--outline"])
         .output()
         .expect("run md --outline");
     let doc: Value = serde_json::from_str(&assert_ok(&out, "md --outline")).unwrap();
@@ -627,7 +639,7 @@ fn outline_includes_slug_tokens_preview_and_section_resolves_slug() {
 
     let sec_out = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--section",
             "api-reference-overview",
@@ -643,7 +655,12 @@ fn outline_includes_slug_tokens_preview_and_section_resolves_slug() {
         .contains("DELTA-OVERVIEW-TOKEN"));
 
     let miss = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section", "does-not-exist"])
+        .args([
+            "auto",
+            page.to_str().unwrap(),
+            "--section",
+            "does-not-exist",
+        ])
         .output()
         .expect("run missing section");
     assert!(!miss.status.success());
@@ -665,7 +682,7 @@ fn multi_section_and_fields_markdown_alias_reduce_payload_duplication() {
     // Fetch two sections in a single command via comma-separated slugs
     let multi = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--section",
             "installation,api",
@@ -681,7 +698,7 @@ fn multi_section_and_fields_markdown_alias_reduce_payload_duplication() {
     // `--fields url,status,markdown` extracts markdown directly without content.html/text duplication
     let fields = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--fields",
             "url,status,markdown",
@@ -728,7 +745,13 @@ fn rfc_section_matching_and_query_passage_filtering_work_single_and_batch() {
     // 1. RFC numeric `--section` queries (`section-3.1`, `3.1`, `3-1`, fuzzy) match 3.1, not 3.10 or 13.1.
     for selector in ["section-3.1", "3.1", "3-1", "discovering http3 endpoint"] {
         let out = bin_cmd()
-            .args(["md", page.to_str().unwrap(), "--section", selector, "--md"])
+            .args([
+                "auto",
+                page.to_str().unwrap(),
+                "--section",
+                selector,
+                "--md",
+            ])
             .output()
             .expect("run rfc --section");
         let md = assert_ok(&out, &format!("rfc --section {selector}"));
@@ -749,7 +772,7 @@ fn rfc_section_matching_and_query_passage_filtering_work_single_and_batch() {
     // 2. Single-page `--query "<terms>" --md` extracts only matching passages + heading context.
     let q_out = bin_cmd()
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--query",
             "Alt-Svc HTTP/3",
@@ -771,7 +794,7 @@ fn rfc_section_matching_and_query_passage_filtering_work_single_and_batch() {
 
     // 3. Empty `--query` returns typed invalid_arguments error.
     let empty_q = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--query", "   ", "--md"])
+        .args(["auto", page.to_str().unwrap(), "--query", "   ", "--md"])
         .output()
         .expect("run empty --query");
     assert!(!empty_q.status.success());
@@ -845,7 +868,7 @@ fn multi_section_indices_avoid_partial_heading_collision_and_nested_duplication(
     // 1. `--section=4,5` must select sections 4 (Architecture) and 5 (Storage),
     //    not partially match "Python 4,500-token".
     let out45 = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section=4,5"])
+        .args(["auto", page.to_str().unwrap(), "--section=4,5"])
         .output()
         .unwrap();
     let doc45: Value = serde_json::from_str(&assert_ok(&out45, "md --section=4,5")).unwrap();
@@ -860,7 +883,7 @@ fn multi_section_indices_avoid_partial_heading_collision_and_nested_duplication(
 
     // 2. `--section=1,2` must NOT match LoCoMo Reader F1-2 (section 6) and must not duplicate [2].
     let out12 = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section=1,2"])
+        .args(["auto", page.to_str().unwrap(), "--section=1,2"])
         .output()
         .unwrap();
     let doc12: Value = serde_json::from_str(&assert_ok(&out12, "md --section=1,2")).unwrap();
@@ -875,7 +898,7 @@ fn multi_section_indices_avoid_partial_heading_collision_and_nested_duplication(
 
     // 3. `--section=2,3` folds child [3] into parent [2] without duplicating [3].
     let out23 = bin_cmd()
-        .args(["md", page.to_str().unwrap(), "--section=2,3"])
+        .args(["auto", page.to_str().unwrap(), "--section=2,3"])
         .output()
         .unwrap();
     let doc23: Value = serde_json::from_str(&assert_ok(&out23, "md --section=2,3")).unwrap();

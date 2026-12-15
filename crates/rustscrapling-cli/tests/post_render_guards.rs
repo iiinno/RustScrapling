@@ -58,7 +58,16 @@ fn serve_fixtures() -> u16 {
 
 fn run_cli_get(url: &str) -> (bool, Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
-        .args(["get", url, "--format", "json", "--retries", "1"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            url,
+            "--format",
+            "json",
+            "--retries",
+            "1",
+        ])
         .output()
         .expect("run rustscrapling CLI");
     let raw = if output.status.success() {

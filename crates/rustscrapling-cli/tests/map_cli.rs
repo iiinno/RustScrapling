@@ -222,7 +222,7 @@ fn map_merges_all_sources_in_priority_order_with_dedup_and_gzip_sitemap() {
     let bin = env!("CARGO_BIN_EXE_rustscrapling");
 
     let out = Command::new(bin)
-        .args(["map", &server.origin(), "--json", "--direct"])
+        .args(["crawl", "map", &server.origin(), "--json", "--direct"])
         .output()
         .expect("run rscr map --json");
     assert!(
@@ -294,6 +294,7 @@ fn map_query_filters_and_ranks_english_and_cjk_and_respects_limit() {
     // English query
     let out = Command::new(bin)
         .args([
+            "crawl",
             "map",
             &origin,
             "--query",
@@ -313,7 +314,9 @@ fn map_query_filters_and_ranks_english_and_cjk_and_respects_limit() {
 
     // Japanese CJK query matching anchor text "認証ガイド"
     let jp_out = Command::new(bin)
-        .args(["map", &origin, "--query", "認証", "--json", "--direct"])
+        .args([
+            "crawl", "map", &origin, "--query", "認証", "--json", "--direct",
+        ])
         .output()
         .expect("run map --query CJK");
     assert!(jp_out.status.success());
@@ -330,6 +333,7 @@ fn map_plain_text_pipes_directly_into_auto_stdin() {
 
     let map_out = Command::new(bin)
         .args([
+            "crawl",
             "map",
             &origin,
             "--query",
@@ -384,7 +388,7 @@ fn map_plain_text_pipes_directly_into_auto_stdin() {
 fn map_rejects_invalid_url_with_exit_code_2() {
     let bin = env!("CARGO_BIN_EXE_rustscrapling");
     let out = Command::new(bin)
-        .args(["map", "not-a-valid-url"])
+        .args(["crawl", "map", "not-a-valid-url"])
         .output()
         .expect("run map invalid url");
     assert_eq!(out.status.code(), Some(2));

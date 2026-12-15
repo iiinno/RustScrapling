@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use rustscrapling_extract::{extract, ExtractOptions};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use serde_json::{json, Value};
@@ -40,8 +40,17 @@ pub enum DoctorBenchFormat {
     Json,
 }
 
+#[derive(Subcommand, Debug, Clone)]
+pub enum DoctorAction {
+    /// Inspect built-in personas and run cross-layer consistency self-checks.
+    Persona(crate::persona_cmd::PersonaArgs),
+}
+
 #[derive(Args, Debug, Clone)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct DoctorArgs {
+    #[command(subcommand)]
+    pub action: Option<DoctorAction>,
     /// Run the anonymized static benchmark battery and print a shareable report.
     #[arg(long)]
     pub bench: bool,
@@ -1621,6 +1630,9 @@ pub fn run_bench(args: &DoctorArgs) -> Result<BenchReport, String> {
 /// Entry point for `Command::Doctor(DoctorArgs)`.
 /// Preserves 100% backward compatibility when invoked without `--bench`.
 pub fn run_doctor_command(args: DoctorArgs) -> Result<(), String> {
+    if let Some(DoctorAction::Persona(persona_args)) = args.action {
+        return crate::persona_cmd::run(persona_args);
+    }
     if !args.bench {
         return crate::install::run_doctor();
     }
@@ -1866,6 +1878,7 @@ mod tests {
         });
 
         let args = DoctorArgs {
+            action: None,
             bench: true,
             cold_warm: true,
             format: DoctorBenchFormat::Md,
@@ -2339,6 +2352,7 @@ mod tests {
         });
 
         let args = DoctorArgs {
+            action: None,
             bench: true,
             format: DoctorBenchFormat::Md,
             out: None,

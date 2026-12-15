@@ -87,15 +87,18 @@ fn batch_stdin_streams_two_ndjson_lines_with_dedup_and_partial_failure() {
         ok_base.replacen("http://", "HTTP://", 1) + "/article",
     );
 
-    for subcmd in ["get", "auto"] {
+    for (subcmd, tier_args) in [
+        ("auto --tier http", &["auto", "--tier", "http"][..]),
+        ("auto", &["auto"][..]),
+    ] {
         ok_hits.store(0, Ordering::SeqCst);
         let mut child = Command::new(bin())
             .env("NO_PROXY", "127.0.0.1")
             .env("RUSTSCRAPLING_DAEMON_STATE", &daemon_state)
             .env("RUSTSCRAPLING_AUTH_DIR", &auth_dir)
             .env_remove("RUSTSCRAPLING_PUBLIC_ONLY")
+            .args(tier_args)
             .args([
-                subcmd,
                 "--stdin",
                 "--direct",
                 "--retries",
@@ -263,7 +266,9 @@ fn batch_all_failed_and_invalid_arguments_return_typed_errors() {
         .env("RUSTSCRAPLING_DAEMON_STATE", &daemon_state)
         .env_remove("RUSTSCRAPLING_PUBLIC_ONLY")
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "--stdin",
             "--direct",
             "--retries",
@@ -298,7 +303,7 @@ fn batch_all_failed_and_invalid_arguments_return_typed_errors() {
     // Invalid concurrency bounds (0 and 17)
     for bad in ["0", "17"] {
         let mut c = Command::new(bin())
-            .args(["get", "--stdin", "--concurrency", bad])
+            .args(["auto", "--tier", "http", "--stdin", "--concurrency", bad])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -334,7 +339,10 @@ fn batch_all_failed_and_invalid_arguments_return_typed_errors() {
     assert_eq!(ej["error"]["kind"], "invalid_arguments");
 
     // Missing URL without --stdin still fails with clap usage error (exit 2)
-    let missing = Command::new(bin()).args(["get"]).output().unwrap();
+    let missing = Command::new(bin())
+        .args(["auto", "--tier", "http"])
+        .output()
+        .unwrap();
     assert_eq!(missing.status.code(), Some(2));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -353,18 +361,36 @@ fn explain_never_touches_network_and_reports_plan_without_secrets() {
     );
     let probe_url = format!("{probe_base}/check#frag");
 
-    for (cmd, expected_req, expected_eff, expected_stealth) in [
-        ("auto", "auto", "http", false),
-        ("get", "http", "http", false),
-        ("fetch", "browser", "browser", false),
-        ("stealth", "browser", "browser", true),
+    for (cmd, tier_args, expected_req, expected_eff, expected_stealth) in [
+        ("auto", &["auto"][..], "auto", "http", false),
+        (
+            "get",
+            &["auto", "--tier", "http"][..],
+            "http",
+            "http",
+            false,
+        ),
+        (
+            "fetch",
+            &["auto", "--tier", "browser"][..],
+            "browser",
+            "browser",
+            false,
+        ),
+        (
+            "stealth",
+            &["auto", "--tier", "stealth"][..],
+            "browser",
+            "browser",
+            true,
+        ),
     ] {
         let out = Command::new(bin())
             .env("RUSTSCRAPLING_DAEMON_STATE", &daemon_state)
             .env("RUSTSCRAPLING_AUTH_DIR", &auth_dir)
             .env_remove("RUSTSCRAPLING_PUBLIC_ONLY")
+            .args(tier_args)
             .args([
-                cmd,
                 &probe_url,
                 "--explain",
                 "--direct",

@@ -20,7 +20,7 @@ use rustscrapling_select::xpath::xpath;
 use rustscrapling_select::Selection;
 use serde_json::json;
 
-use crate::cli_args::{Command, OutputFormat, OutputOptions};
+use crate::cli_args::{OutputFormat, OutputOptions, SelectAction, SelectCommand};
 
 fn load_dom(target: &str, parser: &str) -> Result<Dom, String> {
     let raw = if target == "-" {
@@ -581,16 +581,16 @@ fn element_ids(selections: Vec<Selection>) -> Vec<NodeId> {
         .collect()
 }
 
-pub(crate) fn run_dom_command(command: Command) -> Result<(), String> {
-    match command {
-        Command::SelectorGen {
+pub(crate) fn run_dom_command(cmd: SelectCommand) -> Result<(), String> {
+    match cmd.action {
+        Some(SelectAction::SelectorGen {
             target,
             css: css_expr,
             xpath_expr,
             full,
             compat,
             output,
-        } => {
+        }) => {
             let parser = if compat { "compat" } else { "html5" };
             let dom = load_dom(&target, parser)?;
             let root = dom
@@ -651,31 +651,33 @@ pub(crate) fn run_dom_command(command: Command) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Select {
-            target,
-            css: css_expr,
-            xpath_expr,
-            text,
-            regex,
-            partial,
-            all,
-            case_sensitive,
-            no_clean,
-            parser,
-            compat,
-            output,
-            id,
-            auto_save,
-            adaptive,
-            percentage,
-            storage_file,
-            url,
-            min_confidence,
-            audit_log,
-            no_html,
-            text_max_chars,
-            html_max_chars,
-        } => {
+        None => {
+            let target = cmd.target.ok_or_else(|| {
+                "select requires an HTML file path (or '-') or subcommand (`similar`, `relocate`, `selector-gen`)"
+                    .to_string()
+            })?;
+            let css_expr = cmd.css;
+            let xpath_expr = cmd.xpath_expr;
+            let text = cmd.text;
+            let regex = cmd.regex;
+            let partial = cmd.partial;
+            let all = cmd.all;
+            let case_sensitive = cmd.case_sensitive;
+            let no_clean = cmd.no_clean;
+            let parser = cmd.parser;
+            let compat = cmd.compat;
+            let output = cmd.output;
+            let id = cmd.id;
+            let auto_save = cmd.auto_save;
+            let adaptive = cmd.adaptive;
+            let percentage = cmd.percentage;
+            let storage_file = cmd.storage_file;
+            let url = cmd.url;
+            let min_confidence = cmd.min_confidence;
+            let audit_log = cmd.audit_log;
+            let no_html = cmd.no_html;
+            let text_max_chars = cmd.text_max_chars;
+            let html_max_chars = cmd.html_max_chars;
             let parser = if compat { "compat" } else { parser.as_str() };
             let dom = load_dom(&target, parser)?;
             let root = dom
@@ -801,7 +803,7 @@ pub(crate) fn run_dom_command(command: Command) -> Result<(), String> {
             )?;
             Ok(())
         }
-        Command::Similar {
+        Some(SelectAction::Similar {
             target,
             css: css_expr,
             xpath_expr,
@@ -811,7 +813,7 @@ pub(crate) fn run_dom_command(command: Command) -> Result<(), String> {
             parser,
             compat,
             output,
-        } => {
+        }) => {
             let parser = if compat { "compat" } else { parser.as_str() };
             let dom = load_dom(&target, parser)?;
             let root = dom
@@ -834,7 +836,7 @@ pub(crate) fn run_dom_command(command: Command) -> Result<(), String> {
             output_results("similar", parser, &dom, &found, &[], &output)?;
             Ok(())
         }
-        Command::Relocate {
+        Some(SelectAction::Relocate {
             target,
             id,
             percentage,
@@ -847,7 +849,7 @@ pub(crate) fn run_dom_command(command: Command) -> Result<(), String> {
             audit_log,
             report: report_mode,
             output,
-        } => {
+        }) => {
             let parser = if compat { "compat" } else { parser.as_str() };
             let dom = load_dom(&target, parser)?;
             let root = dom
@@ -903,7 +905,6 @@ pub(crate) fn run_dom_command(command: Command) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => unreachable!("run_dom_command called with non-DOM command"),
     }
 }
 

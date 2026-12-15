@@ -39,7 +39,7 @@ fn vault_with_env(
     vault_path_env: Option<&str>,
 ) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustscrapling"));
-    cmd.arg("vault")
+    cmd.args(["auth", "vault"])
         .args(args)
         .env_remove("RUSTSCRAPLING_VAULT_PASSPHRASE")
         .env_remove("RUSTSCRAPLING_VAULT_PATH")
@@ -318,7 +318,15 @@ fn vault_authenticated_get_injects_headers_and_redacts_echoed_secrets() {
 
     let target = format!("{base_url}/private");
     let out = run_cli(
-        &["get", &target, "--vault-profile", "local-ro", "--direct"],
+        &[
+            "auto",
+            "--tier",
+            "http",
+            &target,
+            "--vault-profile",
+            "local-ro",
+            "--direct",
+        ],
         Some("pass-echo"),
         Some(path_str),
     );
@@ -386,9 +394,17 @@ fn read_only_guard_blocks_mutating_methods_and_foreign_domains_physically() {
     let addr = listener.local_addr().unwrap();
     let target = format!("http://127.0.0.1:{}/mutate", addr.port());
 
-    for method in ["post", "put", "delete"] {
+    for method in ["POST", "PUT", "DELETE"] {
         let out = run_cli(
-            &[method, &target, "--vault-profile", "local-ro", "--direct"],
+            &[
+                "auto",
+                "--method",
+                method,
+                &target,
+                "--vault-profile",
+                "local-ro",
+                "--direct",
+            ],
             Some("pass-guard"),
             Some(path_str),
         );
@@ -410,7 +426,9 @@ fn read_only_guard_blocks_mutating_methods_and_foreign_domains_physically() {
     // Body on GET with --vault-profile is also blocked.
     let data_out = run_cli(
         &[
-            "get",
+            "auto",
+            "--tier",
+            "http",
             &target,
             "--data",
             "{\"action\":\"delete\"}",
@@ -427,7 +445,9 @@ fn read_only_guard_blocks_mutating_methods_and_foreign_domains_physically() {
     // Cross-domain target is refused before sending credentials.
     let foreign = run_cli(
         &[
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "https://attacker.invalid/steal",
             "--vault-profile",
             "local-ro",
@@ -475,7 +495,9 @@ fn expired_session_and_401_trigger_auth_required_without_leaking_secrets() {
 
     let out_expired = run_cli(
         &[
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "http://127.0.0.1:9/private",
             "--vault-profile",
             "expired-ro",
@@ -516,7 +538,15 @@ fn expired_session_and_401_trigger_auth_required_without_leaking_secrets() {
     });
     let target = format!("{base_url}/private");
     let out_401 = run_cli(
-        &["get", &target, "--vault-profile", "live-ro", "--direct"],
+        &[
+            "auto",
+            "--tier",
+            "http",
+            &target,
+            "--vault-profile",
+            "live-ro",
+            "--direct",
+        ],
         Some("pass-exp"),
         Some(path_str),
     );

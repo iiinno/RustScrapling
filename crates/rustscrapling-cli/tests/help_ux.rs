@@ -20,12 +20,10 @@ fn root_help_is_grouped_task_oriented_and_free_of_internal_spec_refs() {
         for heading in [
             "Usage:",
             "Start here:",
-            "Fetch (recommended default: auto):",
-            "Extract & Select",
-            "Crawl & Research:",
-            "Auth, Daemon & Sessions:",
-            "AI & Integration:",
-            "Setup & Diagnostics:",
+            "Fetch & Research:",
+            "Extract, Select & Playbooks:",
+            "Auth & Daemon:",
+            "AI, Setup & Diagnostics:",
             "AI agent defaults:",
         ] {
             assert!(
@@ -34,37 +32,10 @@ fn root_help_is_grouped_task_oriented_and_free_of_internal_spec_refs() {
             );
         }
 
-        // Every subcommand must be discoverable in the grouped root help.
+        // Every top-level command (all 14 + help) must be discoverable in the grouped root help.
         for cmd in [
-            "auto",
-            "get",
-            "fetch",
-            "stealth",
-            "post",
-            "put",
-            "delete",
-            "md",
-            "extract",
-            "select",
-            "similar",
-            "relocate",
-            "selector-gen",
-            "research",
-            "crawl",
-            "replay",
-            "auth",
-            "daemon",
-            "session",
-            "network",
-            "learning",
-            "mcp",
-            "skills",
-            "shell",
-            "plugin",
-            "vault",
-            "install",
-            "doctor",
-            "help",
+            "auto", "research", "crawl", "source", "select", "extract", "playbook", "auth",
+            "daemon", "mcp", "skills", "install", "doctor", "shell",
         ] {
             assert!(
                 stdout.contains(&format!("  {cmd}")),
@@ -85,7 +56,7 @@ fn root_help_is_grouped_task_oriented_and_free_of_internal_spec_refs() {
     }
 
     // Spot-check subcommand --help no longer prints internal § or stale stage 3 notes.
-    for sub in ["skills", "learning", "vault", "plugin", "select", "auth"] {
+    for sub in ["skills", "playbook", "source", "daemon", "select", "auth"] {
         let out = Command::new(bin)
             .args([sub, "--help"])
             .output()

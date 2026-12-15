@@ -28,7 +28,9 @@ fn a_stalled_browser_fetch_stops_at_the_requested_timeout() {
     let started = Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             &format!("http://{address}/stall"),
             "--direct",
             "--timeout",

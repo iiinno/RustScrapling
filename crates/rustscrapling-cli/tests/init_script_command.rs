@@ -39,7 +39,9 @@ fn temp_script(name: &str, source: &str) -> PathBuf {
 fn a_missing_init_script_is_an_argument_error() {
     let output = Command::new(cli())
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             "http://127.0.0.1:9/",
             "--init-script",
             "/nonexistent/rustscrapling-init.js",
@@ -63,7 +65,9 @@ fn a_missing_init_script_is_an_argument_error() {
 fn a_relative_init_script_is_refused_before_any_browser() {
     let output = Command::new(cli())
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             "http://127.0.0.1:9/",
             "--init-script",
             "Cargo.toml",
@@ -87,7 +91,9 @@ fn an_http_only_command_refuses_the_script() {
     let path = temp_script("http-only", "window.__probe = 1;\n");
     let output = Command::new(cli())
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "http://127.0.0.1:9/",
             "--init-script",
             path.to_str().unwrap(),
@@ -112,7 +118,9 @@ fn a_valid_init_script_reaches_the_browser_launch() {
     let path = temp_script("valid", "window.__probe = 1;\n");
     let output = Command::new(cli())
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             "http://127.0.0.1:9/",
             "--init-script",
             path.to_str().unwrap(),
@@ -132,15 +140,14 @@ fn a_valid_init_script_reaches_the_browser_launch() {
 /// The option is discoverable on the browser commands it applies to.
 #[test]
 fn the_help_lists_the_option() {
-    for command in ["fetch", "stealth", "auto"] {
-        let output = Command::new(cli())
-            .args([command, "--help"])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{command}");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("--init-script"), "{command}: {stdout}");
-    }
+    let command = "auto";
+    let output = Command::new(cli())
+        .args([command, "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{command}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--init-script"), "{command}: {stdout}");
 }
 
 /// A page that writes the observed order into its own DOM, so the CLI's
@@ -187,7 +194,9 @@ fn fetch_runs_the_init_script_before_the_page_scripts() {
     let port = serve();
     let output = Command::new(cli())
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             &format!("http://127.0.0.1:{port}/probe"),
             "--format",
             "json",

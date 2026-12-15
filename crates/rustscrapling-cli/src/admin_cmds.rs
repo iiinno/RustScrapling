@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::cli_args::{LearningAction, PluginAction, SkillsAction};
+use crate::cli_args::{LearningAction, SkillsAction};
 use crate::research;
 use crate::skills_bundle;
 
@@ -39,48 +39,45 @@ pub(crate) fn run_replay(
     Ok(())
 }
 
-pub(crate) fn run_plugin(action: PluginAction) -> Result<(), String> {
-    match action {
-        PluginAction::List { dir } => {
-            let reg = match dir {
-                Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
-                None => rustscrapling_fetch::PluginRegistry::discover_default()?,
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "schema_version": 1,
-                    "plugins": reg.plugins,
-                    "playbooks": reg.playbooks,
-                }))
-                .map_err(|e| format!("serializing plugin list: {e}"))?
-            );
-            Ok(())
-        }
-        PluginAction::Run {
-            dir,
-            plugin_id,
-            action,
-            payload,
-        } => {
-            let reg = match dir {
-                Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
-                None => rustscrapling_fetch::PluginRegistry::discover_default()?,
-            };
-            let val: serde_json::Value =
-                serde_json::from_str(&payload).map_err(|e| format!("invalid payload JSON: {e}"))?;
-            let resp = reg.invoke_plugin(
-                &plugin_id,
-                &rustscrapling_fetch::PluginRequest::new(action, val),
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&resp)
-                    .map_err(|e| format!("serializing plugin response: {e}"))?
-            );
-            Ok(())
-        }
-    }
+pub(crate) fn run_plugin_list(dir: Option<PathBuf>) -> Result<(), String> {
+    let reg = match dir {
+        Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
+        None => rustscrapling_fetch::PluginRegistry::discover_default()?,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "plugins": reg.plugins,
+            "playbooks": reg.playbooks,
+        }))
+        .map_err(|e| format!("serializing plugin list: {e}"))?
+    );
+    Ok(())
+}
+
+pub(crate) fn run_plugin_invoke(
+    dir: Option<PathBuf>,
+    plugin_id: String,
+    action: String,
+    payload: String,
+) -> Result<(), String> {
+    let reg = match dir {
+        Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
+        None => rustscrapling_fetch::PluginRegistry::discover_default()?,
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(&payload).map_err(|e| format!("invalid payload JSON: {e}"))?;
+    let resp = reg.invoke_plugin(
+        &plugin_id,
+        &rustscrapling_fetch::PluginRequest::new(action, val),
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resp)
+            .map_err(|e| format!("serializing plugin response: {e}"))?
+    );
+    Ok(())
 }
 
 pub(crate) fn run_learning(action: LearningAction) -> Result<(), String> {

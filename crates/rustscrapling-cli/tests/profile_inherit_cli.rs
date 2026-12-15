@@ -26,7 +26,7 @@ fn scratch(name: &str) -> PathBuf {
 
 fn run_inherit(args: &[&str], stdin: Option<&str>, passphrase: Option<&str>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustscrapling"));
-    cmd.args(["vault", "inherit"])
+    cmd.args(["auth", "vault", "inherit"])
         .args(args)
         .env_remove("RUSTSCRAPLING_VAULT_PASSPHRASE")
         .env_remove("RUSTSCRAPLING_VAULT_PATH")
@@ -490,7 +490,9 @@ fn inherited_profile_works_with_vault_profile_redacts_secrets_and_propagates_per
     let url = format!("http://{addr}/");
     let fetch_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             &url,
             "--vault-profile",
             "local-real",
@@ -542,7 +544,9 @@ fn inherited_profile_works_with_vault_profile_redacts_secrets_and_propagates_per
     // 4. Cross-domain request using the inherited profile MUST be blocked by policy.
     let cross_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "https://unrelated.example.com/",
             "--vault-profile",
             "local-real",
@@ -569,7 +573,9 @@ fn inherited_profile_works_with_vault_profile_redacts_secrets_and_propagates_per
     // 5. Mutating HTTP method (POST) using the inherited profile MUST be blocked by Read-Only guard.
     let post_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args([
-            "post",
+            "auto",
+            "--method",
+            "POST",
             &url,
             "--vault-profile",
             "local-real",

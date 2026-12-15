@@ -221,6 +221,7 @@ fn youtube_manual_captions_chapters_links_and_query_pipeline_via_media_and_get()
     // 1. `rscr media` selects manual English captions over ASR, includes chapters & links.
     let out = Command::new(bin)
         .args([
+            "source",
             "media",
             "https://www.youtube.com/watch?v=abc123XYZ90",
             "--youtube-base-url",
@@ -258,6 +259,7 @@ fn youtube_manual_captions_chapters_links_and_query_pipeline_via_media_and_get()
     // 2. `--lang ja` falls back from JSON3 (404) to WebVTT (200) cleanly.
     let out_ja = Command::new(bin)
         .args([
+            "source",
             "media",
             "https://youtu.be/abc123XYZ90",
             "--youtube-base-url",
@@ -284,7 +286,9 @@ fn youtube_manual_captions_chapters_links_and_query_pipeline_via_media_and_get()
     let out_outline = Command::new(bin)
         .env("RUSTSCRAPLING_YOUTUBE_BASE_URL", server.base_url())
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "https://www.youtube.com/watch?v=abc123XYZ90",
             "--outline",
             "--direct",
@@ -409,7 +413,7 @@ fn podcast_rss_extracts_transcript_chapters_and_show_notes_without_downloading_e
 
     // 1. `rscr get <feed_url>` auto-detects Podcast RSS and extracts transcript + chapters + show notes.
     let out = Command::new(bin)
-        .args(["get", &feed_url, "--direct"])
+        .args(["auto", "--tier", "http", &feed_url, "--direct"])
         .output()
         .expect("run rscr get podcast");
     assert!(
@@ -432,7 +436,15 @@ fn podcast_rss_extracts_transcript_chapters_and_show_notes_without_downloading_e
 
     // 2. `rscr media --episode 2 --md` selects Episode 9 (WebVTT).
     let out_ep2 = Command::new(bin)
-        .args(["media", &feed_url, "--episode", "2", "--md", "--direct"])
+        .args([
+            "source",
+            "media",
+            &feed_url,
+            "--episode",
+            "2",
+            "--md",
+            "--direct",
+        ])
         .output()
         .expect("run rscr media episode 2");
     assert!(
@@ -474,7 +486,7 @@ fn standalone_webvtt_url_extracts_cues_with_speakers() {
     let bin = env!("CARGO_BIN_EXE_rustscrapling");
     let vtt_url = format!("{}/captions/vimeo-talk.vtt", server.base_url());
     let out = Command::new(bin)
-        .args(["media", &vtt_url, "--md", "--direct"])
+        .args(["source", "media", &vtt_url, "--md", "--direct"])
         .output()
         .expect("run rscr media vtt");
     assert!(

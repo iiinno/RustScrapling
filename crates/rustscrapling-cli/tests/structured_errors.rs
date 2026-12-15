@@ -166,18 +166,24 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     let base = start_fixture_server();
 
     // Exit 2: invalid_arguments (--md conflicts with --format)
-    let (code, doc) = run_cli(&["md", "missing.html", "--md", "--format", "json"]);
+    let (code, doc) = run_cli(&["auto", "missing.html", "--md", "--format", "json"]);
     assert_eq!(code, 2, "{doc}");
     assert_eq!(doc["error"]["kind"], "invalid_arguments", "{doc}");
     assert_eq!(doc["error"]["retryable"], false, "{doc}");
     assert_eq!(doc["error"]["suggested_action"], "fix_arguments", "{doc}");
     assert_eq!(
-        doc["error"]["suggested_command"], "rustscrapling md --help",
+        doc["error"]["suggested_command"], "rustscrapling auto --help",
         "{doc}"
     );
 
     // Exit 2: invalid_request (unsupported scheme rejected at fetch layer)
-    let (code, doc) = run_cli(&["get", "ftp://user:secret@example.com/file", "--direct"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        "ftp://user:secret@example.com/file",
+        "--direct",
+    ]);
     assert_eq!(code, 2, "{doc}");
     assert_eq!(doc["error"]["kind"], "invalid_request", "{doc}");
     assert_eq!(doc["error"]["retryable"], false, "{doc}");
@@ -188,7 +194,9 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     // Exit 3: stage_timeout (preserves `deadline`, bumps timeout in suggested_command)
     let stall_url = format!("{base}/stall");
     let (code, doc) = run_cli(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         &stall_url,
         "--direct",
         "--retries",
@@ -206,14 +214,16 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     );
     assert_eq!(
         doc["error"]["suggested_command"],
-        format!("rustscrapling get {stall_url} --timeout 30"),
+        format!("rustscrapling auto {stall_url} --timeout 30"),
         "{doc}"
     );
 
     // Exit 3: rate_limited with Retry-After header (preserves status & retry_after_s)
     let rl_url = format!("{base}/rate-limit");
     let (code, doc) = run_cli(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         &rl_url,
         "--direct",
         "--retries",
@@ -232,14 +242,16 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     );
     assert_eq!(
         doc["error"]["suggested_command"],
-        format!("sleep 45 && rustscrapling get {rl_url}"),
+        format!("sleep 45 && rustscrapling auto {rl_url}"),
         "{doc}"
     );
 
     // Exit 3: rate_limited without Retry-After header falls back to --profile low-load
     let rl_no_hdr = format!("{base}/rate-limit-no-header");
     let (code, doc) = run_cli(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         &rl_no_hdr,
         "--direct",
         "--retries",
@@ -256,14 +268,16 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     );
     assert_eq!(
         doc["error"]["suggested_command"],
-        format!("rustscrapling get {rl_no_hdr} --profile low-load"),
+        format!("rustscrapling auto {rl_no_hdr} --profile low-load"),
         "{doc}"
     );
 
     // Exit 3: unexpected_eof / connection_reset
     let eof_url = format!("{base}/eof");
     let (code, doc) = run_cli(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         &eof_url,
         "--direct",
         "--retries",
@@ -281,13 +295,21 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     assert_eq!(doc["error"]["suggested_action"], "retry", "{doc}");
     assert_eq!(
         doc["error"]["suggested_command"],
-        format!("rustscrapling get {eof_url} --retries 2"),
+        format!("rustscrapling auto {eof_url} --retries 2"),
         "{doc}"
     );
 
     // Exit 4: source_refused on HTTP-only `get` suggests escalating to `auto`
     let cf_url = format!("{base}/cf");
-    let (code, doc) = run_cli(&["get", &cf_url, "--direct", "--retries", "0"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &cf_url,
+        "--direct",
+        "--retries",
+        "0",
+    ]);
     assert_eq!(code, 4, "{doc}");
     assert_eq!(doc["error"]["kind"], "source_refused", "{doc}");
     assert_eq!(doc["error"]["waf_vendor"], "cloudflare", "{doc}");
@@ -320,7 +342,15 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
 
     // Exit 5: login_required suggests `auth add <host>`
     let login_url = format!("{base}/login");
-    let (code, doc) = run_cli(&["get", &login_url, "--direct", "--retries", "0"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &login_url,
+        "--direct",
+        "--retries",
+        "0",
+    ]);
     assert_eq!(code, 5, "{doc}");
     assert_eq!(doc["error"]["kind"], "login_required", "{doc}");
     assert_eq!(doc["error"]["retryable"], false, "{doc}");
@@ -332,7 +362,15 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
 
     // Exit 6: empty on `get` suggests `fetch`
     let empty_url = format!("{base}/empty");
-    let (code, doc) = run_cli(&["get", &empty_url, "--direct", "--retries", "0"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &empty_url,
+        "--direct",
+        "--retries",
+        "0",
+    ]);
     assert_eq!(code, 6, "{doc}");
     assert_eq!(doc["error"]["kind"], "empty", "{doc}");
     assert_eq!(doc["error"]["retryable"], false, "{doc}");
@@ -348,7 +386,15 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
 
     // Exit 6: needs_rendering (SPA shell) suggests `fetch`
     let spa_url = format!("{base}/spa");
-    let (code, doc) = run_cli(&["get", &spa_url, "--direct", "--retries", "0"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &spa_url,
+        "--direct",
+        "--retries",
+        "0",
+    ]);
     assert_eq!(code, 6, "{doc}");
     assert_eq!(doc["error"]["kind"], "needs_rendering", "{doc}");
     assert_eq!(doc["error"]["retryable"], false, "{doc}");
@@ -367,7 +413,9 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     let dead_port = dead.local_addr().unwrap().port();
     drop(dead);
     let (code, doc) = run_cli(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         &format!("http://127.0.0.1:{dead_port}/"),
         "--direct",
         "--retries",
@@ -382,7 +430,15 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
 
     // Exit 1: HTTP 404 (non-retryable) vs HTTP 503 (retryable)
     let not_found_url = format!("{base}/not-found");
-    let (code, doc) = run_cli(&["get", &not_found_url, "--direct", "--retries", "0"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &not_found_url,
+        "--direct",
+        "--retries",
+        "0",
+    ]);
     assert_eq!(code, 1, "{doc}");
     assert_eq!(doc["error"]["kind"], "source_http", "{doc}");
     assert_eq!(doc["error"]["status"], 404, "{doc}");
@@ -391,7 +447,15 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     assert!(doc["error"].get("suggested_command").is_none(), "{doc}");
 
     let err503_url = format!("{base}/server-error");
-    let (code, doc) = run_cli(&["get", &err503_url, "--direct", "--retries", "0"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &err503_url,
+        "--direct",
+        "--retries",
+        "0",
+    ]);
     assert_eq!(code, 1, "{doc}");
     assert_eq!(doc["error"]["kind"], "source_http", "{doc}");
     assert_eq!(doc["error"]["status"], 503, "{doc}");
@@ -399,7 +463,7 @@ fn exit_codes_and_recovery_metadata_match_contract_end_to_end() {
     assert_eq!(doc["error"]["suggested_action"], "retry", "{doc}");
     assert_eq!(
         doc["error"]["suggested_command"],
-        format!("rustscrapling get {err503_url} --retries 2"),
+        format!("rustscrapling auto {err503_url} --retries 2"),
         "{doc}"
     );
 
@@ -444,7 +508,15 @@ fn suggested_command_never_leaks_credentials_tokens_or_cookies() {
     // 1. Embedded URL userinfo (`user:pass@`) is rejected upfront as invalid_request (exit 2)
     //    and never leaked into stderr or suggested_command.
     let userinfo_url = format!("http://alice_user:hunter2_secret@{host_port}/empty?token=u_tok");
-    let (code, doc) = run_cli(&["get", &userinfo_url, "--direct", "--retries", "0"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &userinfo_url,
+        "--direct",
+        "--retries",
+        "0",
+    ]);
     assert_eq!(code, 2, "{doc}");
     assert_eq!(doc["error"]["kind"], "invalid_request", "{doc}");
     assert_eq!(doc["error"]["retryable"], false, "{doc}");
@@ -463,7 +535,15 @@ fn suggested_command_never_leaks_credentials_tokens_or_cookies() {
         "http://{host_port}/empty?page=2&access_token=tok_secret_1&api_key=ak_secret_2&password=pw_secret_3&cookie=sid_secret_4&session_id=sess_secret_5&sig=sig_secret_6&gh=ghp_1234567890abcdef123456&jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturepart&lang=ja#access_token=frag_secret_7"
     );
 
-    let (code, doc) = run_cli(&["get", &dirty_url, "--direct", "--retries", "0"]);
+    let (code, doc) = run_cli(&[
+        "auto",
+        "--tier",
+        "http",
+        &dirty_url,
+        "--direct",
+        "--retries",
+        "0",
+    ]);
     assert_eq!(code, 6, "{doc}");
     assert_eq!(doc["error"]["kind"], "empty", "{doc}");
     let cmd = doc["error"]["suggested_command"]
@@ -497,7 +577,9 @@ fn suggested_command_never_leaks_credentials_tokens_or_cookies() {
     // Mutating POST with --data secret must not emit a retry suggested_command.
     let post_url = format!("{base}/rate-limit");
     let (code, doc) = run_cli(&[
-        "post",
+        "auto",
+        "--method",
+        "POST",
         &post_url,
         "--direct",
         "--retries",
@@ -520,7 +602,9 @@ fn suggested_command_never_leaks_credentials_tokens_or_cookies() {
     let proxy_url = format!("http://puser_hidden:ppass_hidden@127.0.0.1:{dead_proxy_port}");
     let out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "--proxy",
             &proxy_url,
             "--retries",
@@ -556,14 +640,30 @@ fn rscr_alias_preserves_exit_codes_and_structured_error_json() {
 
     for (args, expected_code) in [
         (
-            vec!["get", cf_url.as_str(), "--direct", "--retries", "0"],
+            vec![
+                "auto",
+                "--tier",
+                "http",
+                cf_url.as_str(),
+                "--direct",
+                "--retries",
+                "0",
+            ],
             4,
         ),
         (
-            vec!["get", empty_url.as_str(), "--direct", "--retries", "0"],
+            vec![
+                "auto",
+                "--tier",
+                "http",
+                empty_url.as_str(),
+                "--direct",
+                "--retries",
+                "0",
+            ],
             6,
         ),
-        (vec!["md", "missing.html", "--md", "--format", "json"], 2),
+        (vec!["auto", "missing.html", "--md", "--format", "json"], 2),
     ] {
         let (code_a, doc_a, _) = run_bin(env!("CARGO_BIN_EXE_rustscrapling"), &args);
         let (code_b, doc_b, _) = run_bin(env!("CARGO_BIN_EXE_rscr"), &args);

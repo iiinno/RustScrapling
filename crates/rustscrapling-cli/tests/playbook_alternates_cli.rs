@@ -55,7 +55,9 @@ fn cli_json_output_includes_source_metadata_for_alternate_endpoint() {
     ));
     let out = Command::new(bin)
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             &format!("{base}/article"),
             "--format",
             "json",

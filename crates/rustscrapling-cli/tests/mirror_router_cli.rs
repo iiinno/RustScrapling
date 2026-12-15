@@ -261,7 +261,9 @@ priority = 10
     // 2. Hacker News item
     let out_hn = Command::new(bin)
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "https://news.ycombinator.com/item?id=42000001",
             "--mirror-config",
             cfg_arg,
@@ -305,7 +307,9 @@ priority = 10
     // 4. GitHub blob -> raw
     let out_gh = Command::new(bin)
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "https://github.com/iiinno/RustScrapling/blob/main/README.md",
             "--mirror-config",
             cfg_arg,

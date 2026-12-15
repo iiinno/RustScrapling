@@ -72,6 +72,11 @@ pub enum AuthAction {
         #[arg(long, default_value = DEFAULT_AUTH_SESSION)]
         session: String,
     },
+    /// Manage Read-Only Auth Vault profiles, encrypted local credentials, and audit logs.
+    Vault {
+        #[command(subcommand)]
+        action: crate::vault::VaultAction,
+    },
 }
 
 pub(crate) fn resolve_cft_binary(override_path: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -91,9 +96,13 @@ pub(crate) fn resolve_cft_binary(override_path: Option<PathBuf>) -> Result<PathB
 }
 
 pub fn run(action: AuthAction, no_input: bool) -> Result<(), String> {
+    if let AuthAction::Vault { action } = action {
+        return crate::vault::run(action, no_input);
+    }
     let store =
         AuthStore::open_default().map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
     match action {
+        AuthAction::Vault { .. } => unreachable!(),
         AuthAction::Login {
             target,
             session,
