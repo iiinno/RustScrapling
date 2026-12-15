@@ -171,6 +171,68 @@ class ResearchTaskResult:
     sources: list[dict[str, Any]]
     failure_taxonomy: dict[str, int] = field(default_factory=lambda: {k: 0 for k in FAILURE_TAXONOMY})
     error: str | None = None
+    trial: int = 1
+
+
+_JA_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def percentile(values: list[float], p: float) -> float:
+    """Compute linear-interpolated percentile (0..=100) for a sequence of floats."""
+    if not values:
+        return 0.0
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    p_clamped = max(0.0, min(100.0, float(p)))
+    pos = (p_clamped / 100.0) * (len(ordered) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return ordered[lo]
+    frac = pos - lo
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
+
+
+def resolve_custom_queries(
+    raw_queries: list[str],
+    catalog: list[ResearchQuerySpec],
+) -> list[ResearchQuerySpec]:
+    """Build ResearchQuerySpec entries from `--queries` arguments.
+
+    If a comma-separated argument consists exclusively of known catalog IDs
+    (e.g. `rq-01,rq-02`), those catalog specs are returned directly. Otherwise
+    each non-empty entry is treated as an ad-hoc research topic query.
+    """
+    by_id = {q.id: q for q in catalog}
+    resolved: list[ResearchQuerySpec] = []
+    custom_idx = 0
+    for raw in raw_queries:
+        text = raw.strip()
+        if not text:
+            continue
+        if "," in text:
+            parts = [part.strip() for part in text.split(",") if part.strip()]
+            if parts and all(part in by_id for part in parts):
+                for part in parts:
+                    resolved.append(by_id[part])
+                continue
+        if text in by_id:
+            resolved.append(by_id[text])
+            continue
+        custom_idx += 1
+        lang = "ja" if _JA_CHAR_RE.search(text) else "en"
+        label = text if len(text) <= 48 else f"{text[:45]}..."
+        resolved.append(
+            ResearchQuerySpec(
+                id=f"custom-{custom_idx:02d}",
+                language=lang,
+                style="imozuru",
+                label=label,
+                query=text,
+            )
+        )
+    return resolved
 
 
 def load_research_queries(
@@ -349,6 +411,7 @@ def score_research_task(
     execution_route: str,
     e2e_latency_s: float,
     error: str | None = None,
+    trial: int = 1,
 ) -> ResearchTaskResult:
     fetched = len(records)
     eff = [r for r in records if r.effective_yield]
@@ -397,6 +460,7 @@ def score_research_task(
         sources=[asdict(r) for r in records],
         failure_taxonomy=taxonomy,
         error=error,
+        trial=trial,
     )
 
 
@@ -584,6 +648,7 @@ def run_live_research_task(
     rustxng_available: bool,
     timeout_override: int | None,
     min_meaningful_chars: int,
+    trial: int = 1,
 ) -> ResearchTaskResult:
     timeout_s = timeout_override if timeout_override is not None else spec.timeout_s
     env = {
@@ -644,6 +709,7 @@ def run_live_research_task(
         execution_route=route,
         e2e_latency_s=elapsed,
         error=error,
+        trial=trial,
     )
 
 
@@ -651,6 +717,7 @@ def run_mock_research_task(
     spec: ResearchQuerySpec,
     *,
     min_meaningful_chars: int = DEFAULT_MIN_MEANINGFUL_CHARS,
+    trial: int = 1,
 ) -> ResearchTaskResult:
     """Deterministic offline mock research execution for CI tests."""
     mock_bodies: dict[str, list[tuple[str, int, str]]] = {
@@ -789,11 +856,13 @@ def run_mock_research_task(
         for u, st, body in entries
     ]
     base_latency = {"rq-01": 4.2, "rq-02": 5.1, "rq-03": 4.7}.get(spec.id, 4.5)
+    trial_latency = round(base_latency + max(0, trial - 1) * 0.15, 3)
     return score_research_task(
         spec,
         records,
         execution_route="offline_mock_rustxng",
-        e2e_latency_s=base_latency,
+        e2e_latency_s=trial_latency,
+        trial=trial,
     )
 
 
@@ -805,9 +874,10 @@ def summarize_research_arena(
     rustxng_url: str | None = None,
     rustxng_reachable: bool = False,
     concurrency: int = 1,
+    trials: int = 1,
 ) -> dict[str, Any]:
     yields = [r.effective_primary_yield_rate for r in results]
-    domains = [r.unique_primary_domains for r in results]
+    domains = [float(r.unique_primary_domains) for r in results]
     cites = [r.citation_density_per_1k_chars for r in results]
     densities = [r.info_density_per_1k_tokens for r in results]
     latencies = [r.e2e_latency_s for r in results]
@@ -816,15 +886,65 @@ def summarize_research_arena(
         for k in FAILURE_TAXONOMY:
             taxonomy[k] += int((r.failure_taxonomy or {}).get(k, 0))
 
+    # Group by query_id in encounter order for per-topic multi-trial aggregation.
+    grouped: dict[str, list[ResearchTaskResult]] = {}
+    for r in results:
+        grouped.setdefault(r.query_id, []).append(r)
+
+    per_topic: list[dict[str, Any]] = []
+    for qid, q_results in grouped.items():
+        q_yields = [r.effective_primary_yield_rate for r in q_results]
+        q_domains = [float(r.unique_primary_domains) for r in q_results]
+        q_cites = [r.citation_density_per_1k_chars for r in q_results]
+        q_densities = [r.info_density_per_1k_tokens for r in q_results]
+        q_latencies = [r.e2e_latency_s for r in q_results]
+        q_passes = sum(1 for r in q_results if r.meets_primary_target)
+        sample = q_results[0]
+        per_topic.append(
+            {
+                "query_id": qid,
+                "language": sample.language,
+                "style": sample.style,
+                "label": sample.label,
+                "query": sample.query,
+                "trials": len(q_results),
+                "trials_meeting_primary_target": q_passes,
+                "pass_rate": round(q_passes / len(q_results), 4) if q_results else 0.0,
+                "median_effective_primary_yield_rate": round(percentile(q_yields, 50.0), 4),
+                "p95_effective_primary_yield_rate": round(percentile(q_yields, 95.0), 4),
+                "median_unique_primary_domains": round(percentile(q_domains, 50.0), 2),
+                "p95_unique_primary_domains": round(percentile(q_domains, 95.0), 2),
+                "median_citation_density_per_1k_chars": round(percentile(q_cites, 50.0), 2),
+                "p95_citation_density_per_1k_chars": round(percentile(q_cites, 95.0), 2),
+                "median_info_density_per_1k_tokens": round(percentile(q_densities, 50.0), 2),
+                "p95_info_density_per_1k_tokens": round(percentile(q_densities, 95.0), 2),
+                "median_e2e_latency_s": round(percentile(q_latencies, 50.0), 3),
+                "p95_e2e_latency_s": round(percentile(q_latencies, 95.0), 3),
+            }
+        )
+
     agg = {
-        "queries_count": len(results),
+        "queries_count": len(per_topic) if trials > 1 else len(results),
+        "topics_count": len(per_topic),
+        "trials_per_query": trials,
+        "trials_count": len(results),
         "queries_meeting_primary_target": sum(1 for r in results if r.meets_primary_target),
         "mean_effective_primary_yield_rate": round(statistics.mean(yields), 4) if yields else 0.0,
+        "median_effective_primary_yield_rate": round(percentile(yields, 50.0), 4),
+        "p95_effective_primary_yield_rate": round(percentile(yields, 95.0), 4),
         "mean_unique_primary_domains": round(statistics.mean(domains), 2) if domains else 0.0,
+        "median_unique_primary_domains": round(percentile(domains, 50.0), 2),
+        "p95_unique_primary_domains": round(percentile(domains, 95.0), 2),
         "mean_citation_density_per_1k_chars": round(statistics.mean(cites), 2) if cites else 0.0,
+        "median_citation_density_per_1k_chars": round(percentile(cites, 50.0), 2),
+        "p95_citation_density_per_1k_chars": round(percentile(cites, 95.0), 2),
         "mean_info_density_per_1k_tokens": round(statistics.mean(densities), 2) if densities else 0.0,
+        "median_info_density_per_1k_tokens": round(percentile(densities, 50.0), 2),
+        "p95_info_density_per_1k_tokens": round(percentile(densities, 95.0), 2),
         "mean_e2e_latency_s": round(statistics.mean(latencies), 3) if latencies else 0.0,
-        "p50_e2e_latency_s": round(statistics.median(latencies), 3) if latencies else 0.0,
+        "p50_e2e_latency_s": round(percentile(latencies, 50.0), 3),
+        "median_e2e_latency_s": round(percentile(latencies, 50.0), 3),
+        "p95_e2e_latency_s": round(percentile(latencies, 95.0), 3),
     }
 
     return {
@@ -835,8 +955,10 @@ def summarize_research_arena(
         "rustxng_url": rustxng_url,
         "rustxng_reachable": rustxng_reachable,
         "concurrency": concurrency,
+        "trials": trials,
         "platform": platform.platform(),
         "aggregate": agg,
+        "per_topic": per_topic,
         "failure_taxonomy": taxonomy,
         "reference_benchmarks": REFERENCE_BENCHMARKS,
         "tasks": [asdict(r) for r in results],
@@ -847,14 +969,19 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
     agg = report["aggregate"]
     refs = report["reference_benchmarks"]
     concurrency = report.get("concurrency", 1)
+    trials = report.get("trials", 1)
     lines: list[str] = [
-        "# End-to-End Research Arena Scorecard (L5-01)",
+        "# End-to-End Research Arena Scorecard (L6-09)",
         "",
         (
             f"- **Mode**: `{report['mode']}` | **Measured**: `{report['measured_at']}` | "
-            f"**Queries**: {agg['queries_count']} | **Concurrency**: {concurrency}"
+            f"**Queries**: {agg['queries_count']} | **Trials**: {trials} | **Concurrency**: {concurrency}"
         ),
-        f"- **RustXNG**: `{report.get('rustxng_url') or 'none'}` (reachable: `{report.get('rustxng_reachable')}`)",
+        (
+            f"- **RustXNG**: `{report.get('rustxng_url') or 'none'}` (reachable: `{report.get('rustxng_reachable')}`) | "
+            f"**Latency**: median {agg.get('median_e2e_latency_s', agg['p50_e2e_latency_s']):.2f}s / "
+            f"P95 {agg.get('p95_e2e_latency_s', agg['p50_e2e_latency_s']):.2f}s"
+        ),
         "",
         "## Exa / Firecrawl Parity Scorecard",
         "",
@@ -865,6 +992,19 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
             f"{agg['mean_unique_primary_domains']:.2f} | {agg['mean_citation_density_per_1k_chars']:.2f} | "
             f"{agg['mean_info_density_per_1k_tokens']:.1f} | {agg['mean_e2e_latency_s']:.2f} |"
         ),
+        (
+            f"| **RustScrapling (Median / P95)** | "
+            f"{agg.get('median_effective_primary_yield_rate', agg['mean_effective_primary_yield_rate']) * 100.0:.1f}% / "
+            f"{agg.get('p95_effective_primary_yield_rate', agg['mean_effective_primary_yield_rate']) * 100.0:.1f}% | "
+            f"{agg.get('median_unique_primary_domains', agg['mean_unique_primary_domains']):.2f} / "
+            f"{agg.get('p95_unique_primary_domains', agg['mean_unique_primary_domains']):.2f} | "
+            f"{agg.get('median_citation_density_per_1k_chars', agg['mean_citation_density_per_1k_chars']):.2f} / "
+            f"{agg.get('p95_citation_density_per_1k_chars', agg['mean_citation_density_per_1k_chars']):.2f} | "
+            f"{agg.get('median_info_density_per_1k_tokens', agg['mean_info_density_per_1k_tokens']):.1f} / "
+            f"{agg.get('p95_info_density_per_1k_tokens', agg['mean_info_density_per_1k_tokens']):.1f} | "
+            f"{agg.get('median_e2e_latency_s', agg['p50_e2e_latency_s']):.2f} / "
+            f"{agg.get('p95_e2e_latency_s', agg['p50_e2e_latency_s']):.2f} |"
+        ),
     ]
     for key in ("exa_reference_target", "firecrawl_reference_target"):
         ref = refs[key]
@@ -873,6 +1013,27 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
             f"{ref['unique_primary_domains']:.2f} | {ref['citation_density_per_1k_chars']:.2f} | "
             f"{ref['info_density_per_1k_tokens']:.1f} | {ref['e2e_latency_s']:.2f} |"
         )
+
+    per_topic = report.get("per_topic") or []
+    if trials > 1 and per_topic:
+        lines.extend(
+            [
+                "",
+                "## Multi-Topic / Multi-Trial Summary (Median / P95)",
+                "",
+                "| ID | Lang | Trials | Pass Rate | Primary Yield (Med/P95) | Primary Domains (Med) | Citations (/1K ch, Med) | Latency (Med/P95 s) |",
+                "|---|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for pt in per_topic:
+            lines.append(
+                f"| `{pt['query_id']}` | `{pt['language']}` | {pt['trials']} | "
+                f"{pt['pass_rate'] * 100.0:.0f}% | "
+                f"{pt['median_effective_primary_yield_rate'] * 100.0:.1f}% / {pt['p95_effective_primary_yield_rate'] * 100.0:.1f}% | "
+                f"{pt['median_unique_primary_domains']:.2f} | "
+                f"{pt['median_citation_density_per_1k_chars']:.2f} | "
+                f"{pt['median_e2e_latency_s']:.2f} / {pt['p95_e2e_latency_s']:.2f} |"
+            )
 
     lines.extend(
         [
@@ -885,8 +1046,9 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
     )
     for t in report["tasks"]:
         status = "PASS" if t["meets_primary_target"] else "MISS"
+        qid_label = f"{t['query_id']}#t{t['trial']}" if trials > 1 else t["query_id"]
         lines.append(
-            f"| `{t['query_id']}` | `{t['language']}` | `{t['style']}` | `{t['execution_route']}` | "
+            f"| `{qid_label}` | `{t['language']}` | `{t['style']}` | `{t['execution_route']}` | "
             f"{t['effective_primary_sources']}/{t['sources_fetched']} ({t['effective_primary_yield_rate'] * 100.0:.0f}%) | "
             f"{t['unique_primary_domains']} | {t['citation_density_per_1k_chars']:.2f} | "
             f"{t['info_density_per_1k_tokens']:.1f} | {t['e2e_latency_s']:.2f} | {status} |"
@@ -912,7 +1074,7 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Loop 5 End-to-End Research Arena")
+    p = argparse.ArgumentParser(description="Loop 6 End-to-End Research Arena")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--offline-mock", action="store_true", help="Run deterministic offline mock simulation")
     mode.add_argument("--live", action="store_true", help="Run live end-to-end research queries")
@@ -926,6 +1088,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Filter research queries by category/language/style (repeatable or comma-separated)",
     )
     p.add_argument("--ids", default="", help="Optional comma-separated research query IDs")
+    p.add_argument(
+        "--queries",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="Optional custom research topic queries or catalog IDs (repeatable)",
+    )
+    p.add_argument(
+        "--trials",
+        type=int,
+        default=1,
+        help="Number of repeated trials per query for median/P95 aggregation (default: 1)",
+    )
     p.add_argument("--limit", type=int, default=None, help="Limit number of research queries")
     p.add_argument("--timeout", type=int, default=None, help="Override per-query timeout (seconds)")
     p.add_argument(
@@ -950,6 +1125,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.concurrency < 1:
         print(f"--concurrency must be >= 1 (got {args.concurrency})", file=sys.stderr)
         return 2
+    if args.trials < 1:
+        print(f"--trials must be >= 1 (got {args.trials})", file=sys.stderr)
+        return 2
     live_mode = bool(args.live)
     categories: list[str] = []
     for raw in args.category:
@@ -958,12 +1136,24 @@ def main(argv: list[str] | None = None) -> int:
             if val and val not in categories:
                 categories.append(val)
     ids = [i.strip() for i in args.ids.split(",") if i.strip()] or None
-    queries = load_research_queries(
-        args.targets,
-        categories=categories or None,
-        ids=ids,
-        limit=args.limit,
-    )
+    if args.queries:
+        catalog = load_research_queries(args.targets) if args.targets.exists() else []
+        queries = resolve_custom_queries(args.queries, catalog)
+        if args.limit is not None and args.limit > 0:
+            queries = queries[: args.limit]
+    else:
+        queries = load_research_queries(
+            args.targets,
+            categories=categories or None,
+            ids=ids,
+            limit=args.limit,
+        )
+
+    trial_work: list[tuple[ResearchQuerySpec, int]] = [
+        (spec, trial_idx)
+        for trial_idx in range(1, args.trials + 1)
+        for spec in queries
+    ]
 
     results: list[ResearchTaskResult] = []
     binary_used: str | None = None
@@ -973,7 +1163,8 @@ def main(argv: list[str] | None = None) -> int:
         binary_used = discover_binary(args.binary)
         rustxng_reachable = probe_rustxng(args.rustxng_url) if args.rustxng_url else False
 
-        def _exec_live(spec: ResearchQuerySpec) -> ResearchTaskResult:
+        def _exec_live(item: tuple[ResearchQuerySpec, int]) -> ResearchTaskResult:
+            spec, trial_idx = item
             return run_live_research_task(
                 spec,
                 binary=binary_used or "rscr",
@@ -981,22 +1172,28 @@ def main(argv: list[str] | None = None) -> int:
                 rustxng_available=rustxng_reachable,
                 timeout_override=args.timeout,
                 min_meaningful_chars=args.min_chars,
+                trial=trial_idx,
             )
 
-        if args.concurrency > 1 and len(queries) > 1:
+        if args.concurrency > 1 and len(trial_work) > 1:
             with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-                results = list(pool.map(_exec_live, queries))
+                results = list(pool.map(_exec_live, trial_work))
         else:
-            results = [_exec_live(spec) for spec in queries]
+            results = [_exec_live(item) for item in trial_work]
     else:
-        def _exec_mock(spec: ResearchQuerySpec) -> ResearchTaskResult:
-            return run_mock_research_task(spec, min_meaningful_chars=args.min_chars)
+        def _exec_mock(item: tuple[ResearchQuerySpec, int]) -> ResearchTaskResult:
+            spec, trial_idx = item
+            return run_mock_research_task(
+                spec,
+                min_meaningful_chars=args.min_chars,
+                trial=trial_idx,
+            )
 
-        if args.concurrency > 1 and len(queries) > 1:
+        if args.concurrency > 1 and len(trial_work) > 1:
             with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-                results = list(pool.map(_exec_mock, queries))
+                results = list(pool.map(_exec_mock, trial_work))
         else:
-            results = [_exec_mock(spec) for spec in queries]
+            results = [_exec_mock(item) for item in trial_work]
 
     report = summarize_research_arena(
         results,
@@ -1005,6 +1202,7 @@ def main(argv: list[str] | None = None) -> int:
         rustxng_url=args.rustxng_url,
         rustxng_reachable=rustxng_reachable,
         concurrency=args.concurrency,
+        trials=args.trials,
     )
     md = render_markdown_scorecard(report)
 

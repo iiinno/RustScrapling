@@ -1856,3 +1856,209 @@ fn benchmark_swarm_diversity_and_citation_formatting_500() {
         last_jsonl.len()
     );
 }
+
+#[test]
+fn mirror_and_canonical_work_dedup_prefers_canonical_sources() {
+    assert_eq!(
+        extract_canonical_work_key("https://arxiv.org/abs/2401.12345v2", "arxiv.org").as_deref(),
+        Some("arxiv:2401.12345")
+    );
+    assert_eq!(
+        extract_canonical_work_key(
+            "https://ar5iv.labs.arxiv.org/html/2401.12345",
+            "ar5iv.labs.arxiv.org"
+        )
+        .as_deref(),
+        Some("arxiv:2401.12345")
+    );
+    assert_eq!(
+        extract_canonical_work_key(
+            "https://arxiv-vanity.com/papers/2401.12345",
+            "arxiv-vanity.com"
+        )
+        .as_deref(),
+        Some("arxiv:2401.12345")
+    );
+    assert_eq!(
+        extract_canonical_work_key(
+            "https://datatracker.ietf.org/doc/html/rfc9114",
+            "datatracker.ietf.org"
+        )
+        .as_deref(),
+        Some("rfc:9114")
+    );
+    assert_eq!(
+        extract_canonical_work_key(
+            "https://www.rfc-editor.org/rfc/rfc9114.txt",
+            "rfc-editor.org"
+        )
+        .as_deref(),
+        Some("rfc:9114")
+    );
+    assert_eq!(
+        extract_canonical_work_key("https://doi.org/10.1145/3292500.3330701", "doi.org").as_deref(),
+        Some("doi:10.1145/3292500.3330701")
+    );
+
+    let inputs = vec![
+        AuthorityUrlInput {
+            url: "https://arxiv-vanity.com/papers/2401.12345".to_string(),
+            title: "Sub-Second Web Research Pipelines".to_string(),
+            snippet: "Mirror rendering of arXiv paper".to_string(),
+            original_rank: 0,
+        },
+        AuthorityUrlInput {
+            url: "https://ar5iv.labs.arxiv.org/html/2401.12345".to_string(),
+            title: "Sub-Second Web Research Pipelines".to_string(),
+            snippet: "HTML mirror of arXiv paper".to_string(),
+            original_rank: 1,
+        },
+        AuthorityUrlInput {
+            url: "https://arxiv.org/abs/2401.12345v2".to_string(),
+            title: "Sub-Second Web Research Pipelines".to_string(),
+            snippet: "Canonical arXiv abstract".to_string(),
+            original_rank: 5,
+        },
+        AuthorityUrlInput {
+            url: "https://gitmemory.com/iiinno/RustScrapling".to_string(),
+            title: "RustScrapling High-Speed Extraction".to_string(),
+            snippet: "Scraper mirror of GitHub repo".to_string(),
+            original_rank: 2,
+        },
+        AuthorityUrlInput {
+            url: "https://github.com/iiinno/RustScrapling".to_string(),
+            title: "RustScrapling High-Speed Extraction".to_string(),
+            snippet: "Canonical GitHub repository".to_string(),
+            original_rank: 6,
+        },
+        AuthorityUrlInput {
+            url: "https://copyprogramming.com/howto/tokio-async-runtime-guide".to_string(),
+            title: "Tokio Async Runtime Guide".to_string(),
+            snippet: "Q&A scraper clone".to_string(),
+            original_rank: 3,
+        },
+        AuthorityUrlInput {
+            url: "https://docs.rs/tokio/latest/tokio/".to_string(),
+            title: "Tokio Async Runtime Official Docs".to_string(),
+            snippet: "Official Rust crate documentation".to_string(),
+            original_rank: 7,
+        },
+        AuthorityUrlInput {
+            url: "https://datatracker.ietf.org/doc/html/rfc9114".to_string(),
+            title: "RFC 9114 HTTP/3".to_string(),
+            snippet: "IETF specification".to_string(),
+            original_rank: 4,
+        },
+        AuthorityUrlInput {
+            url: "https://www.rfc-editor.org/rfc/rfc9114.txt".to_string(),
+            title: "RFC 9114 HTTP/3".to_string(),
+            snippet: "RFC Editor mirror".to_string(),
+            original_rank: 8,
+        },
+    ];
+
+    let cfg = AuthorityRankConfig {
+        limit: 4,
+        max_per_host: 2,
+        ..AuthorityRankConfig::default()
+    };
+    let selected = select_authority_diverse_urls(inputs, &cfg);
+    assert_eq!(selected.len(), 4);
+    let urls: Vec<&str> = selected.iter().map(|s| s.url.as_str()).collect();
+    assert!(
+        urls.contains(&"https://arxiv.org/abs/2401.12345v2"),
+        "canonical arXiv must beat mirrors: {urls:?}"
+    );
+    assert!(
+        !urls
+            .iter()
+            .any(|u| u.contains("arxiv-vanity.com") || u.contains("ar5iv.labs.arxiv.org")),
+        "arXiv mirrors must be deduplicated: {urls:?}"
+    );
+    assert!(
+        urls.contains(&"https://github.com/iiinno/RustScrapling"),
+        "canonical GitHub repo must beat gitmemory mirror: {urls:?}"
+    );
+    assert!(
+        urls.contains(&"https://docs.rs/tokio/latest/tokio/"),
+        "official docs.rs must beat copyprogramming clone: {urls:?}"
+    );
+    let rfc_count = urls.iter().filter(|u| u.contains("rfc9114")).count();
+    assert_eq!(
+        rfc_count, 1,
+        "RFC variants must deduplicate to 1 canonical entry: {urls:?}"
+    );
+}
+
+#[test]
+fn adaptive_leg_budget_and_swarm_timeouts_prevent_sibling_starvation() {
+    use std::time::Duration;
+
+    // 1. Multi-wave fetch budgeting prevents a single leg from monopolizing the full timeout.
+    let mut budgeter = super::runner::AdaptiveLegBudget::new(Duration::from_secs(12), 2);
+    let wave_budget = budgeter.budget_for_leg("fast.example", 6, Duration::ZERO);
+    assert!(
+        wave_budget <= Duration::from_secs(4),
+        "3 waves over 12s budget should cap each leg to <= 4s, got {wave_budget:?}"
+    );
+
+    // 2. Slow/timed-out host receives a halved budget on follow-up legs.
+    budgeter.record_completion("fast1.example", 300, false);
+    budgeter.record_completion("fast2.example", 350, false);
+    budgeter.record_completion("stalling.example", 0, true);
+    let healthy_followup = budgeter.budget_for_leg("other.example", 2, Duration::from_secs(1));
+    let slow_followup = budgeter.budget_for_leg("stalling.example", 2, Duration::from_secs(1));
+    assert!(
+        slow_followup <= healthy_followup,
+        "timed-out host must get tighter budget ({slow_followup:?} vs {healthy_followup:?})"
+    );
+
+    // 3. Swarm per-leg adaptive timeouts stay strictly below overall budget when >= 2 legs run.
+    let overall = Duration::from_millis(3500);
+    let base = Duration::from_millis(3000);
+    let hn_leg = adaptive_swarm_leg_timeout(BuiltinSearchEngine::HackerNews, base, overall, 8);
+    let arxiv_leg = adaptive_swarm_leg_timeout(BuiltinSearchEngine::Arxiv, base, overall, 8);
+    assert!(hn_leg < overall);
+    assert!(arxiv_leg < overall);
+    assert!(hn_leg <= arxiv_leg);
+
+    // 4. Expanded multi-angle budgets prioritize Primary/Definition over Counter.
+    let primary_t = super::query_expand::adaptive_angle_timeout(
+        Duration::from_secs(5),
+        5,
+        super::query_expand::QueryAngle::Primary,
+    );
+    let counter_t = super::query_expand::adaptive_angle_timeout(
+        Duration::from_secs(5),
+        5,
+        super::query_expand::QueryAngle::Counter,
+    );
+    assert!(primary_t > counter_t);
+    assert!(primary_t <= Duration::from_secs(5));
+}
+
+#[test]
+fn near_duplicate_body_token_jaccard_detects_mirror_reprints() {
+    let canonical = "RustScrapling implements adaptive TLS fingerprinting, HTTP/3 QUIC transport, \
+        compact Markdown extraction, deterministic citation provenance, and bounded tail-latency \
+        quorum fan-out across academic and official documentation sources.";
+    let mirror =
+        "Navigation Menu Home About. RustScrapling implements adaptive TLS fingerprinting, \
+        HTTP/3 QUIC transport, compact Markdown extraction, deterministic citation provenance, and \
+        bounded tail-latency quorum fan-out across academic and official documentation sources.";
+    let distinct = "Quantum error correction using surface codes requires physical qubit error \
+        rates below threshold to achieve logical fault tolerance in superconducting arrays.";
+
+    let h_canon = text_token_hashes(canonical, 256);
+    let h_mirror = text_token_hashes(mirror, 256);
+    let h_distinct = text_token_hashes(distinct, 256);
+
+    assert!(
+        token_hash_jaccard(&h_canon, &h_mirror) >= 0.85,
+        "mirror reprint should exceed 0.85 Jaccard"
+    );
+    assert!(
+        token_hash_jaccard(&h_canon, &h_distinct) < 0.20,
+        "distinct article should have low Jaccard"
+    );
+}

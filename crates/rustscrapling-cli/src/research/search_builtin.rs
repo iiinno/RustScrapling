@@ -2639,6 +2639,38 @@ impl SwarmPolicy {
     }
 }
 
+/// Compute an adaptive per-leg timeout budget for a Swarm leg so one slow
+/// engine/domain never starves sibling legs or consumes the entire stage budget.
+pub fn adaptive_swarm_leg_timeout(
+    engine: BuiltinSearchEngine,
+    base_per_leg: Duration,
+    overall_budget: Duration,
+    total_legs: usize,
+) -> Duration {
+    if overall_budget.is_zero() {
+        return base_per_leg;
+    }
+    if total_legs <= 1 {
+        return base_per_leg.min(overall_budget);
+    }
+    // Weight structured APIs slightly tighter than XML/HTML legs so a stalling
+    // JSON API fails fast and yields to sibling legs while keeping enough
+    // headroom for arXiv XML and HTML engines.
+    let share_pct: u32 = match engine {
+        BuiltinSearchEngine::HackerNews
+        | BuiltinSearchEngine::Wikipedia
+        | BuiltinSearchEngine::OpenAlex
+        | BuiltinSearchEngine::CrossRef => 65,
+        BuiltinSearchEngine::Ddg | BuiltinSearchEngine::Mojeek | BuiltinSearchEngine::Bing => 70,
+        BuiltinSearchEngine::Arxiv => 75,
+    };
+    let proportional = overall_budget.saturating_mul(share_pct) / 100;
+    let floor = overall_budget.min(Duration::from_millis(600));
+    base_per_leg
+        .min(proportional.max(floor))
+        .min(overall_budget)
+}
+
 /// Incremental update streamed as each swarm leg completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwarmLegUpdate {
@@ -2679,13 +2711,20 @@ where
     let mut in_flight: HashMap<usize, (BuiltinSearchEngine, Instant)> =
         HashMap::with_capacity(specs.len());
 
-    // Launch ALL swarm legs concurrently right away (no sequential hedge delay).
+    // Launch ALL swarm legs concurrently right away (no sequential hedge delay)
+    // with adaptive per-leg timeout budgets so one slow engine never starves siblings.
+    let total_legs = specs.len();
     for (idx, spec) in specs.iter().enumerate() {
         let spec_clone = spec.clone();
         let client = http.clone();
         let q = query.to_string();
         let lang = accept_lang.clone();
-        let leg_timeout = policy.per_leg_timeout;
+        let leg_timeout = adaptive_swarm_leg_timeout(
+            spec.engine,
+            policy.per_leg_timeout,
+            policy.overall_timeout,
+            total_legs,
+        );
         in_flight.insert(idx, (spec.engine, Instant::now()));
         join_set.spawn(async move {
             (
