@@ -1,7 +1,7 @@
 use rustscrapling_http::HttpClient;
 use url::Url;
 
-use super::http_and_health::{fetch_checked, fetch_checked_with_ua};
+use super::http_and_health::{fetch_checked, fetch_checked_with_ua, is_reddit_block_text};
 use super::parsers::*;
 use super::render_and_cache::{
     extract_permalink_from_url, extract_post_id_from_url, extract_subreddit_from_url,
@@ -225,6 +225,41 @@ pub(super) fn build_arctic_shift_posts_url(
     url
 }
 
+fn validate_reddit_body(status: u16, body: &str, label: &str) -> Result<(), ChannelFailure> {
+    if body.trim().is_empty() {
+        return Err(ChannelFailure::new(
+            FailureKind::Empty,
+            Some(status),
+            format!("{label} returned empty body"),
+        ));
+    }
+    if is_reddit_block_text(body) {
+        return Err(ChannelFailure::new(
+            FailureKind::BotWall("reddit_block".to_owned()),
+            Some(status),
+            format!("{label} returned Reddit network security / bot-wall page"),
+        ));
+    }
+    Ok(())
+}
+
+fn filter_block_posts(
+    posts: &mut Vec<RawPost>,
+    status: u16,
+    label: &str,
+) -> Result<(), ChannelFailure> {
+    let before = posts.len();
+    posts.retain(|p| !is_reddit_block_text(&p.title) && !is_reddit_block_text(&p.body));
+    if before > 0 && posts.is_empty() {
+        return Err(ChannelFailure::new(
+            FailureKind::BotWall("reddit_block".to_owned()),
+            Some(status),
+            format!("{label} entries contained only Reddit block / security wall text"),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn fetch_reddit_json_posts(
     client: &HttpClient,
     url: &str,
@@ -241,8 +276,9 @@ pub(super) async fn fetch_reddit_json_posts(
     )
     .await?;
 
-    let mut posts = parse_reddit_listing_json(&text)?;
-    posts.truncate(limit);
+    validate_reddit_body(resp.status, &text, "Reddit JSON listing")?;
+    let mut posts = parse_reddit_listing_json_limit(&text, limit)?;
+    filter_block_posts(&mut posts, resp.status, "Reddit JSON listing")?;
     if posts.is_empty() {
         return Err(ChannelFailure::new(
             FailureKind::Empty,
@@ -270,6 +306,7 @@ pub(super) async fn fetch_reddit_comments_json(
     )
     .await?;
 
+    validate_reddit_body(resp.status, &text, "Reddit JSON post")?;
     let (post, comments) = parse_reddit_post_json(&text, target, limit)?;
     if post.is_none() && comments.is_empty() {
         return Err(ChannelFailure::new(
@@ -296,8 +333,9 @@ pub(super) async fn fetch_reddit_rss_posts(
     )
     .await?;
 
-    let mut posts = parse_reddit_feed_posts(&text)?;
-    posts.truncate(limit);
+    validate_reddit_body(resp.status, &text, "Reddit RSS feed")?;
+    let mut posts = parse_reddit_feed_posts_limit(&text, limit)?;
+    filter_block_posts(&mut posts, resp.status, "Reddit RSS feed")?;
     if posts.is_empty() {
         return Err(ChannelFailure::new(
             FailureKind::Empty,
@@ -324,6 +362,7 @@ pub(super) async fn fetch_reddit_comments_rss(
     )
     .await?;
 
+    validate_reddit_body(resp.status, &text, "Reddit comments RSS")?;
     let (post, mut comments) = parse_reddit_comments_feed(&text, &target.post_id)?;
     comments.truncate(limit);
     if post.is_none() && comments.is_empty() {
@@ -352,8 +391,10 @@ pub(super) async fn fetch_redlib_posts(
     )
     .await?;
 
+    validate_reddit_body(resp.status, &html, "Redlib page")?;
     let mut posts = parse_redlib_listing_html(&html, base_url);
     posts.truncate(limit);
+    filter_block_posts(&mut posts, resp.status, "Redlib page")?;
     if posts.is_empty() {
         return Err(ChannelFailure::new(
             FailureKind::Empty,
@@ -380,6 +421,7 @@ pub(super) async fn fetch_redlib_post(
     )
     .await?;
 
+    validate_reddit_body(resp.status, &html, "Redlib post page")?;
     let (post, mut comments) = parse_redlib_post_html(&html, target);
     comments.truncate(limit);
     if post.is_none() && comments.is_empty() {

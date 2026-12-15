@@ -76,6 +76,16 @@ const BOT_WALL_MARKERS: &[&str] = &[
     "anubis_challenge",
     "techaro.lol/anubis",
     "verify you are human",
+    "please verify you are a human",
+    "enable javascript and cookies",
+    "checking your browser",
+    "access denied",
+    "ddos-guard",
+    "incapsula",
+    "whoa there, pardner",
+    "blocked by network security",
+    "アクセスが集中",
+    "ロボットによるアクセス",
 ];
 
 // ---------------------------------------------------------------------------
@@ -521,7 +531,7 @@ fn build_http_client(timeout: Duration, direct: bool) -> Result<HttpClient, Stri
         retry_on_status: false,
         follow_redirects: false,
         timeout,
-        connect_timeout: timeout.min(Duration::from_secs(10)),
+        connect_timeout: timeout.min(Duration::from_secs(4)),
         read_timeout: timeout,
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         direct,
@@ -585,7 +595,11 @@ fn classify_response_error(resp: &HttpResponse, body: &str) -> Option<String> {
             ));
         }
     }
-    if resp.status != 200 || find_ascii_ci(body, "<html").is_some() {
+    if resp.status != 200
+        || find_ascii_ci(body, "<html").is_some()
+        || find_ascii_ci(body, "<!doctype html").is_some()
+        || body.len() <= 2048
+    {
         if let Some(marker) = find_bot_wall_marker(body) {
             return Some(typed_error(
                 "blocked",
@@ -903,6 +917,7 @@ fn ensure_non_empty(
 }
 
 #[inline]
+#[allow(dead_code)]
 fn decode_xml_raw_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed
@@ -941,6 +956,139 @@ fn find_xml_tag_close_skip_cdata(block: &str, tag: &str, mut pos: usize) -> Opti
         pos = lt + 1;
     }
     None
+}
+
+#[inline]
+fn decode_xml_raw_trimmed(raw: &str) -> String {
+    let inner = strip_cdata(raw).trim();
+    if inner.as_bytes().contains(&b'&') {
+        decode_xml_entities(inner).trim().to_owned()
+    } else {
+        inner.to_owned()
+    }
+}
+
+/// Fused single-pass XML/CDATA + HTML-fragment to plain text converter.
+/// Strips CDATA, decodes XML/HTML entities (including escaped HTML tags like `&lt;p&gt;` when
+/// no literal `<` is present), strips HTML tags, and collapses whitespace/blank lines in 1 buffer.
+fn xml_html_fragment_to_text(raw: &str) -> String {
+    let stripped = strip_cdata(raw).trim();
+    if stripped.is_empty() {
+        return String::new();
+    }
+    // If XML-escaped HTML (`&lt;p&gt;`) was stored without CDATA, decode once into Cow.
+    let html: std::borrow::Cow<'_, str> =
+        if !stripped.as_bytes().contains(&b'<') && stripped.contains("&lt;") {
+            std::borrow::Cow::Owned(decode_xml_entities(stripped))
+        } else {
+            std::borrow::Cow::Borrowed(stripped)
+        };
+
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(bytes.len().min(4096));
+    let mut in_tag = false;
+    let mut prev_space = false;
+    let mut newline_run = 0u8;
+    let mut i = 0usize;
+
+    let push_ch = |out: &mut String, prev_space: &mut bool, newline_run: &mut u8, ch: char| {
+        if ch == '\n' {
+            if out.ends_with(' ') {
+                out.pop();
+            }
+            if !out.is_empty() && *newline_run < 2 {
+                out.push('\n');
+                *newline_run += 1;
+            }
+            *prev_space = false;
+        } else if ch == '\r' {
+            // ignore CR
+        } else if ch.is_whitespace() {
+            if !*prev_space && !out.is_empty() && *newline_run == 0 {
+                out.push(' ');
+                *prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            *prev_space = false;
+            *newline_run = 0;
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_tag {
+            if b == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'<' {
+            in_tag = true;
+            // Insert newline for block-level tags (<br, </p, </div, </li, </h1-6)
+            let rem = &bytes[i + 1..bytes.len().min(i + 7)];
+            let is_block = rem.starts_with(b"br")
+                || rem.starts_with(b"BR")
+                || rem.starts_with(b"/p>")
+                || rem.starts_with(b"/P>")
+                || rem.starts_with(b"/div")
+                || rem.starts_with(b"/DIV")
+                || rem.starts_with(b"/li>")
+                || rem.starts_with(b"/LI>")
+                || rem.starts_with(b"p>")
+                || rem.starts_with(b"p ");
+            if is_block {
+                push_ch(&mut out, &mut prev_space, &mut newline_run, '\n');
+            } else if !prev_space && !out.is_empty() && newline_run == 0 {
+                out.push(' ');
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            if let Some(semi_rel) = bytes[i + 1..bytes.len().min(i + 12)]
+                .iter()
+                .position(|&c| c == b';')
+            {
+                let entity = &html[i + 1..i + 1 + semi_rel];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" | "#x27" => Some('\''),
+                    "nbsp" | "#160" | "#xA0" | "#xa0" => Some(' '),
+                    s if s.starts_with("#x") || s.starts_with("#X") => {
+                        u32::from_str_radix(&s[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    push_ch(&mut out, &mut prev_space, &mut newline_run, ch);
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        if b < 0x80 {
+            push_ch(&mut out, &mut prev_space, &mut newline_run, b as char);
+            i += 1;
+        } else {
+            let ch = html[i..].chars().next().unwrap();
+            push_ch(&mut out, &mut prev_space, &mut newline_run, ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    while out.ends_with([' ', '\n']) {
+        out.pop();
+    }
+    out
 }
 
 /// Parse RSS 2.0 (`<item>`) or Atom (`<entry>`) feeds into unified `SocialItem` records.
@@ -1059,14 +1207,10 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
                 pos = next_pos;
             }
 
-            let title = title
-                .map(|r| decode_xml_raw_value(r).trim().to_owned())
-                .filter(|s| !s.is_empty());
-            let link = link
-                .map(|r| decode_xml_raw_value(r).trim().to_owned())
-                .unwrap_or_default();
+            let title = title.map(decode_xml_raw_trimmed).filter(|s| !s.is_empty());
+            let link = link.map(decode_xml_raw_trimmed).unwrap_or_default();
             let guid = guid
-                .map(|r| decode_xml_raw_value(r).trim().to_owned())
+                .map(decode_xml_raw_trimmed)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     if !link.is_empty() {
@@ -1078,17 +1222,16 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
             let author = note_creator
                 .or(dc_creator)
                 .or(author_tag)
-                .map(|r| decode_xml_raw_value(r).trim().to_owned())
+                .map(decode_xml_raw_trimmed)
                 .filter(|s| !s.is_empty());
             let created_at = pub_date
                 .or(dc_date)
-                .map(|r| decode_xml_raw_value(r).trim().to_owned())
+                .map(decode_xml_raw_trimmed)
                 .filter(|s| !s.is_empty());
-            let raw_body = content_encoded
+            let text = content_encoded
                 .or(description)
-                .map(decode_xml_raw_value)
+                .map(xml_html_fragment_to_text)
                 .unwrap_or_default();
-            let text = html_fragment_to_text(&raw_body);
             items.push(SocialItem {
                 id: guid,
                 platform: platform.to_owned(),
@@ -1213,15 +1356,13 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
             pos = next_pos;
         }
 
-        let title = title
-            .map(|r| decode_xml_raw_value(r).trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let title = title.map(decode_xml_raw_trimmed).filter(|s| !s.is_empty());
         let link = atom_link
             .or(atom_link_fallback)
-            .or_else(|| url_tag.map(decode_xml_raw_value))
+            .or_else(|| url_tag.map(decode_xml_raw_trimmed))
             .unwrap_or_default();
         let id = id_tag
-            .map(|r| decode_xml_raw_value(r).trim().to_owned())
+            .map(decode_xml_raw_trimmed)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 if !link.is_empty() {
@@ -1231,18 +1372,17 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
                 }
             });
         let author = author_raw
-            .and_then(|a| extract_xml_tag(a, "name").or_else(|| Some(decode_xml_raw_value(a))))
+            .and_then(|a| extract_xml_tag(a, "name").or_else(|| Some(decode_xml_raw_trimmed(a))))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let created_at = published
             .or(updated)
-            .map(|r| decode_xml_raw_value(r).trim().to_owned())
+            .map(decode_xml_raw_trimmed)
             .filter(|s| !s.is_empty());
-        let raw_body = content
+        let text = content
             .or(summary)
-            .map(decode_xml_raw_value)
+            .map(xml_html_fragment_to_text)
             .unwrap_or_default();
-        let text = html_fragment_to_text(&raw_body);
         items.push(SocialItem {
             id,
             platform: platform.to_owned(),
@@ -1277,12 +1417,13 @@ fn freshest_timestamp(items: &[SocialItem]) -> Option<String> {
 pub fn normalize_bluesky_actor(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Ok(url) = Url::parse(trimmed) {
-        let segments: Vec<&str> = url
-            .path_segments()
-            .map(|s| s.filter(|p| !p.is_empty()).collect())
-            .unwrap_or_default();
-        if segments.len() >= 2 && segments[0] == "profile" {
-            return segments[1].trim_start_matches('@').to_owned();
+        if let Some(mut segs) = url.path_segments() {
+            let mut non_empty = segs.by_ref().filter(|p| !p.is_empty());
+            if non_empty.next() == Some("profile") {
+                if let Some(actor) = non_empty.next() {
+                    return actor.trim_start_matches('@').to_owned();
+                }
+            }
         }
     }
     trimmed.trim_start_matches('@').to_owned()
@@ -1294,14 +1435,16 @@ pub fn normalize_bluesky_post_uri(target: &str) -> Result<String, String> {
         return Ok(trimmed.to_owned());
     }
     if let Ok(url) = Url::parse(trimmed) {
-        let segments: Vec<&str> = url
-            .path_segments()
-            .map(|s| s.filter(|p| !p.is_empty()).collect())
-            .unwrap_or_default();
-        if segments.len() >= 4 && segments[0] == "profile" && segments[2] == "post" {
-            let actor = segments[1].trim_start_matches('@');
-            let rkey = segments[3];
-            return Ok(format!("at://{actor}/app.bsky.feed.post/{rkey}"));
+        if let Some(mut segs) = url.path_segments() {
+            let mut non_empty = segs.by_ref().filter(|p| !p.is_empty());
+            if non_empty.next() == Some("profile") {
+                if let (Some(actor), Some("post"), Some(rkey)) =
+                    (non_empty.next(), non_empty.next(), non_empty.next())
+                {
+                    let actor = actor.trim_start_matches('@');
+                    return Ok(format!("at://{actor}/app.bsky.feed.post/{rkey}"));
+                }
+            }
         }
     }
     Err(typed_error(
@@ -1314,15 +1457,750 @@ pub fn normalize_bluesky_post_uri(target: &str) -> Result<String, String> {
 fn bsky_uri_to_web_url(uri: &str, handle: Option<&str>) -> String {
     // at://<repo>/app.bsky.feed.post/<rkey>
     if let Some(rest) = uri.strip_prefix("at://") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() >= 3 && parts[1] == "app.bsky.feed.post" {
-            let actor = handle.filter(|h| !h.is_empty()).unwrap_or(parts[0]);
-            return format!("https://bsky.app/profile/{actor}/post/{}", parts[2]);
+        let mut parts = rest.split('/');
+        if let (Some(repo), Some("app.bsky.feed.post"), Some(rkey)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            let actor = handle.filter(|h| !h.is_empty()).unwrap_or(repo);
+            return format!("https://bsky.app/profile/{actor}/post/{rkey}");
         }
     }
     uri.to_owned()
 }
 
+// ---------------------------------------------------------------------------
+// Zero-DOM Streaming Fast Path for Bluesky Public AppView JSON
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct BskyAuthor<'a> {
+    handle: Option<std::borrow::Cow<'a, str>>,
+    display_name: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Default)]
+struct BskyRecordBody<'a> {
+    text: Option<std::borrow::Cow<'a, str>>,
+    created_at: Option<std::borrow::Cow<'a, str>>,
+    reply_parent_uri: Option<std::borrow::Cow<'a, str>>,
+    facet_tags: Vec<std::borrow::Cow<'a, str>>,
+    facet_uris: Vec<std::borrow::Cow<'a, str>>,
+}
+
+struct BskyEmbedImage<'a> {
+    fullsize: Option<std::borrow::Cow<'a, str>>,
+    thumb: Option<std::borrow::Cow<'a, str>>,
+    alt: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Default)]
+struct BskyEmbedExternal<'a> {
+    uri: Option<std::borrow::Cow<'a, str>>,
+    title: Option<std::borrow::Cow<'a, str>>,
+    description: Option<std::borrow::Cow<'a, str>>,
+    thumb: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Default)]
+struct BskyEmbeddedRecord<'a> {
+    uri: Option<std::borrow::Cow<'a, str>>,
+    indexed_at: Option<std::borrow::Cow<'a, str>>,
+    author: Option<BskyAuthor<'a>>,
+    value: Option<BskyRecordBody<'a>>,
+    record: Option<Box<BskyEmbeddedRecord<'a>>>,
+    text: Option<std::borrow::Cow<'a, str>>,
+    created_at: Option<std::borrow::Cow<'a, str>>,
+    like_count: Option<u64>,
+    repost_count: Option<u64>,
+    reply_count: Option<u64>,
+    quote_count: Option<u64>,
+}
+
+#[derive(Default)]
+struct BskyEmbedView<'a> {
+    images: Vec<BskyEmbedImage<'a>>,
+    playlist: Option<std::borrow::Cow<'a, str>>,
+    thumbnail: Option<std::borrow::Cow<'a, str>>,
+    alt: Option<std::borrow::Cow<'a, str>>,
+    external: Option<BskyEmbedExternal<'a>>,
+    record: Option<Box<BskyEmbeddedRecord<'a>>>,
+    media: Option<Box<BskyEmbedView<'a>>>,
+}
+
+#[derive(Default)]
+struct BskyThreadNode<'a> {
+    kind: Option<std::borrow::Cow<'a, str>>,
+    parent: Option<Box<BskyThreadNode<'a>>>,
+    post: Option<SocialItem>,
+    replies: Vec<BskyThreadNode<'a>>,
+}
+
+fn scan_bsky_author<'a>(
+    sc: &mut crate::sources_common::JsonScanner<'a>,
+) -> Result<BskyAuthor<'a>, &'static str> {
+    let mut out = BskyAuthor::default();
+    sc.read_object(|k, sc| {
+        match k {
+            "handle" => out.handle = sc.next_opt_string()?,
+            "displayName" => out.display_name = sc.next_opt_string()?,
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn scan_bsky_record_body<'a>(
+    sc: &mut crate::sources_common::JsonScanner<'a>,
+) -> Result<BskyRecordBody<'a>, &'static str> {
+    let mut out = BskyRecordBody::default();
+    sc.read_object(|k, sc| {
+        match k {
+            "text" => out.text = sc.next_opt_string()?,
+            "createdAt" => out.created_at = sc.next_opt_string()?,
+            "reply" => {
+                if sc.peek() == Some(b'{') {
+                    sc.read_object(|rk, sc| {
+                        if rk == "parent" && sc.peek() == Some(b'{') {
+                            sc.read_object(|pk, sc| {
+                                if pk == "uri" {
+                                    out.reply_parent_uri = sc.next_opt_string()?;
+                                } else {
+                                    sc.skip_value()?;
+                                }
+                                Ok(())
+                            })?;
+                        } else {
+                            sc.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "facets" => {
+                if sc.peek() == Some(b'[') {
+                    sc.read_array(|sc| {
+                        if sc.peek() == Some(b'{') {
+                            sc.read_object(|fk, sc| {
+                                if fk == "features" && sc.peek() == Some(b'[') {
+                                    sc.read_array(|sc| {
+                                        if sc.peek() == Some(b'{') {
+                                            sc.read_object(|feat_k, sc| {
+                                                match feat_k {
+                                                    "tag" => {
+                                                        if let Some(t) = sc.next_opt_string()? {
+                                                            out.facet_tags.push(t);
+                                                        }
+                                                    }
+                                                    "uri" => {
+                                                        if let Some(u) = sc.next_opt_string()? {
+                                                            out.facet_uris.push(u);
+                                                        }
+                                                    }
+                                                    _ => sc.skip_value()?,
+                                                }
+                                                Ok(())
+                                            })?;
+                                        } else {
+                                            sc.skip_value()?;
+                                        }
+                                        Ok(())
+                                    })?;
+                                } else {
+                                    sc.skip_value()?;
+                                }
+                                Ok(())
+                            })?;
+                        } else {
+                            sc.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn scan_bsky_embedded_record<'a>(
+    sc: &mut crate::sources_common::JsonScanner<'a>,
+) -> Result<BskyEmbeddedRecord<'a>, &'static str> {
+    let mut out = BskyEmbeddedRecord::default();
+    sc.read_object(|k, sc| {
+        match k {
+            "uri" => out.uri = sc.next_opt_string()?,
+            "indexedAt" => out.indexed_at = sc.next_opt_string()?,
+            "text" => out.text = sc.next_opt_string()?,
+            "createdAt" => out.created_at = sc.next_opt_string()?,
+            "author" => {
+                if sc.peek() == Some(b'{') {
+                    out.author = Some(scan_bsky_author(sc)?);
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "value" => {
+                if sc.peek() == Some(b'{') {
+                    out.value = Some(scan_bsky_record_body(sc)?);
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "record" => {
+                if sc.peek() == Some(b'{') {
+                    out.record = Some(Box::new(scan_bsky_embedded_record(sc)?));
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "likeCount" => out.like_count = sc.next_opt_u64()?,
+            "repostCount" => out.repost_count = sc.next_opt_u64()?,
+            "replyCount" => out.reply_count = sc.next_opt_u64()?,
+            "quoteCount" => out.quote_count = sc.next_opt_u64()?,
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn scan_bsky_embed<'a>(
+    sc: &mut crate::sources_common::JsonScanner<'a>,
+) -> Result<BskyEmbedView<'a>, &'static str> {
+    let mut out = BskyEmbedView::default();
+    sc.read_object(|k, sc| {
+        match k {
+            "images" => {
+                if sc.peek() == Some(b'[') {
+                    sc.read_array(|sc| {
+                        if sc.peek() == Some(b'{') {
+                            let mut img = BskyEmbedImage {
+                                fullsize: None,
+                                thumb: None,
+                                alt: None,
+                            };
+                            sc.read_object(|ik, sc| {
+                                match ik {
+                                    "fullsize" => img.fullsize = sc.next_opt_string()?,
+                                    "thumb" => img.thumb = sc.next_opt_string()?,
+                                    "alt" => img.alt = sc.next_opt_string()?,
+                                    _ => sc.skip_value()?,
+                                }
+                                Ok(())
+                            })?;
+                            out.images.push(img);
+                        } else {
+                            sc.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "playlist" => out.playlist = sc.next_opt_string()?,
+            "thumbnail" => out.thumbnail = sc.next_opt_string()?,
+            "alt" => out.alt = sc.next_opt_string()?,
+            "external" => {
+                if sc.peek() == Some(b'{') {
+                    let mut ext = BskyEmbedExternal::default();
+                    sc.read_object(|ek, sc| {
+                        match ek {
+                            "uri" => ext.uri = sc.next_opt_string()?,
+                            "title" => ext.title = sc.next_opt_string()?,
+                            "description" => ext.description = sc.next_opt_string()?,
+                            "thumb" => ext.thumb = sc.next_opt_string()?,
+                            _ => sc.skip_value()?,
+                        }
+                        Ok(())
+                    })?;
+                    out.external = Some(ext);
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "record" => {
+                if sc.peek() == Some(b'{') {
+                    out.record = Some(Box::new(scan_bsky_embedded_record(sc)?));
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "media" => {
+                if sc.peek() == Some(b'{') {
+                    out.media = Some(Box::new(scan_bsky_embed(sc)?));
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn convert_bsky_embedded_record_typed(rec: BskyEmbeddedRecord<'_>) -> Option<SocialItem> {
+    let target = if rec.value.is_none()
+        && rec
+            .record
+            .as_deref()
+            .is_some_and(|inner| inner.uri.is_some())
+    {
+        *rec.record?
+    } else {
+        rec
+    };
+    let target_uri = target.uri?;
+    let (text, created_at) = if let Some(val) = target.value {
+        (
+            val.text
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default(),
+            val.created_at
+                .or(target.indexed_at)
+                .map(std::borrow::Cow::into_owned),
+        )
+    } else {
+        let inner = target.record?;
+        (
+            inner
+                .text
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default(),
+            inner
+                .created_at
+                .or(target.indexed_at)
+                .map(std::borrow::Cow::into_owned),
+        )
+    };
+
+    let handle = target
+        .author
+        .as_ref()
+        .and_then(|a| a.handle.as_deref())
+        .map(str::to_owned);
+    let display_name = target
+        .author
+        .and_then(|a| a.display_name)
+        .filter(|s| !s.is_empty())
+        .map(std::borrow::Cow::into_owned);
+    let url = bsky_uri_to_web_url(&target_uri, handle.as_deref());
+    let mut metrics = BTreeMap::new();
+    if let Some(v) = target.like_count {
+        metrics.insert("likes".to_owned(), Value::Number(v.into()));
+    }
+    if let Some(v) = target.repost_count {
+        metrics.insert("reposts".to_owned(), Value::Number(v.into()));
+    }
+    if let Some(v) = target.reply_count {
+        metrics.insert("replies".to_owned(), Value::Number(v.into()));
+    }
+    if let Some(v) = target.quote_count {
+        metrics.insert("quotes".to_owned(), Value::Number(v.into()));
+    }
+    Some(SocialItem {
+        id: target_uri.into_owned(),
+        platform: "bluesky".to_owned(),
+        url,
+        author: display_name.or_else(|| handle.clone()),
+        author_handle: handle.map(|h| format!("@{h}")),
+        text,
+        created_at,
+        metrics,
+        ..Default::default()
+    })
+}
+
+fn extract_bsky_embed_typed(
+    embed: BskyEmbedView<'_>,
+    links: &mut Vec<String>,
+    media: &mut Vec<SocialMediaItem>,
+    card: &mut Option<SocialCard>,
+    quote: &mut Option<Box<SocialItem>>,
+) {
+    for img in embed.images {
+        if let Some(u) = img.fullsize.or(img.thumb).filter(|s| !s.is_empty()) {
+            let alt_text = img.alt.and_then(|a| {
+                let t = a.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            });
+            media.push(SocialMediaItem {
+                url: u.into_owned(),
+                kind: Some("image".to_owned()),
+                alt_text,
+            });
+        }
+    }
+    if let Some(playlist) = embed.playlist.or(embed.thumbnail).filter(|s| !s.is_empty()) {
+        let alt_text = embed.alt.and_then(|a| {
+            let t = a.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        });
+        media.push(SocialMediaItem {
+            url: playlist.into_owned(),
+            kind: Some("video".to_owned()),
+            alt_text,
+        });
+    }
+    if let Some(ext) = embed.external {
+        let uri = ext
+            .uri
+            .filter(|s| !s.is_empty())
+            .map(std::borrow::Cow::into_owned);
+        if let Some(ref u) = uri {
+            if !links.iter().any(|l| l == u) {
+                links.push(u.clone());
+            }
+        }
+        let title = ext.title.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        });
+        let description = ext.description.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        });
+        let image_url = ext
+            .thumb
+            .filter(|s| !s.is_empty())
+            .map(std::borrow::Cow::into_owned);
+        if card.is_none() && (title.is_some() || description.is_some() || uri.is_some()) {
+            *card = Some(SocialCard {
+                title,
+                description,
+                url: uri,
+                image_url,
+            });
+        }
+    }
+    if quote.is_none() {
+        if let Some(rec) = embed.record {
+            if let Some(q) = convert_bsky_embedded_record_typed(*rec) {
+                *quote = Some(Box::new(q));
+            }
+        }
+    }
+    if let Some(inner_media) = embed.media {
+        extract_bsky_embed_typed(*inner_media, links, media, card, quote);
+    }
+}
+
+fn scan_bsky_post_view<'a>(
+    sc: &mut crate::sources_common::JsonScanner<'a>,
+) -> Result<Option<SocialItem>, &'static str> {
+    let mut uri: Option<std::borrow::Cow<'a, str>> = None;
+    let mut indexed_at: Option<std::borrow::Cow<'a, str>> = None;
+    let mut author: Option<BskyAuthor<'a>> = None;
+    let mut record: Option<BskyRecordBody<'a>> = None;
+    let mut embed: Option<BskyEmbedView<'a>> = None;
+    let mut like_count: Option<u64> = None;
+    let mut repost_count: Option<u64> = None;
+    let mut reply_count: Option<u64> = None;
+    let mut quote_count: Option<u64> = None;
+
+    sc.read_object(|k, sc| {
+        match k {
+            "uri" => uri = sc.next_opt_string()?,
+            "indexedAt" => indexed_at = sc.next_opt_string()?,
+            "author" => {
+                if sc.peek() == Some(b'{') {
+                    author = Some(scan_bsky_author(sc)?);
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "record" => {
+                if sc.peek() == Some(b'{') {
+                    record = Some(scan_bsky_record_body(sc)?);
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "embed" => {
+                if sc.peek() == Some(b'{') {
+                    embed = Some(scan_bsky_embed(sc)?);
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "likeCount" => like_count = sc.next_opt_u64()?,
+            "repostCount" => repost_count = sc.next_opt_u64()?,
+            "replyCount" => reply_count = sc.next_opt_u64()?,
+            "quoteCount" => quote_count = sc.next_opt_u64()?,
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let uri_str = uri.as_deref().unwrap_or("");
+    let text = record
+        .text
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default();
+    let created_at = record
+        .created_at
+        .or(indexed_at)
+        .map(std::borrow::Cow::into_owned);
+    let in_reply_to = record.reply_parent_uri.map(std::borrow::Cow::into_owned);
+    let handle = author
+        .as_ref()
+        .and_then(|a| a.handle.as_deref())
+        .map(str::to_owned);
+    let display_name = author
+        .and_then(|a| a.display_name)
+        .filter(|s| !s.is_empty())
+        .map(std::borrow::Cow::into_owned);
+    let url = bsky_uri_to_web_url(uri_str, handle.as_deref());
+
+    let mut metrics = BTreeMap::new();
+    if let Some(v) = like_count {
+        metrics.insert("likes".to_owned(), Value::Number(v.into()));
+    }
+    if let Some(v) = repost_count {
+        metrics.insert("reposts".to_owned(), Value::Number(v.into()));
+    }
+    if let Some(v) = reply_count {
+        metrics.insert("replies".to_owned(), Value::Number(v.into()));
+    }
+    if let Some(v) = quote_count {
+        metrics.insert("quotes".to_owned(), Value::Number(v.into()));
+    }
+
+    let mut links = Vec::new();
+    let mut media = Vec::new();
+    let mut card = None;
+    let mut quote = None;
+    if let Some(emb) = embed {
+        extract_bsky_embed_typed(emb, &mut links, &mut media, &mut card, &mut quote);
+    }
+
+    let mut tags = Vec::new();
+    for tag in record.facet_tags {
+        if !tags.iter().any(|t| t == tag.as_ref()) {
+            tags.push(tag.into_owned());
+        }
+    }
+    for uri_link in record.facet_uris {
+        if !links.iter().any(|l| l == uri_link.as_ref()) {
+            links.push(uri_link.into_owned());
+        }
+    }
+
+    Ok(Some(SocialItem {
+        id: uri_str.to_owned(),
+        platform: "bluesky".to_owned(),
+        url,
+        author: display_name.or_else(|| handle.clone()),
+        author_handle: handle.map(|h| format!("@{h}")),
+        title: None,
+        text,
+        created_at,
+        tags,
+        metrics,
+        links,
+        media,
+        card,
+        quote,
+        in_reply_to,
+    }))
+}
+
+fn scan_bsky_thread_node<'a>(
+    sc: &mut crate::sources_common::JsonScanner<'a>,
+) -> Result<BskyThreadNode<'a>, &'static str> {
+    let mut node = BskyThreadNode::default();
+    sc.read_object(|k, sc| {
+        match k {
+            "$type" => node.kind = sc.next_opt_string()?,
+            "parent" => {
+                if sc.peek() == Some(b'{') {
+                    node.parent = Some(Box::new(scan_bsky_thread_node(sc)?));
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "post" => {
+                if sc.peek() == Some(b'{') {
+                    node.post = scan_bsky_post_view(sc)?;
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            "replies" => {
+                if sc.peek() == Some(b'[') {
+                    sc.read_array(|sc| {
+                        if sc.peek() == Some(b'{') {
+                            node.replies.push(scan_bsky_thread_node(sc)?);
+                        } else {
+                            sc.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(node)
+}
+
+fn flatten_bsky_thread_typed(
+    node: BskyThreadNode<'_>,
+    out: &mut Vec<SocialItem>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if let Some(parent) = node.parent {
+        flatten_bsky_thread_typed(*parent, out, seen);
+    }
+    if let Some(item) = node.post {
+        if item.id.is_empty() || seen.insert(item.id.clone()) {
+            out.push(item);
+        }
+    }
+    for reply in node.replies {
+        flatten_bsky_thread_typed(reply, out, seen);
+    }
+}
+
+pub fn parse_bluesky_feed_json(body: &str) -> Result<Vec<SocialItem>, String> {
+    let mut sc = crate::sources_common::JsonScanner::new(body);
+    let mut items = Vec::new();
+    sc.read_object(|k, sc| {
+        if k == "feed" && sc.peek() == Some(b'[') {
+            sc.read_array(|sc| {
+                if sc.peek() == Some(b'{') {
+                    sc.read_object(|ek, sc| {
+                        if ek == "post" && sc.peek() == Some(b'{') {
+                            if let Some(item) = scan_bsky_post_view(sc)? {
+                                items.push(item);
+                            }
+                        } else {
+                            sc.skip_value()?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    sc.skip_value()?;
+                }
+                Ok(())
+            })?;
+        } else {
+            sc.skip_value()?;
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        typed_error(
+            "parse_error",
+            format!("Invalid Bluesky JSON response: {e}"),
+            "Verify the Bluesky AppView endpoint",
+        )
+    })?;
+    Ok(items)
+}
+
+pub fn parse_bluesky_search_json(body: &str) -> Result<Vec<SocialItem>, String> {
+    let mut sc = crate::sources_common::JsonScanner::new(body);
+    let mut items = Vec::new();
+    sc.read_object(|k, sc| {
+        if k == "posts" && sc.peek() == Some(b'[') {
+            sc.read_array(|sc| {
+                if sc.peek() == Some(b'{') {
+                    if let Some(item) = scan_bsky_post_view(sc)? {
+                        items.push(item);
+                    }
+                } else {
+                    sc.skip_value()?;
+                }
+                Ok(())
+            })?;
+        } else {
+            sc.skip_value()?;
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        typed_error(
+            "parse_error",
+            format!("Invalid Bluesky JSON response: {e}"),
+            "Verify the Bluesky AppView endpoint",
+        )
+    })?;
+    Ok(items)
+}
+
+pub fn parse_bluesky_thread_json(body: &str) -> Result<Vec<SocialItem>, String> {
+    let mut sc = crate::sources_common::JsonScanner::new(body);
+    let mut thread: Option<BskyThreadNode<'_>> = None;
+    sc.read_object(|k, sc| {
+        if k == "thread" && sc.peek() == Some(b'{') {
+            thread = Some(scan_bsky_thread_node(sc)?);
+        } else {
+            sc.skip_value()?;
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        typed_error(
+            "parse_error",
+            format!("Invalid Bluesky JSON response: {e}"),
+            "Verify the Bluesky AppView endpoint",
+        )
+    })?;
+    let mut items = Vec::new();
+    if let Some(thread) = thread {
+        if let Some(kind) = thread.kind.as_deref() {
+            if kind.ends_with("#notFoundPost") {
+                return Err(typed_error(
+                    SourceErrorKind::NotFound.as_str(),
+                    "Bluesky post was not found (#notFoundPost)",
+                    "Verify the post URL or AT-URI exists and is public",
+                ));
+            }
+            if kind.ends_with("#blockedPost") {
+                return Err(typed_error(
+                    SourceErrorKind::Blocked.as_str(),
+                    "Bluesky post is blocked (#blockedPost)",
+                    "The target post or author is blocked from public access",
+                ));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        flatten_bsky_thread_typed(thread, &mut items, &mut seen);
+    }
+    Ok(items)
+}
+#[allow(dead_code)]
 fn parse_bluesky_embedded_record(rec: &Value) -> Option<SocialItem> {
     // Handle `app.bsky.embed.record#viewRecord` (nested inside `embed.record` or `embed.record.record`)
     let target = if rec.get("record").is_some_and(Value::is_object) && rec.get("value").is_none() {
@@ -1377,6 +2255,7 @@ fn parse_bluesky_embedded_record(rec: &Value) -> Option<SocialItem> {
     })
 }
 
+#[allow(dead_code)]
 fn extract_bluesky_embed(
     embed: &Value,
     links: &mut Vec<String>,
@@ -1482,6 +2361,7 @@ fn extract_bluesky_embed(
     }
 }
 
+#[allow(dead_code)]
 pub fn parse_bluesky_post_view(post: &Value) -> Option<SocialItem> {
     let uri = post.get("uri").and_then(Value::as_str).unwrap_or("");
     let record = post.get("record")?;
@@ -1572,6 +2452,7 @@ pub fn parse_bluesky_post_view(post: &Value) -> Option<SocialItem> {
     })
 }
 
+#[allow(dead_code)]
 fn flatten_bsky_thread(
     node: &Value,
     out: &mut Vec<SocialItem>,
@@ -1702,59 +2583,11 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
             }
         }
     }
-    let parsed: Value = serde_json::from_str(&body).map_err(|e| {
-        typed_error(
-            "parse_error",
-            format!("Invalid Bluesky JSON response: {e}"),
-            "Verify the Bluesky AppView endpoint",
-        )
-    })?;
-
-    let mut items = Vec::new();
-    match action {
-        BlueskyAction::Search { .. } => {
-            if let Some(posts) = parsed.get("posts").and_then(Value::as_array) {
-                for post in posts {
-                    if let Some(item) = parse_bluesky_post_view(post) {
-                        items.push(item);
-                    }
-                }
-            }
-        }
-        BlueskyAction::Profile { .. } => {
-            if let Some(feed) = parsed.get("feed").and_then(Value::as_array) {
-                for entry in feed {
-                    if let Some(post) = entry.get("post") {
-                        if let Some(item) = parse_bluesky_post_view(post) {
-                            items.push(item);
-                        }
-                    }
-                }
-            }
-        }
-        BlueskyAction::Thread { .. } => {
-            if let Some(thread) = parsed.get("thread") {
-                if let Some(kind) = thread.get("$type").and_then(Value::as_str) {
-                    if kind.ends_with("#notFoundPost") {
-                        return Err(typed_error(
-                            SourceErrorKind::NotFound.as_str(),
-                            "Bluesky post was not found (#notFoundPost)",
-                            "Verify the post URL or AT-URI exists and is public",
-                        ));
-                    }
-                    if kind.ends_with("#blockedPost") {
-                        return Err(typed_error(
-                            SourceErrorKind::Blocked.as_str(),
-                            "Bluesky post is blocked (#blockedPost)",
-                            "The target post or author is blocked from public access",
-                        ));
-                    }
-                }
-                let mut seen = std::collections::HashSet::new();
-                flatten_bsky_thread(thread, &mut items, &mut seen);
-            }
-        }
-    }
+    let mut items = match action {
+        BlueskyAction::Search { .. } => parse_bluesky_search_json(&body)?,
+        BlueskyAction::Profile { .. } => parse_bluesky_feed_json(&body)?,
+        BlueskyAction::Thread { .. } => parse_bluesky_thread_json(&body)?,
+    };
 
     ensure_non_empty(
         &items,
@@ -2841,6 +3674,13 @@ pub struct HatenaEntrySummary {
     pub items: Vec<SocialItem>,
 }
 
+struct HatenaBookmarkItem<'a> {
+    user: std::borrow::Cow<'a, str>,
+    comment: String,
+    timestamp: Option<std::borrow::Cow<'a, str>>,
+    tags: Vec<String>,
+}
+
 pub fn parse_hatena_jsonlite(
     body: &str,
     target_url: &str,
@@ -2858,89 +3698,102 @@ pub fn parse_hatena_jsonlite(
             items: Vec::new(),
         });
     }
-    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+
+    let mut sc = crate::sources_common::JsonScanner::new(trimmed);
+    let mut entry_title: Option<String> = None;
+    let mut entry_url_opt: Option<String> = None;
+    let mut url_opt: Option<String> = None;
+    let mut eid: Option<String> = None;
+    let mut bookmark_count: u64 = 0;
+    let mut total_comments: usize = 0;
+    let mut raw_items: Vec<HatenaBookmarkItem<'_>> = Vec::with_capacity(limit.min(64));
+
+    sc.read_object(|k, sc| {
+        match k {
+            "title" => entry_title = sc.next_opt_string()?.map(std::borrow::Cow::into_owned),
+            "entry_url" => {
+                entry_url_opt = sc.next_opt_string()?.map(std::borrow::Cow::into_owned);
+            }
+            "url" => url_opt = sc.next_opt_string()?.map(std::borrow::Cow::into_owned),
+            "eid" => eid = sc.next_opt_id_string()?.map(std::borrow::Cow::into_owned),
+            "count" => bookmark_count = sc.next_opt_u64()?.unwrap_or(0),
+            "bookmarks" => {
+                if sc.peek() == Some(b'[') {
+                    sc.read_array(|sc| {
+                        if sc.peek() != Some(b'{') {
+                            sc.skip_value()?;
+                            return Ok(());
+                        }
+                        let collect = raw_items.len() < limit;
+                        let mut comment: Option<std::borrow::Cow<'_, str>> = None;
+                        let mut user: Option<std::borrow::Cow<'_, str>> = None;
+                        let mut timestamp: Option<std::borrow::Cow<'_, str>> = None;
+                        let mut tags: Vec<String> = Vec::new();
+                        sc.read_object(|bk, sc| {
+                            match bk {
+                                "comment" => comment = sc.next_opt_string()?,
+                                "user" if collect => user = sc.next_opt_string()?,
+                                "timestamp" if collect => timestamp = sc.next_opt_string()?,
+                                "tags" if collect => {
+                                    if sc.peek() == Some(b'[') {
+                                        sc.read_array(|sc| {
+                                            if let Some(t) = sc.next_opt_string()? {
+                                                tags.push(t.into_owned());
+                                            }
+                                            Ok(())
+                                        })?;
+                                    } else {
+                                        sc.skip_value()?;
+                                    }
+                                }
+                                _ => sc.skip_value()?,
+                            }
+                            Ok(())
+                        })?;
+                        let comment_trimmed = comment.as_deref().unwrap_or("").trim();
+                        if !comment_trimmed.is_empty() {
+                            total_comments += 1;
+                        } else if comments_only {
+                            return Ok(());
+                        }
+                        if collect {
+                            raw_items.push(HatenaBookmarkItem {
+                                user: user.unwrap_or(std::borrow::Cow::Borrowed("anonymous")),
+                                comment: comment_trimmed.to_owned(),
+                                timestamp,
+                                tags,
+                            });
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })
+    .map_err(|e| {
         typed_error(
             "parse_error",
             format!("Invalid Hatena Bookmark JSONLite response: {e}"),
             "Verify the Hatena endpoint or --base-url",
         )
     })?;
-    if val.is_null() {
-        return Ok(HatenaEntrySummary {
-            entry_title: None,
-            entry_url: target_url.to_owned(),
-            eid: None,
-            bookmark_count: 0,
-            comment_count: 0,
-            items: Vec::new(),
-        });
-    }
 
-    let entry_title = val.get("title").and_then(Value::as_str).map(str::to_owned);
-    let entry_url = val
-        .get("entry_url")
-        .and_then(Value::as_str)
-        .or_else(|| val.get("url").and_then(Value::as_str))
-        .unwrap_or(target_url)
-        .to_owned();
-    let eid = val.get("eid").and_then(|v| {
-        v.as_str()
-            .map(str::to_owned)
-            .or_else(|| v.as_u64().map(|n| n.to_string()))
-    });
-    let bookmark_count = val.get("count").and_then(Value::as_u64).unwrap_or(0);
-
-    let bookmarks = val
-        .get("bookmarks")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
-    let mut total_comments = 0usize;
-    let mut items = Vec::with_capacity(limit.min(bookmarks.len()));
+    let entry_url = entry_url_opt
+        .or(url_opt)
+        .unwrap_or_else(|| target_url.to_owned());
     let eid_prefix = eid.as_deref().unwrap_or("entry");
-    for bm in bookmarks {
-        let comment_str = bm
-            .get("comment")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if !comment_str.is_empty() {
-            total_comments += 1;
-        } else if comments_only {
-            continue;
-        }
-        if items.len() >= limit {
-            continue;
-        }
-        let user_str = bm
-            .get("user")
-            .and_then(Value::as_str)
-            .unwrap_or("anonymous");
-        let timestamp = bm
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let tags: Vec<String> = bm
-            .get("tags")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                let mut out = Vec::with_capacity(arr.len());
-                for t in arr {
-                    if let Some(s) = t.as_str() {
-                        out.push(s.to_owned());
-                    }
-                }
-                out
-            })
-            .unwrap_or_default();
-
+    let mut items = Vec::with_capacity(raw_items.len());
+    for bm in raw_items {
+        let user_str = bm.user.as_ref();
         let item_url = if let Some(ref e) = eid {
             format!("https://b.hatena.ne.jp/entry/{e}/comment/{user_str}")
         } else {
             entry_url.clone()
         };
-
         items.push(SocialItem {
             id: format!("{eid_prefix}:{user_str}"),
             platform: "hatena".to_owned(),
@@ -2948,14 +3801,15 @@ pub fn parse_hatena_jsonlite(
             author: Some(user_str.to_owned()),
             author_handle: Some(format!("id:{user_str}")),
             title: None,
-            text: comment_str.to_owned(),
-            created_at: timestamp,
-            tags,
+            text: bm.comment,
+            created_at: bm.timestamp.map(std::borrow::Cow::into_owned),
+            tags: bm.tags,
             metrics: BTreeMap::new(),
             links: Vec::new(),
             ..Default::default()
         });
     }
+
     Ok(HatenaEntrySummary {
         entry_title,
         entry_url,
@@ -3289,6 +4143,121 @@ fn parse_note_api_v3_json(val: &Value, fallback_url: &str) -> Option<SocialItem>
     })
 }
 
+/// Zero-DOM streaming parser for Zenn's public `/api/articles` JSON list endpoint.
+pub fn parse_zenn_articles_list_json(
+    body: &str,
+    base: &str,
+    limit: usize,
+) -> Result<Vec<SocialItem>, String> {
+    let mut sc = crate::sources_common::JsonScanner::new(body);
+    let base_trimmed = base.trim_end_matches('/');
+    let mut items = Vec::with_capacity(limit.min(64));
+
+    sc.read_object(|k, sc| {
+        if k == "articles" && sc.peek() == Some(b'[') {
+            sc.read_array(|sc| {
+                if items.len() >= limit || sc.peek() != Some(b'{') {
+                    sc.skip_value()?;
+                    return Ok(());
+                }
+                let mut id_num: Option<std::borrow::Cow<'_, str>> = None;
+                let mut slug: Option<std::borrow::Cow<'_, str>> = None;
+                let mut title: Option<std::borrow::Cow<'_, str>> = None;
+                let mut path: Option<std::borrow::Cow<'_, str>> = None;
+                let mut liked_count: Option<u64> = None;
+                let mut comments_count: Option<u64> = None;
+                let mut bookmarked_count: Option<u64> = None;
+                let mut published_at: Option<std::borrow::Cow<'_, str>> = None;
+                let mut username: Option<std::borrow::Cow<'_, str>> = None;
+                let mut author_name: Option<std::borrow::Cow<'_, str>> = None;
+
+                sc.read_object(|ak, sc| {
+                    match ak {
+                        "id" => id_num = sc.next_opt_id_string()?,
+                        "slug" => slug = sc.next_opt_string()?,
+                        "title" => title = sc.next_opt_string()?,
+                        "path" => path = sc.next_opt_string()?,
+                        "liked_count" => liked_count = sc.next_opt_u64()?,
+                        "comments_count" => comments_count = sc.next_opt_u64()?,
+                        "bookmarked_count" => bookmarked_count = sc.next_opt_u64()?,
+                        "published_at" => published_at = sc.next_opt_string()?,
+                        "user" => {
+                            if sc.peek() == Some(b'{') {
+                                sc.read_object(|uk, sc| {
+                                    match uk {
+                                        "username" => username = sc.next_opt_string()?,
+                                        "name" => author_name = sc.next_opt_string()?,
+                                        _ => sc.skip_value()?,
+                                    }
+                                    Ok(())
+                                })?;
+                            } else {
+                                sc.skip_value()?;
+                            }
+                        }
+                        _ => sc.skip_value()?,
+                    }
+                    Ok(())
+                })?;
+
+                let id = slug
+                    .or(id_num)
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_default();
+                let url = path
+                    .map(|p| {
+                        if p.starts_with("http://") || p.starts_with("https://") {
+                            p.into_owned()
+                        } else {
+                            format!("{base_trimmed}{p}")
+                        }
+                    })
+                    .unwrap_or_else(|| format!("{base_trimmed}/articles/{id}"));
+                let username_str = username
+                    .filter(|s| !s.is_empty())
+                    .map(std::borrow::Cow::into_owned);
+                let author_name_str = author_name
+                    .filter(|s| !s.is_empty())
+                    .map(std::borrow::Cow::into_owned);
+                let mut metrics = BTreeMap::new();
+                if let Some(v) = liked_count {
+                    metrics.insert("likes".to_owned(), Value::Number(v.into()));
+                }
+                if let Some(v) = comments_count {
+                    metrics.insert("replies".to_owned(), Value::Number(v.into()));
+                }
+                if let Some(v) = bookmarked_count {
+                    metrics.insert("bookmarks".to_owned(), Value::Number(v.into()));
+                }
+                items.push(SocialItem {
+                    id,
+                    platform: "zenn".to_owned(),
+                    url,
+                    author: author_name_str.or_else(|| username_str.clone()),
+                    author_handle: username_str.map(|u| format!("@{u}")),
+                    title: title.map(std::borrow::Cow::into_owned),
+                    text: String::new(),
+                    created_at: published_at.map(std::borrow::Cow::into_owned),
+                    metrics,
+                    ..Default::default()
+                });
+                Ok(())
+            })?;
+        } else {
+            sc.skip_value()?;
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        typed_error(
+            "parse_error",
+            format!("Invalid Zenn articles JSON: {e}"),
+            "Verify the Zenn endpoint",
+        )
+    })?;
+    Ok(items)
+}
+
 async fn run_zenn(
     cfg: &SocialConfig,
     target: Option<&str>,
@@ -3385,16 +4354,72 @@ async fn run_zenn(
         format!("{base}/feed")
     };
 
-    let (final_url, xml) = fetch_checked(
+    let rss_result = fetch_checked(
         &client,
         &feed_url,
         "application/rss+xml, application/xml, text/xml",
         cfg.max_body_bytes,
     )
-    .await?;
+    .await;
 
-    validate_rss_or_atom_xml(&xml, "Zenn")?;
-    let mut items = parse_rss_or_atom_feed(&xml, "zenn", limit);
+    let (final_url, channel, mut items) = match rss_result {
+        Ok((url, xml)) if validate_rss_or_atom_xml(&xml, "Zenn").is_ok() => {
+            let parsed = parse_rss_or_atom_feed(&xml, "zenn", limit);
+            if !parsed.is_empty() || cfg.allow_empty {
+                (url, "zenn_rss", parsed)
+            } else if let Some((api_url, api_items)) = try_zenn_articles_api_fallback(
+                &client,
+                &base,
+                topic,
+                user,
+                target,
+                limit,
+                cfg.max_body_bytes,
+            )
+            .await
+            {
+                (api_url, "zenn_api", api_items)
+            } else {
+                (url, "zenn_rss", parsed)
+            }
+        }
+        Err(rss_err) => {
+            if let Some((api_url, api_items)) = try_zenn_articles_api_fallback(
+                &client,
+                &base,
+                topic,
+                user,
+                target,
+                limit,
+                cfg.max_body_bytes,
+            )
+            .await
+            {
+                (api_url, "zenn_api", api_items)
+            } else {
+                return Err(rss_err);
+            }
+        }
+        Ok((_, xml)) => {
+            if let Some((api_url, api_items)) = try_zenn_articles_api_fallback(
+                &client,
+                &base,
+                topic,
+                user,
+                target,
+                limit,
+                cfg.max_body_bytes,
+            )
+            .await
+            {
+                (api_url, "zenn_api", api_items)
+            } else {
+                validate_rss_or_atom_xml(&xml, "Zenn")?;
+                unreachable!()
+            }
+        }
+    };
+
     ensure_non_empty(
         &items,
         cfg.allow_empty,
@@ -3406,7 +4431,7 @@ async fn run_zenn(
     Ok(build_payload(
         "social.zenn",
         "zenn",
-        "zenn_rss",
+        channel,
         &final_url,
         started.elapsed().as_millis() as u64,
         freshness,
@@ -3415,6 +4440,46 @@ async fn run_zenn(
         json!({ "topic": topic, "user": user, "target": target }),
         &items,
     ))
+}
+
+async fn try_zenn_articles_api_fallback(
+    client: &HttpClient,
+    base: &str,
+    topic: Option<&str>,
+    user: Option<&str>,
+    target: Option<&str>,
+    limit: usize,
+    max_body_bytes: usize,
+) -> Option<(String, Vec<SocialItem>)> {
+    let mut api_url = Url::parse(&format!("{}/api/articles", base.trim_end_matches('/'))).ok()?;
+    {
+        let mut pairs = api_url.query_pairs_mut();
+        pairs.append_pair("count", &limit.clamp(1, 50).to_string());
+        pairs.append_pair("order", "latest");
+        if let Some(t) = topic {
+            pairs.append_pair("topicname", t.trim().trim_start_matches('#'));
+        } else if let Some(u) = user {
+            pairs.append_pair("username", u.trim().trim_start_matches('@'));
+        } else if let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(slug) = raw.strip_prefix("topic:") {
+                pairs.append_pair("topicname", slug.trim());
+            } else if let Some(handle) = raw.strip_prefix('@') {
+                pairs.append_pair("username", handle.trim());
+            } else if !raw.starts_with("http://") && !raw.starts_with("https://") {
+                pairs.append_pair("topicname", raw);
+            }
+        }
+    }
+    let (final_url, body) =
+        fetch_checked(client, api_url.as_str(), "application/json", max_body_bytes)
+            .await
+            .ok()?;
+    let items = parse_zenn_articles_list_json(&body, base, limit).ok()?;
+    if items.is_empty() {
+        None
+    } else {
+        Some((final_url, items))
+    }
 }
 
 async fn run_note(
@@ -3541,6 +4606,135 @@ async fn run_note(
         json!({ "target": target, "hashtag": hashtag }),
         &items,
     ))
+}
+
+/// Zero-DOM streaming parser for Qiita `/api/v2/items` JSON responses.
+pub fn parse_qiita_items_json(body: &str, limit: usize) -> Result<Vec<SocialItem>, String> {
+    let mut sc = crate::sources_common::JsonScanner::new(body);
+    let mut items = Vec::with_capacity(limit.min(64));
+
+    sc.read_array(|sc| {
+        if items.len() >= limit || sc.peek() != Some(b'{') {
+            sc.skip_value()?;
+            return Ok(());
+        }
+        let mut id: Option<std::borrow::Cow<'_, str>> = None;
+        let mut url_str: Option<std::borrow::Cow<'_, str>> = None;
+        let mut title: Option<std::borrow::Cow<'_, str>> = None;
+        let mut body_text: Option<std::borrow::Cow<'_, str>> = None;
+        let mut created_at: Option<std::borrow::Cow<'_, str>> = None;
+        let mut user_id: Option<std::borrow::Cow<'_, str>> = None;
+        let mut user_name: Option<std::borrow::Cow<'_, str>> = None;
+        let mut tags: Vec<String> = Vec::new();
+        let mut likes_count: Option<u64> = None;
+        let mut stocks_count: Option<u64> = None;
+        let mut comments_count: Option<u64> = None;
+
+        sc.read_object(|k, sc| {
+            match k {
+                "id" => id = sc.next_opt_string()?,
+                "url" => url_str = sc.next_opt_string()?,
+                "title" => title = sc.next_opt_string()?,
+                "body" => body_text = sc.next_opt_string()?,
+                "created_at" => created_at = sc.next_opt_string()?,
+                "user" => {
+                    if sc.peek() == Some(b'{') {
+                        sc.read_object(|uk, sc| {
+                            match uk {
+                                "id" => user_id = sc.next_opt_string()?,
+                                "name" => user_name = sc.next_opt_string()?,
+                                _ => sc.skip_value()?,
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        sc.skip_value()?;
+                    }
+                }
+                "tags" => {
+                    if sc.peek() == Some(b'[') {
+                        sc.read_array(|sc| {
+                            if sc.peek() == Some(b'{') {
+                                sc.read_object(|tk, sc| {
+                                    if tk == "name" {
+                                        if let Some(n) = sc.next_opt_string()? {
+                                            tags.push(n.into_owned());
+                                        }
+                                    } else {
+                                        sc.skip_value()?;
+                                    }
+                                    Ok(())
+                                })?;
+                            } else {
+                                sc.skip_value()?;
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        sc.skip_value()?;
+                    }
+                }
+                "likes_count" => likes_count = sc.next_opt_u64()?,
+                "stocks_count" => stocks_count = sc.next_opt_u64()?,
+                "comments_count" => comments_count = sc.next_opt_u64()?,
+                _ => sc.skip_value()?,
+            }
+            Ok(())
+        })?;
+
+        let text = match body_text {
+            Some(b) => {
+                if b.len() <= 1500 {
+                    b.into_owned()
+                } else {
+                    match b.char_indices().nth(1500) {
+                        Some((byte_idx, _)) => b[..byte_idx].to_owned(),
+                        None => b.into_owned(),
+                    }
+                }
+            }
+            None => String::new(),
+        };
+        let user_id_owned = user_id.map(std::borrow::Cow::into_owned);
+        let user_name_owned = user_name
+            .filter(|s| !s.is_empty())
+            .map(std::borrow::Cow::into_owned);
+        let mut metrics = BTreeMap::new();
+        if let Some(v) = likes_count {
+            metrics.insert("likes".to_owned(), Value::Number(v.into()));
+        }
+        if let Some(v) = stocks_count {
+            metrics.insert("stocks".to_owned(), Value::Number(v.into()));
+        }
+        if let Some(v) = comments_count {
+            metrics.insert("replies".to_owned(), Value::Number(v.into()));
+        }
+        items.push(SocialItem {
+            id: id.map(std::borrow::Cow::into_owned).unwrap_or_default(),
+            platform: "qiita".to_owned(),
+            url: url_str
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default(),
+            author: user_name_owned.or_else(|| user_id_owned.clone()),
+            author_handle: user_id_owned.map(|u| format!("@{u}")),
+            title: title.map(std::borrow::Cow::into_owned),
+            text,
+            created_at: created_at.map(std::borrow::Cow::into_owned),
+            tags,
+            metrics,
+            links: Vec::new(),
+            ..Default::default()
+        });
+        Ok(())
+    })
+    .map_err(|e| {
+        typed_error(
+            "parse_error",
+            format!("Invalid Qiita API JSON: {e}"),
+            "Check Qiita endpoint",
+        )
+    })?;
+    Ok(items)
 }
 
 async fn run_qiita(
@@ -3735,86 +4929,7 @@ async fn run_qiita(
         cfg.max_body_bytes,
     )
     .await?;
-    let arr: Vec<Value> = serde_json::from_str(&body).map_err(|e| {
-        typed_error(
-            "parse_error",
-            format!("Invalid Qiita API JSON: {e}"),
-            "Check Qiita endpoint",
-        )
-    })?;
-    let mut items = Vec::new();
-    for entry in arr.into_iter().take(limit) {
-        let id = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let url_str = entry
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let title = entry
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let text = entry
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .take(1500)
-            .collect();
-        let created_at = entry
-            .get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let user_id = entry
-            .get("user")
-            .and_then(|u| u.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let user_name = entry
-            .get("user")
-            .and_then(|u| u.get("name"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let tags: Vec<String> = entry
-            .get("tags")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|t| t.get("name").and_then(Value::as_str))
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut metrics = BTreeMap::new();
-        for (src, dst) in [
-            ("likes_count", "likes"),
-            ("stocks_count", "stocks"),
-            ("comments_count", "replies"),
-        ] {
-            if let Some(v) = entry.get(src).and_then(Value::as_u64) {
-                metrics.insert(dst.to_owned(), json!(v));
-            }
-        }
-        items.push(SocialItem {
-            id,
-            platform: "qiita".to_owned(),
-            url: url_str,
-            author: user_name.or_else(|| user_id.clone()),
-            author_handle: user_id.map(|u| format!("@{u}")),
-            title,
-            text,
-            created_at,
-            tags,
-            metrics,
-            links: Vec::new(),
-            ..Default::default()
-        });
-    }
+    let mut items = parse_qiita_items_json(&body, limit)?;
     ensure_non_empty(
         &items,
         cfg.allow_empty,
@@ -4875,6 +5990,211 @@ mod tests {
         assert_eq!(
             threads_res["items"][0]["media"][0]["url"],
             "https://cdn.threads.test/pic.jpg"
+        );
+    }
+
+    #[test]
+    #[ignore = "Run with --release -- --ignored --nocapture for L5-09 Before/After benchmarks"]
+    fn bench_l5_09_social_jp_tech_news() {
+        use std::hint::black_box;
+
+        // 1. Hatena JSONLite with 500 bookmarks (typical hot tech article), limit=30
+        let bookmarks: Vec<Value> = (0..500)
+            .map(|i| {
+                json!({
+                    "user": format!("hatena_user_{i}"),
+                    "comment": if i % 3 == 0 {
+                        format!("Rust benchmark note #{i} — impressive zero-alloc speed!")
+                    } else {
+                        String::new()
+                    },
+                    "tags": if i % 2 == 0 { json!(["rust", "tech", "perf"]) } else { json!([]) },
+                    "timestamp": format!("2026/12/11 10:{:02}", i % 60)
+                })
+            })
+            .collect();
+        let hatena_body = json!({
+            "title": "Rust 2026 High-Performance Parsing",
+            "url": "https://zenn.dev/example/articles/rust-perf",
+            "entry_url": "https://b.hatena.ne.jp/entry/s/zenn.dev/example/articles/rust-perf",
+            "eid": "4567890123",
+            "count": 500,
+            "bookmarks": bookmarks
+        })
+        .to_string();
+
+        // 2. Zenn 50-item RSS feed
+        let mut zenn_rss = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>"#,
+        );
+        for i in 0..50 {
+            zenn_rss.push_str(&format!(
+                r#"<item><title><![CDATA[Zenn Rust Performance Guide #{i}]]></title><link>https://zenn.dev/dev_{i}/articles/rust-perf-{i}</link><guid>https://zenn.dev/dev_{i}/articles/rust-perf-{i}</guid><dc:creator>dev_{i}</dc:creator><pubDate>Fri, 11 Dec 2026 07:{:02}:00 GMT</pubDate><description>&lt;p&gt;Clean &lt;b&gt;single-pass&lt;/b&gt; extraction &amp;amp; benchmarks for article #{i}.&lt;/p&gt;&lt;p&gt;Second line with &lt;code&gt;Cow&amp;lt;str&amp;gt;&lt;/code&gt;.&lt;/p&gt;</description></item>"#,
+                i % 60
+            ));
+        }
+        zenn_rss.push_str("</channel></rss>");
+
+        // 3. Bluesky 50-post feed JSON
+        let bsky_posts: Vec<Value> = (0..50)
+            .map(|i| {
+                json!({
+                    "post": {
+                        "uri": format!("at://did:plc:user{i}/app.bsky.feed.post/3k{i:04}"),
+                        "author": { "handle": format!("dev{i}.bsky.social"), "displayName": format!("Dev {i}") },
+                        "record": {
+                            "text": format!("Bluesky ATProto post #{i} about Rust &amp; perf #rustlang"),
+                            "createdAt": format!("2026-12-11T08:{:02}:00Z", i % 60),
+                            "facets": [{ "features": [{ "tag": "rustlang" }] }]
+                        },
+                        "likeCount": 10 + i,
+                        "repostCount": i % 7,
+                        "replyCount": i % 3
+                    }
+                })
+            })
+            .collect();
+        let bsky_feed_json = json!({ "feed": bsky_posts }).to_string();
+
+        // 4. Qiita 50-item API v2 JSON
+        let qiita_items: Vec<Value> = (0..50)
+            .map(|i| {
+                json!({
+                    "id": format!("qiita_item_{i:04}"),
+                    "title": format!("Qiita Rust Optimization #{i}"),
+                    "url": format!("https://qiita.com/dev_{i}/items/qiita_item_{i:04}"),
+                    "body": format!("## Summary\nFast JSON & RSS extraction for item #{i}."),
+                    "created_at": format!("2026-12-11T09:{:02}:00+09:00", i % 60),
+                    "likes_count": 20 + i,
+                    "stocks_count": 10 + i,
+                    "comments_count": i % 4,
+                    "user": { "id": format!("dev_{i}"), "name": format!("Dev {i}") },
+                    "tags": [{ "name": "Rust" }, { "name": "Performance" }]
+                })
+            })
+            .collect();
+        let qiita_json = Value::Array(qiita_items).to_string();
+
+        let iters = 1_000;
+        let t_hatena = Instant::now();
+        for _ in 0..iters {
+            let s = parse_hatena_jsonlite(
+                black_box(&hatena_body),
+                "https://zenn.dev/example/articles/rust-perf",
+                30,
+                true,
+            )
+            .unwrap();
+            black_box(s.items.len());
+        }
+        let hatena_us = t_hatena.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+        let t_zenn = Instant::now();
+        for _ in 0..iters {
+            let items = parse_rss_or_atom_feed(black_box(&zenn_rss), "zenn", 50);
+            black_box(items.len());
+        }
+        let zenn_us = t_zenn.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+        let t_bsky = Instant::now();
+        for _ in 0..iters {
+            let items = parse_bluesky_feed_json(black_box(&bsky_feed_json)).unwrap();
+            black_box(items.len());
+        }
+        let bsky_us = t_bsky.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+        let t_qiita = Instant::now();
+        for _ in 0..iters {
+            let items = parse_qiita_items_json(black_box(&qiita_json), 50).unwrap();
+            black_box(items.len());
+        }
+        let qiita_us = t_qiita.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+        eprintln!(
+            "\n[BENCH L5-09 SOCIAL/JP_TECH_NEWS]\n  hatena_500_jsonlite_us = {:.2} us/op\n  zenn_50_rss_us         = {:.2} us/op\n  bluesky_50_feed_us     = {:.2} us/op\n  qiita_50_json_us       = {:.2} us/op\n",
+            hatena_us, zenn_us, bsky_us, qiita_us
+        );
+    }
+
+    #[test]
+    fn l5_09_bluesky_typed_fast_paths_and_uri_helpers() {
+        assert_eq!(
+            normalize_bluesky_actor("https://bsky.app/profile/@alice.bsky.social/post/3k2"),
+            "alice.bsky.social"
+        );
+        assert_eq!(
+            normalize_bluesky_post_uri("https://bsky.app/profile/alice.bsky.social/post/3k2")
+                .unwrap(),
+            "at://alice.bsky.social/app.bsky.feed.post/3k2"
+        );
+        assert_eq!(
+            bsky_uri_to_web_url(
+                "at://did:plc:abc/app.bsky.feed.post/3k2",
+                Some("alice.bsky.social")
+            ),
+            "https://bsky.app/profile/alice.bsky.social/post/3k2"
+        );
+
+        let thread_json = r#"{
+            "thread": {
+                "$type": "app.bsky.feed.defs#threadViewPost",
+                "post": {
+                    "uri": "at://did:plc:abc/app.bsky.feed.post/root",
+                    "author": {"handle": "alice.bsky.social", "displayName": "Alice"},
+                    "record": {"text": "Root post", "createdAt": "2025-03-01T00:00:00Z", "facets": [{"features": [{"tag": "rust"}]}]},
+                    "likeCount": 12
+                },
+                "replies": [{
+                    "post": {
+                        "uri": "at://did:plc:def/app.bsky.feed.post/r1",
+                        "author": {"handle": "bob.bsky.social"},
+                        "record": {"text": "Reply 1", "createdAt": "2025-03-01T00:01:00Z"}
+                    }
+                }]
+            }
+        }"#;
+        let items = parse_bluesky_thread_json(thread_json).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].tags, vec!["rust".to_owned()]);
+        assert_eq!(
+            items[0].metrics.get("likes").and_then(Value::as_u64),
+            Some(12)
+        );
+
+        let not_found = r#"{"thread":{"$type":"app.bsky.feed.defs#notFoundPost"}}"#;
+        assert!(parse_bluesky_thread_json(not_found).is_err());
+    }
+
+    #[test]
+    fn l5_09_jp_tech_news_typed_parsers_and_bot_wall_rejection() {
+        let zenn_api = r#"{"articles":[{"id":1,"slug":"rust-fast","title":"Rust Fast","path":"/alice/articles/rust-fast","liked_count":42,"comments_count":3,"published_at":"2025-03-01T00:00:00Z","user":{"username":"alice","name":"Alice"}}]}"#;
+        let zenn_items = parse_zenn_articles_list_json(zenn_api, "https://zenn.dev", 10).unwrap();
+        assert_eq!(zenn_items.len(), 1);
+        assert_eq!(
+            zenn_items[0].url,
+            "https://zenn.dev/alice/articles/rust-fast"
+        );
+        assert_eq!(
+            zenn_items[0].metrics.get("likes").and_then(Value::as_u64),
+            Some(42)
+        );
+
+        let qiita_json = r#"[{"id":"q1","title":"Qiita Rust","url":"https://qiita.com/u/items/q1","body":"Hello Qiita","created_at":"2025-03-01T00:00:00Z","user":{"id":"u","name":"User"},"tags":[{"name":"Rust"}],"likes_count":7,"stocks_count":3,"comments_count":1}]"#;
+        let qiita_items = parse_qiita_items_json(qiita_json, 10).unwrap();
+        assert_eq!(qiita_items.len(), 1);
+        assert_eq!(qiita_items[0].tags, vec!["Rust".to_owned()]);
+        assert_eq!(
+            qiita_items[0].metrics.get("stocks").and_then(Value::as_u64),
+            Some(3)
+        );
+
+        assert_eq!(
+            find_bot_wall_marker("Whoa there, pardner! Blocked by network security"),
+            Some("whoa there, pardner")
+        );
+        assert_eq!(
+            find_bot_wall_marker("<html><body>アクセスが集中しています</body></html>"),
+            Some("アクセスが集中")
         );
     }
 }

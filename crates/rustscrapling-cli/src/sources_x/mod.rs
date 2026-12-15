@@ -25,11 +25,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 
 use crate::policy;
+pub use crate::sources_common::sanitize_and_wrap_untrusted;
 use crate::sources_common::{
     env_non_empty, typed_error, typed_ladder_error as common_typed_ladder_error, validate_base_url,
-};
-pub use crate::sources_common::{
-    escape_untrusted_markers, sanitize_and_wrap_untrusted, strip_control_chars,
 };
 
 pub(crate) mod commands;

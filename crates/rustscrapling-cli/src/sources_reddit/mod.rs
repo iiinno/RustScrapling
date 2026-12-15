@@ -50,14 +50,15 @@ pub(super) const REDDIT_JSON_USER_AGENT: &str = concat!(
 );
 
 /// Per-leg sub-budgets enforced under the single overall ladder deadline (`cfg.timeout`).
-pub(super) const PRIMARY_LEG_BUDGET: Duration = Duration::from_millis(3_500);
-pub(super) const ARCTIC_SHIFT_LEG_BUDGET: Duration = Duration::from_millis(3_500);
-pub(super) const REDLIB_LEG_BUDGET: Duration = Duration::from_millis(3_000);
+/// Kept strictly under 2s so 429/blocked/stalled legs fail fast and never stall tail latency.
+pub(super) const PRIMARY_LEG_BUDGET: Duration = Duration::from_millis(1_800);
+pub(super) const ARCTIC_SHIFT_LEG_BUDGET: Duration = Duration::from_millis(1_800);
+pub(super) const REDLIB_LEG_BUDGET: Duration = Duration::from_millis(1_800);
 /// Hedged racing delay before launching the secondary Reddit leg in parallel when
 /// the primary leg has not yet responded.
-pub(super) const PRIMARY_HEDGE_DELAY: Duration = Duration::from_millis(250);
+pub(super) const PRIMARY_HEDGE_DELAY: Duration = Duration::from_millis(160);
 /// Hedged racing delay between top-ranked Redlib mirrors.
-pub(super) const REDLIB_HEDGE_DELAY: Duration = Duration::from_millis(180);
+pub(super) const REDLIB_HEDGE_DELAY: Duration = Duration::from_millis(120);
 
 /// Built-in default public Redlib instances.
 /// Source: https://github.com/redlib-org/redlib-instances (`instances.json`).
@@ -79,7 +80,7 @@ pub(super) const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const DEFAULT_MAX_REDIRECTS: usize = 3;
 pub(super) const DEFAULT_CACHE_TTL_SECS: u64 = 180;
 pub(super) const DEFAULT_PROBE_TTL_SECS: u64 = 300;
-pub(super) const DEFAULT_PROBE_TIMEOUT_MS: u64 = 3_000;
+pub(super) const DEFAULT_PROBE_TIMEOUT_MS: u64 = 1_500;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum RedditOutputFormat {

@@ -521,6 +521,76 @@ pub(super) async fn run_subreddit_with_breaker(
         return Ok(payload);
     }
 
+    // Step 2b: www.reddit.com/.../.json fallback (distinct from old.reddit.com when rss_base differs)
+    if cfg.rss_base != cfg.old_json_base {
+        let www_json_key = reddit_breaker_key("www_json", &cfg.rss_base);
+        if breaker.is_open(&www_json_key) {
+            attempts.push(ChannelAttempt::failed(
+                "reddit_www_json",
+                Some(cfg.rss_base.clone()),
+                &ChannelFailure::new(
+                    FailureKind::Skipped,
+                    None,
+                    "circuit breaker open (recent failure/rate-limit)",
+                ),
+                0,
+            ));
+        } else {
+            let www_json_url =
+                build_subreddit_json_url(&cfg.rss_base, subreddit, sort, time, limit);
+            let t0 = Instant::now();
+            match run_with_budget(
+                deadline,
+                Some(PRIMARY_LEG_BUDGET),
+                fetch_reddit_json_posts(&client, &www_json_url, cfg, limit),
+            )
+            .await
+            {
+                Ok((status, posts)) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    breaker.record_success(&www_json_key, ms);
+                    attempts.push(ChannelAttempt::ok(
+                        "reddit_www_json",
+                        Some(cfg.rss_base.clone()),
+                        Some(status),
+                        ms,
+                    ));
+                    let payload = build_listing_payload(
+                        "reddit subreddit",
+                        request_meta,
+                        "reddit_www_json",
+                        Some(cfg.rss_base.clone()),
+                        cfg.fetch_path_label(),
+                        started.elapsed().as_millis() as u64,
+                        false,
+                        &posts,
+                        &attempts,
+                    );
+                    if !cfg.no_cache && cfg.cache_ttl > 0 {
+                        write_feed_cache(&cfg.cache_dir, &cache_key, &payload);
+                    }
+                    return Ok(payload);
+                }
+                Err(failure) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if !matches!(failure.kind, FailureKind::Skipped) {
+                        breaker.record_failure(
+                            &www_json_key,
+                            &failure.detail,
+                            is_severe_reddit_failure(&failure.kind),
+                        );
+                    }
+                    attempts.push(ChannelAttempt::failed(
+                        "reddit_www_json",
+                        Some(cfg.rss_base.clone()),
+                        &failure,
+                        ms,
+                    ));
+                }
+            }
+        }
+    }
+
     // Step 3: Redlib public instance rotation (circuit-breaker + hedged top-2)
     if let Some(redlib_budget) = leg_budget(deadline, Some(REDLIB_LEG_BUDGET)) {
         let redlib_deadline = (tokio::time::Instant::now() + redlib_budget).min(deadline);
@@ -832,6 +902,76 @@ pub(super) async fn run_search_with_breaker(
             write_feed_cache(&cfg.cache_dir, &cache_key, &payload);
         }
         return Ok(payload);
+    }
+
+    // Step 2b: www.reddit.com/search.json fallback (distinct from old.reddit.com when rss_base differs)
+    if cfg.rss_base != cfg.old_json_base {
+        let www_json_key = reddit_breaker_key("www_json", &cfg.rss_base);
+        if breaker.is_open(&www_json_key) {
+            attempts.push(ChannelAttempt::failed(
+                "reddit_search_www_json",
+                Some(cfg.rss_base.clone()),
+                &ChannelFailure::new(
+                    FailureKind::Skipped,
+                    None,
+                    "circuit breaker open (recent failure/rate-limit)",
+                ),
+                0,
+            ));
+        } else {
+            let www_search_json_url =
+                build_reddit_search_json_url(&cfg.rss_base, query, subreddit, sort, time, limit);
+            let t0 = Instant::now();
+            match run_with_budget(
+                deadline,
+                Some(PRIMARY_LEG_BUDGET),
+                fetch_reddit_json_posts(&client, &www_search_json_url, cfg, limit),
+            )
+            .await
+            {
+                Ok((status, posts)) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    breaker.record_success(&www_json_key, ms);
+                    attempts.push(ChannelAttempt::ok(
+                        "reddit_search_www_json",
+                        Some(cfg.rss_base.clone()),
+                        Some(status),
+                        ms,
+                    ));
+                    let payload = build_listing_payload(
+                        "reddit search",
+                        request_meta,
+                        "reddit_search_www_json",
+                        Some(cfg.rss_base.clone()),
+                        cfg.fetch_path_label(),
+                        started.elapsed().as_millis() as u64,
+                        false,
+                        &posts,
+                        &attempts,
+                    );
+                    if !cfg.no_cache && cfg.cache_ttl > 0 {
+                        write_feed_cache(&cfg.cache_dir, &cache_key, &payload);
+                    }
+                    return Ok(payload);
+                }
+                Err(failure) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if !matches!(failure.kind, FailureKind::Skipped) {
+                        breaker.record_failure(
+                            &www_json_key,
+                            &failure.detail,
+                            is_severe_reddit_failure(&failure.kind),
+                        );
+                    }
+                    attempts.push(ChannelAttempt::failed(
+                        "reddit_search_www_json",
+                        Some(cfg.rss_base.clone()),
+                        &failure,
+                        ms,
+                    ));
+                }
+            }
+        }
     }
 
     // Step 3: Redlib search rotation (circuit-breaker + hedged top-2)
@@ -1151,6 +1291,76 @@ pub(super) async fn run_post_with_breaker(
             write_feed_cache(&cfg.cache_dir, &cache_key, &payload);
         }
         return Ok(payload);
+    }
+
+    // Step 2b: www.reddit.com/.../comments/<id>.json fallback
+    if cfg.rss_base != cfg.old_json_base {
+        let www_json_key = reddit_breaker_key("www_json", &cfg.rss_base);
+        if breaker.is_open(&www_json_key) {
+            attempts.push(ChannelAttempt::failed(
+                "reddit_comments_www_json",
+                Some(cfg.rss_base.clone()),
+                &ChannelFailure::new(
+                    FailureKind::Skipped,
+                    None,
+                    "circuit breaker open (recent failure/rate-limit)",
+                ),
+                0,
+            ));
+        } else {
+            let www_comments_json_url = build_comments_json_url(&cfg.rss_base, target, limit);
+            let t0 = Instant::now();
+            match run_with_budget(
+                deadline,
+                Some(PRIMARY_LEG_BUDGET),
+                fetch_reddit_comments_json(&client, &www_comments_json_url, target, cfg, limit),
+            )
+            .await
+            {
+                Ok((status, post, comments)) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    breaker.record_success(&www_json_key, ms);
+                    attempts.push(ChannelAttempt::ok(
+                        "reddit_comments_www_json",
+                        Some(cfg.rss_base.clone()),
+                        Some(status),
+                        ms,
+                    ));
+                    let payload = build_post_payload(
+                        target,
+                        "reddit_comments_www_json",
+                        Some(cfg.rss_base.clone()),
+                        cfg.fetch_path_label(),
+                        "tree",
+                        started.elapsed().as_millis() as u64,
+                        false,
+                        post.as_ref(),
+                        &comments,
+                        &attempts,
+                    );
+                    if !cfg.no_cache && cfg.cache_ttl > 0 {
+                        write_feed_cache(&cfg.cache_dir, &cache_key, &payload);
+                    }
+                    return Ok(payload);
+                }
+                Err(failure) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    if !matches!(failure.kind, FailureKind::Skipped) {
+                        breaker.record_failure(
+                            &www_json_key,
+                            &failure.detail,
+                            is_severe_reddit_failure(&failure.kind),
+                        );
+                    }
+                    attempts.push(ChannelAttempt::failed(
+                        "reddit_comments_www_json",
+                        Some(cfg.rss_base.clone()),
+                        &failure,
+                        ms,
+                    ));
+                }
+            }
+        }
     }
 
     // Step 3: Redlib post page (comment tree, circuit-breaker + hedged top-2)

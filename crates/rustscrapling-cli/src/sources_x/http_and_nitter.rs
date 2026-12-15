@@ -286,7 +286,7 @@ pub(super) fn build_http_client(
         retry_on_status: false,
         follow_redirects: false,
         timeout,
-        connect_timeout: timeout.min(Duration::from_secs(10)),
+        connect_timeout: timeout.min(Duration::from_secs(4)),
         read_timeout: timeout,
         max_body_bytes,
         direct,
