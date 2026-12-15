@@ -9343,6 +9343,20 @@
           "crate": "rustscrapling-browser",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-browser/src/ax_snapshot.rs",
+          "symbol": "is_empty"
+        },
+        {
+          "crate": "rustscrapling-browser",
+          "occurrence": 2,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-browser/src/ax_snapshot.rs",
+          "symbol": "is_empty"
+        },
+        {
+          "crate": "rustscrapling-browser",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-browser/src/options.rs",
           "symbol": "is_empty"
         },
@@ -9391,6 +9405,13 @@
         {
           "crate": "rustscrapling-http",
           "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-http/src/conformance.rs",
+          "symbol": "is_empty"
+        },
+        {
+          "crate": "rustscrapling-http",
+          "occurrence": 2,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/conformance.rs",
           "symbol": "is_empty"
@@ -11607,6 +11628,13 @@
       "rust_entrypoint": null,
       "same_name_candidates": [
         {
+          "crate": "rustscrapling-http",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-http/src/web_bot_auth.rs",
+          "symbol": "validate"
+        },
+        {
           "crate": "rustscrapling-mcp",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
@@ -11625,6 +11653,13 @@
       "rust_entrypoint": null,
       "same_name_candidates": [
         {
+          "crate": "rustscrapling-http",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-http/src/web_bot_auth.rs",
+          "symbol": "validate"
+        },
+        {
           "crate": "rustscrapling-mcp",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
@@ -11642,6 +11677,13 @@
       "line": 249,
       "rust_entrypoint": null,
       "same_name_candidates": [
+        {
+          "crate": "rustscrapling-http",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-http/src/web_bot_auth.rs",
+          "symbol": "validate"
+        },
         {
           "crate": "rustscrapling-mcp",
           "occurrence": 1,
