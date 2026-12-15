@@ -11,12 +11,14 @@ mod service;
 
 pub use persistence::learned_routes;
 pub use pool::{
-    PoolError, PoolKey, SlotFactory, SpawnFuture, WarmBrowserPool, WarmPoolConfig, WarmSlot,
+    parse_proc_statm_rss_bytes, sample_process_rss_bytes, sample_process_rss_mib, PoolError,
+    PoolKey, RssSampler, SlotFactory, SpawnFuture, WarmBrowserPool, WarmPoolConfig, WarmSlot,
     WarmSlotGuard,
 };
 pub use protocol::{
-    AuthMetadata, DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult, FetchTier,
-    LimitBreakInfo, NetworkRecord, Status, WarmPoolStatus,
+    decode_ipc_frame, encode_ipc_frame_into, AuthMetadata, DaemonError, DaemonRequest,
+    DaemonResponse, FetchRequest, FetchResult, FetchTier, LimitBreakInfo, NetworkRecord, Status,
+    WarmPoolStatus,
 };
 pub use service::{
     reclaim_stale_state, sweep_stale_profiles, DaemonClient, DaemonConfig, DaemonServer,

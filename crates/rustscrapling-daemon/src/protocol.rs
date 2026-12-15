@@ -140,6 +140,8 @@ pub struct WarmPoolStatus {
     #[serde(default)]
     pub evictions: u64,
     #[serde(default)]
+    pub memory_evictions: u64,
+    #[serde(default)]
     pub active_slots: u64,
     #[serde(default)]
     pub idle_slots: u64,
@@ -268,6 +270,35 @@ impl std::fmt::Display for DaemonError {
     }
 }
 impl std::error::Error for DaemonError {}
+
+/// Serialize `value` as a single newline-delimited JSON IPC frame into a
+/// reusable `buf`, enforcing `max_len` (excluding the trailing `\n`).
+pub fn encode_ipc_frame_into<T: Serialize>(
+    value: &T,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> Result<(), DaemonError> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, value).map_err(|e| DaemonError::new("io", e.to_string()))?;
+    if buf.len() > max_len {
+        return Err(DaemonError::new(
+            "size",
+            format!("IPC frame exceeds {}MiB", max_len / (1024 * 1024)),
+        ));
+    }
+    buf.push(b'\n');
+    Ok(())
+}
+
+/// Deserialize a single newline-delimited JSON IPC frame from `frame`
+/// (with or without a trailing `\n` / `\r\n`) without copying into an
+/// intermediate `String` or `Vec<u8>`.
+#[inline]
+pub fn decode_ipc_frame<'a, T: Deserialize<'a>>(frame: &'a [u8]) -> Result<T, DaemonError> {
+    let trimmed = frame.strip_suffix(b"\n").unwrap_or(frame);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    serde_json::from_slice(trimmed).map_err(|e| DaemonError::new("parse", e.to_string()))
+}
 
 #[cfg(test)]
 mod tests {
