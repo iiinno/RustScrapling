@@ -11,10 +11,12 @@ pub mod compat;
 pub mod corpus;
 pub mod dossier;
 pub mod dual_path;
+pub mod fit_markdown;
 mod markdownify;
 pub mod media;
 mod metadata;
 pub mod outline;
+pub mod page_type;
 pub mod pdf;
 pub mod provenance;
 mod rank;
@@ -48,11 +50,19 @@ pub use dossier::{
 pub use dual_path::{
     extract_dual_path_text, extract_feed_items, CapturedJson, DualPathResult, FeedItem,
 };
+pub use fit_markdown::{
+    fit_markdown, fit_markdown_detailed, pack_to_token_budget, FitMarkdownResult,
+};
 pub use metadata::Metadata;
 pub use outline::{
     estimate_tokens, extract_outline, filter_markdown_by_query, parse_markdown_sections,
     parse_query_terms, select_section, select_sections, slugify_heading, DocumentOutline,
     MarkdownSection, OutlineSection, QueryFilterResult, SectionSelectError, SectionSelection,
+};
+pub use page_type::{
+    classify_page_dom, classify_page_html, extract_product_json_ld,
+    render_product_summary_markdown, AdaptiveExtractedPage, ExtractionStrategy, PageClassification,
+    PageType, PageTypeFeatures, ProductStructuredSummary,
 };
 pub use pdf::{
     extract_pdf, extract_pdf_page, extract_tables_from_pdf, is_pdf, ExtractedPdf, PdfError,
@@ -115,9 +125,40 @@ pub fn extract(html: &str, options: ExtractOptions<'_>) -> Result<ExtractedPage,
     extract_dom(&dom, options)
 }
 
+/// Extract from raw HTML with WCXB 7-type classification and adaptive routing
+/// metadata included in the result.
+pub fn extract_adaptive(
+    html: &str,
+    options: ExtractOptions<'_>,
+) -> Result<AdaptiveExtractedPage, String> {
+    let dom = parse_html(html, &Html5Options::default())?;
+    extract_dom_adaptive(&dom, options)
+}
+
 /// Extract from a previously parsed DOM, without changing the arena.
 pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPage, String> {
-    let (mut excluded, scan) = sanitize::Exclusions::new_with_scan(dom);
+    extract_dom_adaptive(dom, options).map(|res| res.page)
+}
+
+/// Extract from a previously parsed DOM with WCXB 7-type adaptive routing
+/// (Forum comment preservation, Product JSON-LD spec merging, Service/Listing
+/// multi-section combination, and Union dual-strategy fallback).
+pub fn extract_dom_adaptive(
+    dom: &Dom,
+    options: ExtractOptions<'_>,
+) -> Result<AdaptiveExtractedPage, String> {
+    let (mut excluded, mut scan) = sanitize::Exclusions::new_with_scan(dom);
+    let classification = page_type::classify_page_dom_with_scan(dom, &scan);
+    let mut strategy = ExtractionStrategy::PrimaryDensity;
+
+    // Forum routing: preserve comment/reply/thread containers instead of stripping them.
+    if classification.page_type == PageType::Forum {
+        let (forum_excl, forum_scan) = sanitize::Exclusions::new_with_scan_opts(dom, false);
+        excluded = forum_excl;
+        scan = forum_scan;
+        strategy = ExtractionStrategy::ForumPreserveComments;
+    }
+
     let metadata = metadata::extract_metadata_with_scan(
         dom,
         &excluded,
@@ -131,6 +172,24 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
         selection.stats,
         selection.node_stats,
     );
+
+    // Service / Listing / Collection routing: combine multiple high-density sections
+    // or repeated card blocks instead of keeping only a single highest-scoring node.
+    if !stats.used_full_page_fallback {
+        if let Some(promoted) = page_type::promote_multi_section_root(
+            dom,
+            &scan,
+            &node_stats,
+            root,
+            classification.page_type,
+        ) {
+            root = promoted;
+            let promoted_chars = node_stats[promoted as usize].chars;
+            stats = build_stats(stats.page_chars.max(promoted_chars), promoted_chars, false);
+            strategy = ExtractionStrategy::MultiSectionCombined;
+        }
+    }
+
     let removed_chrome = excluded.filter_unmarked_chrome_with_scan(dom, root, &scan, &node_stats);
     stats.removed_chrome_blocks = removed_chrome.removed_blocks;
     stats.removed_chrome_reasons = removed_chrome.reasons;
@@ -159,6 +218,63 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
     let (headings, raw_paragraphs) = collect_headings_and_paragraphs(dom, &excluded, root, &text);
     let mut paragraphs =
         rank::rank_paragraphs_owned(raw_paragraphs, options.query.unwrap_or_default());
+
+    // Union dual-strategy fallback: when primary density-based extraction is
+    // unexpectedly thin, compare against block-based extraction and pick the
+    // higher information-density result.
+    if let Some((block_md, block_text, block_chars)) =
+        page_type::union_block_fallback(dom, &excluded, &scan, &node_stats, &text, base_ref)
+    {
+        markdown = block_md;
+        text = block_text;
+        let blocks: Vec<String> = text
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        paragraphs = rank::rank_paragraphs_owned(blocks, options.query.unwrap_or_default());
+        let page_chars = stats.page_chars.max(block_chars);
+        let retained = round4((block_chars as f64 / page_chars.max(1) as f64).clamp(0.0, 1.0));
+        stats.page_chars = page_chars;
+        stats.extracted_chars = block_chars;
+        stats.retained_ratio = retained;
+        stats.discarded_ratio = round4((1.0 - retained).clamp(0.0, 1.0));
+        strategy = ExtractionStrategy::UnionBlockFallback;
+    }
+
+    // Product routing: merge structured JSON-LD product specs/price/rating with DOM body.
+    if classification.page_type == PageType::Product && !scan.script_ids.is_empty() {
+        if let Some(prod_summary) = page_type::extract_product_json_ld(dom, &scan.script_ids) {
+            if let Some(prod_md) = page_type::render_product_summary_markdown(&prod_summary, &text)
+            {
+                if markdown.is_empty() {
+                    markdown = prod_md.clone();
+                } else {
+                    markdown.push_str("\n\n");
+                    markdown.push_str(&prod_md);
+                }
+                if text.is_empty() {
+                    text = prod_md.clone();
+                } else {
+                    text.push_str("\n\n");
+                    text.push_str(&prod_md);
+                }
+                let extra_chars = structured::non_whitespace_chars(&prod_md);
+                stats.extracted_chars = stats.extracted_chars.saturating_add(extra_chars);
+                stats.page_chars = stats.page_chars.max(stats.extracted_chars);
+                let mut combined_paras: Vec<String> =
+                    paragraphs.into_iter().map(|p| p.text).collect();
+                for line in prod_md.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    combined_paras.push(line.to_owned());
+                }
+                paragraphs =
+                    rank::rank_paragraphs_owned(combined_paras, options.query.unwrap_or_default());
+                strategy = ExtractionStrategy::ProductJsonLdMerged;
+            }
+        }
+    }
+
     // GitHub blob pages embed the source lines inside `react-app.embeddedData`
     // (`rawLines`) rather than in static HTML, leaving only a thin header/meta
     // shell without the file contents (#213).
@@ -189,15 +305,19 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
             }
         }
     }
-    Ok(ExtractedPage {
-        metadata,
-        html,
-        markdown,
-        text,
-        headings,
-        paragraphs,
-        stats,
-        structured: None,
+    Ok(AdaptiveExtractedPage {
+        page: ExtractedPage {
+            metadata,
+            html,
+            markdown,
+            text,
+            headings,
+            paragraphs,
+            stats,
+            structured: None,
+        },
+        classification,
+        strategy,
     })
 }
 

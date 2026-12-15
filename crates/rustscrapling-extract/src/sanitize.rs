@@ -92,8 +92,12 @@ impl Exclusions {
     }
 
     pub(crate) fn new_with_scan(dom: &Dom) -> (Self, DomScan) {
+        Self::new_with_scan_opts(dom, true)
+    }
+
+    pub(crate) fn new_with_scan_opts(dom: &Dom, exclude_comments: bool) -> (Self, DomScan) {
         let order = dom.descendants_or_self(dom.root);
-        let excl = Self::build_with_order(dom, &order, true);
+        let excl = Self::build_with_order(dom, &order, true, exclude_comments);
         let n_nodes = dom.nodes.len();
         let mut order_index = vec![0usize; n_nodes];
         let mut eff_excluded = vec![false; n_nodes];
@@ -132,10 +136,15 @@ impl Exclusions {
 
     fn build(dom: &Dom, exclude_toc: bool) -> Self {
         let order = dom.descendants_or_self(dom.root);
-        Self::build_with_order(dom, &order, exclude_toc)
+        Self::build_with_order(dom, &order, exclude_toc, true)
     }
 
-    fn build_with_order(dom: &Dom, order: &[NodeId], exclude_toc: bool) -> Self {
+    fn build_with_order(
+        dom: &Dom,
+        order: &[NodeId],
+        exclude_toc: bool,
+        exclude_comments: bool,
+    ) -> Self {
         let n_nodes = dom.nodes.len();
         let mut wraps = vec![false; n_nodes];
         let mut excl = vec![false; n_nodes];
@@ -150,7 +159,7 @@ impl Exclusions {
             }
             let w = own || dom.children(id).iter().any(|&child| wraps[child as usize]);
             wraps[u] = w;
-            excl[u] = excluded(dom, id, w, exclude_toc);
+            excl[u] = excluded(dom, id, w, exclude_toc, exclude_comments);
         }
         Self(excl)
     }
@@ -925,7 +934,13 @@ fn is_excluded_role(role: &str) -> bool {
 /// `wraps_main` says whether the node is or contains an `<article>`, a
 /// `<main>` or a `role="main"` region: the explicit content signals that
 /// outrank a name.
-fn excluded(dom: &Dom, id: NodeId, wraps_main: bool, exclude_toc: bool) -> bool {
+fn excluded(
+    dom: &Dom,
+    id: NodeId,
+    wraps_main: bool,
+    exclude_toc: bool,
+    exclude_comments: bool,
+) -> bool {
     let node = dom.node(id);
     if node.kind != NodeKind::Element {
         return false;
@@ -998,11 +1013,11 @@ fn excluded(dom: &Dom, id: NodeId, wraps_main: bool, exclude_toc: bool) -> bool 
             // (`lg:grid-cols-sidebar-content` on react.dev), and pages wrap the
             // article in `with-sidebar` containers.
             "id" if !wraps_main => {
-                if has_chrome_word(value, exclude_toc) {
+                if has_chrome_word(value, exclude_toc, exclude_comments) {
                     return true;
                 }
             }
-            "class" if !wraps_main && has_chrome_class(value, exclude_toc) => {
+            "class" if !wraps_main && has_chrome_class(value, exclude_toc, exclude_comments) => {
                 return true;
             }
             _ => {}
@@ -1012,7 +1027,7 @@ fn excluded(dom: &Dom, id: NodeId, wraps_main: bool, exclude_toc: bool) -> bool 
 }
 
 #[inline]
-fn is_chrome_word(token: &[u8], exclude_toc: bool) -> bool {
+fn is_chrome_word(token: &[u8], exclude_toc: bool, exclude_comments: bool) -> bool {
     if token.len() < 2 || token.len() > 15 {
         return false;
     }
@@ -1039,7 +1054,8 @@ fn is_chrome_word(token: &[u8], exclude_toc: bool) -> bool {
         }
         (7, b't') => token.eq_ignore_ascii_case(b"toolbar"),
         (7, b'c') => {
-            token.eq_ignore_ascii_case(b"comment") || token.eq_ignore_ascii_case(b"consent")
+            (exclude_comments && token.eq_ignore_ascii_case(b"comment"))
+                || token.eq_ignore_ascii_case(b"consent")
         }
         (7, b'm') => token.eq_ignore_ascii_case(b"menubar"),
         (8, b'a') => token.eq_ignore_ascii_case(b"addtoany"),
@@ -1049,7 +1065,7 @@ fn is_chrome_word(token: &[u8], exclude_toc: bool) -> bool {
         (8, b'o') => token.eq_ignore_ascii_case(b"onetrust"),
         (8, b'p') => token.eq_ignore_ascii_case(b"promoted"),
         (8, b's') => token.eq_ignore_ascii_case(b"sharebar"),
-        (8, b'c') => token.eq_ignore_ascii_case(b"comments"),
+        (8, b'c') => exclude_comments && token.eq_ignore_ascii_case(b"comments"),
         (8, b'v') => token.eq_ignore_ascii_case(b"visually"),
         (9, b'c') => {
             token.eq_ignore_ascii_case(b"cookiebar") || token.eq_ignore_ascii_case(b"cookiebot")
@@ -1123,7 +1139,7 @@ fn is_compound_chrome_pair(prev: &[u8], cur: &[u8]) -> bool {
     }
 }
 
-fn has_chrome_word(value: &str, exclude_toc: bool) -> bool {
+fn has_chrome_word(value: &str, exclude_toc: bool, exclude_comments: bool) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0;
     let mut prev_tok: &[u8] = &[];
@@ -1139,7 +1155,9 @@ fn has_chrome_word(value: &str, exclude_toc: bool) -> bool {
             i += 1;
         }
         let tok = &bytes[start..i];
-        if is_chrome_word(tok, exclude_toc) || is_compound_chrome_pair(prev_tok, tok) {
+        if is_chrome_word(tok, exclude_toc, exclude_comments)
+            || is_compound_chrome_pair(prev_tok, tok)
+        {
             return true;
         }
         prev_tok = tok;
@@ -1150,12 +1168,12 @@ fn has_chrome_word(value: &str, exclude_toc: bool) -> bool {
 /// Whole class names only (`hidden`, `related`) plus hyphen/underscore-split
 /// chrome words. Matching `hidden` inside a longer name drops visible content:
 /// usgs.gov wraps data fields in `field--label--hidden`.
-fn has_chrome_class(value: &str, exclude_toc: bool) -> bool {
+fn has_chrome_class(value: &str, exclude_toc: bool, exclude_comments: bool) -> bool {
     for name in value.split_whitespace() {
         let b = name.as_bytes();
         if (b.len() == 6 && b.eq_ignore_ascii_case(b"hidden"))
             || (b.len() == 7 && b.eq_ignore_ascii_case(b"related"))
-            || has_chrome_word(name, exclude_toc)
+            || has_chrome_word(name, exclude_toc, exclude_comments)
         {
             return true;
         }
@@ -1166,12 +1184,12 @@ fn has_chrome_class(value: &str, exclude_toc: bool) -> bool {
 fn chrome_names(dom: &Dom, id: NodeId, exclude_toc: bool) -> bool {
     if dom
         .attr(id, "id")
-        .is_some_and(|v| has_chrome_word(v, exclude_toc))
+        .is_some_and(|v| has_chrome_word(v, exclude_toc, true))
     {
         return true;
     }
     dom.attr(id, "class")
-        .is_some_and(|value| has_chrome_class(value, exclude_toc))
+        .is_some_and(|value| has_chrome_class(value, exclude_toc, true))
 }
 
 pub(crate) fn has_excluded_ancestor(
@@ -2402,6 +2420,14 @@ pub(crate) fn sanitized_html_with_base(
                 // Limit renderable tags to HTML prose/formatting so a malformed DOM
                 // cannot smuggle SVG/XML, foreign content, or custom active elements.
                 let tag = node.tag.as_ref();
+                if tag == "math"
+                    || (!node.attrs.is_empty() && dom.attr(cur, "data-latex").is_some())
+                {
+                    if let Some((latex, _is_block)) = extract_element_math_latex(dom, cur) {
+                        push_escaped_html(&latex, &mut output);
+                        continue;
+                    }
+                }
                 if tag == "pre" {
                     let code =
                         flatten_pre_text_into(dom, excluded, cur, &mut pre_buf, &mut pre_stack);
@@ -2535,6 +2561,394 @@ pub(crate) fn sanitized_html_with_base(
     output
 }
 
+const MAX_MD_TABLE_SPAN: usize = 64;
+
+fn parse_md_colspan(attr: Option<&str>) -> usize {
+    attr.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1)
+        .min(MAX_MD_TABLE_SPAN)
+}
+
+fn parse_md_rowspan(attr: Option<&str>, remaining_rows: usize) -> usize {
+    match attr.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => remaining_rows.clamp(1, MAX_MD_TABLE_SPAN),
+        Some(n) => n.min(MAX_MD_TABLE_SPAN),
+        None => 1,
+    }
+}
+
+/// Format raw LaTeX string into `$...$` (inline) or `$$...$$` (block),
+/// avoiding double-wrapping when delimiters are already present.
+pub(crate) fn format_latex_math(raw: &str, is_block: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4)
+        || (trimmed.starts_with('$') && trimmed.ends_with('$') && trimmed.len() >= 2)
+    {
+        return trimmed.to_owned();
+    }
+    if is_block {
+        format!("$${trimmed}$$")
+    } else {
+        format!("${trimmed}$")
+    }
+}
+
+fn is_display_math_element(dom: &Dom, id: NodeId) -> bool {
+    let node = dom.node(id);
+    if dom
+        .attr(id, "display")
+        .is_some_and(|v| v.eq_ignore_ascii_case("block"))
+        || dom
+            .attr(id, "mode")
+            .is_some_and(|v| v.eq_ignore_ascii_case("display"))
+        || dom
+            .attr(id, "data-display")
+            .is_some_and(|v| v.eq_ignore_ascii_case("block") || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if matches!(node.tag.as_ref(), "div" | "p" | "section" | "figure") {
+        return true;
+    }
+    if let Some(cls) = dom.attr(id, "class") {
+        let lower = cls.to_ascii_lowercase();
+        if lower.contains("display")
+            || lower.contains("math-block")
+            || lower.contains("katex-display")
+        {
+            return true;
+        }
+    }
+    if let Some(parent) = dom.parent(id) {
+        if let Some(cls) = dom.attr(parent, "class") {
+            let lower = cls.to_ascii_lowercase();
+            if lower.contains("katex-display") || lower.contains("mathjax_display") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extract LaTeX math from `<math>` (via `<annotation encoding="application/x-tex">`,
+/// `data-latex`, `alttext`, or non-annotation MathML fallback) or any element with
+/// `data-latex`. Returns `(formatted_latex, is_block)`.
+pub(crate) fn extract_element_math_latex(dom: &Dom, id: NodeId) -> Option<(String, bool)> {
+    let node = dom.node(id);
+    if node.kind != NodeKind::Element {
+        return None;
+    }
+    let tag = node.tag.as_ref();
+
+    // 1. Explicit `data-latex` attribute on any element (KaTeX, MathJax, Notion, etc.)
+    if let Some(latex) = dom
+        .attr(id, "data-latex")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let is_block = is_display_math_element(dom, id);
+        return Some((format_latex_math(latex, is_block), is_block));
+    }
+
+    if tag != "math" {
+        return None;
+    }
+
+    let is_block = is_display_math_element(dom, id);
+
+    // 2. `<annotation encoding="application/x-tex">` (or any encoding containing tex/latex)
+    let mut stack: Vec<NodeId> = dom.children(id).iter().copied().rev().collect();
+    while let Some(cur) = stack.pop() {
+        let cn = dom.node(cur);
+        if cn.kind == NodeKind::Element {
+            if cn.tag.as_ref() == "annotation" {
+                let enc = dom.attr(cur, "encoding").unwrap_or("");
+                let enc_lower = enc.to_ascii_lowercase();
+                if enc_lower.contains("tex") || enc_lower.contains("latex") {
+                    let tex = dom.text_content(cur);
+                    let trimmed = tex.trim();
+                    if !trimmed.is_empty() {
+                        return Some((format_latex_math(trimmed, is_block), is_block));
+                    }
+                }
+            }
+            for &ch in dom.children(cur).iter().rev() {
+                stack.push(ch);
+            }
+        }
+    }
+
+    // 3. `<math alttext="...">` fallback (common on Wikipedia / MathML)
+    if let Some(alt) = dom
+        .attr(id, "alttext")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some((format_latex_math(alt, is_block), is_block));
+    }
+
+    // 4. Plain MathML text fallback (skipping `<annotation>` / `<annotation-xml>`).
+    let mut fallback = String::new();
+    let mut fstack: Vec<NodeId> = dom.children(id).iter().copied().rev().collect();
+    while let Some(cur) = fstack.pop() {
+        let cn = dom.node(cur);
+        match cn.kind {
+            NodeKind::Text => {
+                let t = cn.data.trim();
+                if !t.is_empty() {
+                    if !fallback.is_empty() {
+                        fallback.push(' ');
+                    }
+                    fallback.push_str(t);
+                }
+            }
+            NodeKind::Element if !matches!(cn.tag.as_ref(), "annotation" | "annotation-xml") => {
+                for &ch in dom.children(cur).iter().rev() {
+                    fstack.push(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+    if fallback.is_empty() {
+        None
+    } else {
+        Some((format_latex_math(&fallback, is_block), is_block))
+    }
+}
+
+/// Render an HTML `<table>` to a rectangular Markdown pipe table with full
+/// `colspan` and `rowspan` expansion so no cells are silently dropped.
+fn render_markdown_table_grid(
+    dom: &Dom,
+    excluded: &Exclusions,
+    table_id: NodeId,
+    base_url: Option<&ParsedBaseUrl>,
+) -> Option<String> {
+    #[derive(Clone)]
+    struct MdGridCell {
+        text: String,
+        is_th: bool,
+    }
+
+    // Collect direct rows in logical section order: thead -> tbody/tr -> tfoot.
+    let mut rows: Vec<(bool, NodeId)> = Vec::new(); // (in_thead, tr_id)
+    let mut body_rows: Vec<(bool, NodeId)> = Vec::new();
+    let mut foot_rows: Vec<(bool, NodeId)> = Vec::new();
+
+    for &child in dom.children(table_id) {
+        if excluded.contains(child) || !dom.node(child).is_element() {
+            continue;
+        }
+        match dom.node(child).tag.as_ref() {
+            "thead" => {
+                for &tr in dom.children(child) {
+                    if !excluded.contains(tr)
+                        && dom.node(tr).is_element()
+                        && dom.node(tr).tag == "tr"
+                    {
+                        rows.push((true, tr));
+                    }
+                }
+            }
+            "tbody" => {
+                for &tr in dom.children(child) {
+                    if !excluded.contains(tr)
+                        && dom.node(tr).is_element()
+                        && dom.node(tr).tag == "tr"
+                    {
+                        body_rows.push((false, tr));
+                    }
+                }
+            }
+            "tfoot" => {
+                for &tr in dom.children(child) {
+                    if !excluded.contains(tr)
+                        && dom.node(tr).is_element()
+                        && dom.node(tr).tag == "tr"
+                    {
+                        foot_rows.push((false, tr));
+                    }
+                }
+            }
+            "tr" => body_rows.push((false, child)),
+            _ => {}
+        }
+    }
+    rows.extend(body_rows);
+    rows.extend(foot_rows);
+
+    if rows.is_empty() {
+        return None;
+    }
+
+    let mut grid: Vec<Vec<Option<MdGridCell>>> = Vec::new();
+    let mut row_in_thead: Vec<bool> = Vec::new();
+
+    for (r_idx, &(in_thead, tr_id)) in rows.iter().enumerate() {
+        while grid.len() <= r_idx {
+            grid.push(Vec::new());
+            row_in_thead.push(in_thead);
+        }
+        row_in_thead[r_idx] = in_thead;
+
+        let mut c_idx = 0usize;
+        for &cell_id in dom.children(tr_id) {
+            if excluded.contains(cell_id) || !dom.node(cell_id).is_element() {
+                continue;
+            }
+            let tag = dom.node(cell_id).tag.as_ref();
+            if tag != "td" && tag != "th" {
+                continue;
+            }
+            let colspan = parse_md_colspan(dom.attr(cell_id, "colspan"));
+            let rowspan = parse_md_rowspan(dom.attr(cell_id, "rowspan"), rows.len() - r_idx);
+            let cell_md = render_table_cell_md(dom, excluded, cell_id, base_url);
+
+            while c_idx < grid[r_idx].len() && grid[r_idx][c_idx].is_some() {
+                c_idx += 1;
+            }
+
+            let entry = MdGridCell {
+                text: cell_md,
+                is_th: tag == "th",
+            };
+            for r_off in 0..rowspan {
+                let tr = r_idx + r_off;
+                while grid.len() <= tr {
+                    grid.push(Vec::new());
+                    row_in_thead.push(in_thead);
+                }
+                let needed = c_idx + colspan;
+                if grid[tr].len() < needed {
+                    grid[tr].resize(needed, None);
+                }
+                for c_off in 0..colspan {
+                    if grid[tr][c_idx + c_off].is_none() {
+                        grid[tr][c_idx + c_off] = Some(entry.clone());
+                    }
+                }
+            }
+            c_idx += colspan;
+        }
+    }
+
+    let num_cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    if num_cols == 0 {
+        return None;
+    }
+
+    // Filter out completely empty rows and pad all rows to `num_cols`.
+    let mut final_rows: Vec<(bool, bool, Vec<String>)> = Vec::new(); // (in_thead, all_th, cells)
+    for (in_thead, mut row) in row_in_thead.into_iter().zip(grid) {
+        row.resize(num_cols, None);
+        let mut all_th = true;
+        let mut has_content = false;
+        let mut texts = Vec::with_capacity(num_cols);
+        for cell_opt in row {
+            match cell_opt {
+                Some(cell) => {
+                    if !cell.is_th {
+                        all_th = false;
+                    }
+                    if has_non_unicode_ws(&cell.text) {
+                        has_content = true;
+                    }
+                    texts.push(cell.text);
+                }
+                None => {
+                    all_th = false;
+                    texts.push(String::new());
+                }
+            }
+        }
+        if has_content {
+            final_rows.push((in_thead, all_th, texts));
+        }
+    }
+
+    if final_rows.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(final_rows.len() * num_cols * 16);
+    let mut emitted_sep = false;
+
+    for (idx, (in_thead, all_th, cells)) in final_rows.iter().enumerate() {
+        out.push('|');
+        for cell in cells {
+            out.push(' ');
+            out.push_str(cell);
+            out.push_str(" |");
+        }
+        out.push('\n');
+        // Emit header separator after the last thead row, or after an all-th first row.
+        let next_is_thead = final_rows
+            .get(idx + 1)
+            .is_some_and(|(next_th, _, _)| *next_th);
+        if !emitted_sep && ((*in_thead && !next_is_thead) || (!*in_thead && *all_th && idx == 0)) {
+            out.push('|');
+            for _ in 0..num_cols {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+            emitted_sep = true;
+        }
+    }
+
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    Some(out)
+}
+
+fn render_table_cell_md(
+    dom: &Dom,
+    excluded: &Exclusions,
+    cell_id: NodeId,
+    base_url: Option<&ParsedBaseUrl>,
+) -> String {
+    let mut parts = Vec::new();
+    for &child in dom.children(cell_id) {
+        if excluded.contains(child) {
+            continue;
+        }
+        let node = dom.node(child);
+        if node.kind == NodeKind::Element && node.tag.as_ref() == "table" {
+            continue;
+        }
+        let rendered = dom_to_markdown_with_base(dom, excluded, child, base_url);
+        if !rendered.is_empty() {
+            parts.push(rendered);
+        }
+    }
+    let joined = parts.join(" ");
+    let mut cleaned = String::with_capacity(joined.len());
+    let mut prev_space = true;
+    for ch in joined.chars() {
+        if ch == '\n' || ch == '\r' || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else if ch == '|' {
+            cleaned.push_str("\\|");
+            prev_space = false;
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    if cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    cleaned
+}
+
 /// Single-pass iterative DOM-to-Markdown converter.
 ///
 /// Mirrors `sanitized_html` sanitization rules directly on `rustscrapling_dom::Dom`
@@ -2551,18 +2965,6 @@ pub(crate) fn dom_to_markdown_with_base(
         Ol(usize),
     }
 
-    #[derive(Clone, Copy)]
-    struct TableState {
-        in_thead: bool,
-        emitted_header_sep: bool,
-        row_cols: usize,
-        row_is_th_only: bool,
-        table_start: usize,
-        has_non_empty_cell: bool,
-        row_start: usize,
-        row_had_content: bool,
-    }
-
     struct MdWriter {
         out: String,
         pending_newlines: usize,
@@ -2571,7 +2973,6 @@ pub(crate) fn dom_to_markdown_with_base(
         inline_depth: usize,
         code_depth: usize,
         list_stack: Vec<ListKind>,
-        table: Option<TableState>,
     }
 
     impl MdWriter {
@@ -2679,10 +3080,6 @@ pub(crate) fn dom_to_markdown_with_base(
         CloseBlockquote,
         CloseList,
         CloseLi,
-        CloseTable,
-        CloseThead,
-        CloseTr,
-        CloseCell(usize), // start_len
     }
 
     let mut w = MdWriter {
@@ -2693,7 +3090,6 @@ pub(crate) fn dom_to_markdown_with_base(
         inline_depth: 0,
         code_depth: 0,
         list_stack: Vec::with_capacity(8),
-        table: None,
     };
 
     let mut pre_buf = String::new();
@@ -2768,86 +3164,6 @@ pub(crate) fn dom_to_markdown_with_base(
             Frame::CloseLi => {
                 w.push_block_break(1);
             }
-            Frame::CloseTable => {
-                let had_content = if let Some(t) = w.table.take() {
-                    if !t.has_non_empty_cell {
-                        w.out.truncate(t.table_start);
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                };
-                if had_content {
-                    w.push_block_break(2);
-                }
-            }
-            Frame::CloseThead => {
-                if let Some(t) = w.table.as_mut() {
-                    t.in_thead = false;
-                }
-            }
-            Frame::CloseTr => {
-                w.inline_depth = w.inline_depth.saturating_sub(1);
-                if let Some(t) = w.table.as_mut() {
-                    if !t.row_had_content {
-                        w.out.truncate(t.row_start);
-                    } else if t.row_cols > 0 {
-                        w.out.push('\n');
-                        if !t.emitted_header_sep && (t.in_thead || t.row_is_th_only) {
-                            w.out.push('|');
-                            for _ in 0..t.row_cols {
-                                w.out.push_str(" --- |");
-                            }
-                            w.out.push('\n');
-                            t.emitted_header_sep = true;
-                        } else if !t.emitted_header_sep {
-                            // First body row without thead: still emit separator after first row
-                            // if needed, or just mark emitted.
-                            t.emitted_header_sep = true;
-                        }
-                    }
-                    t.row_cols = 0;
-                    t.row_is_th_only = true;
-                    t.row_had_content = false;
-                }
-                w.pending_newlines = 0;
-                w.pending_space = false;
-            }
-            Frame::CloseCell(start_len) => {
-                w.inline_depth = w.inline_depth.saturating_sub(1);
-                // Replace any newlines inside cell with spaces in-place (zero allocation).
-                if w.out.len() > start_len && w.out.as_bytes()[start_len..].contains(&b'\n') {
-                    // SAFETY: replacing ASCII `b'\n'` with ASCII `b' '` preserves UTF-8 validity.
-                    unsafe {
-                        for b in &mut w.out.as_bytes_mut()[start_len..] {
-                            if *b == b'\n' {
-                                *b = b' ';
-                            }
-                        }
-                    }
-                    let slice = &w.out[start_len..];
-                    let trimmed_start = slice.len() - slice.trim_start().len();
-                    let trimmed_end = slice.trim_end().len();
-                    if trimmed_start >= trimmed_end {
-                        w.out.truncate(start_len);
-                    } else {
-                        w.out.truncate(start_len + trimmed_end);
-                        if trimmed_start > 0 {
-                            w.out.drain(start_len..start_len + trimmed_start);
-                        }
-                    }
-                }
-                if w.out.len() > start_len && has_non_unicode_ws(&w.out[start_len..]) {
-                    if let Some(t) = w.table.as_mut() {
-                        t.row_had_content = true;
-                        t.has_non_empty_cell = true;
-                    }
-                }
-                w.out.push_str(" |");
-                w.pending_space = false;
-            }
             Frame::Enter(cur, depth) => {
                 if excluded.contains(cur) {
                     continue;
@@ -2862,6 +3178,24 @@ pub(crate) fn dom_to_markdown_with_base(
                     _ => continue,
                 }
                 let tag = node.tag.as_ref();
+                // Preserve LaTeX math from `<math>`, `<annotation encoding="application/x-tex">`,
+                // and `data-latex` attributes without garbling presentation MathML.
+                if tag == "math"
+                    || (!node.attrs.is_empty() && dom.attr(cur, "data-latex").is_some())
+                {
+                    if let Some((latex, is_block)) = extract_element_math_latex(dom, cur) {
+                        if is_block && w.inline_depth == 0 {
+                            w.push_block_break(2);
+                            w.flush_breaks();
+                            w.out.push_str(&latex);
+                            w.push_block_break(2);
+                        } else {
+                            w.flush_breaks();
+                            w.out.push_str(&latex);
+                        }
+                        continue;
+                    }
+                }
                 if tag == "pre" {
                     let code =
                         flatten_pre_text_into(dom, excluded, cur, &mut pre_buf, &mut pre_stack);
@@ -3078,52 +3412,15 @@ pub(crate) fn dom_to_markdown_with_base(
                         stack.push(Frame::CloseQ);
                     }
                     "table" => {
-                        let table_start = w.out.len();
-                        w.push_block_break(2);
-                        w.table = Some(TableState {
-                            in_thead: false,
-                            emitted_header_sep: false,
-                            row_cols: 0,
-                            row_is_th_only: true,
-                            table_start,
-                            has_non_empty_cell: false,
-                            row_start: table_start,
-                            row_had_content: false,
-                        });
-                        stack.push(Frame::CloseTable);
-                    }
-                    "thead" => {
-                        if let Some(t) = w.table.as_mut() {
-                            t.in_thead = true;
+                        if let Some(table_md) =
+                            render_markdown_table_grid(dom, excluded, cur, base_url)
+                        {
+                            w.push_block_break(2);
+                            w.flush_breaks();
+                            w.out.push_str(&table_md);
+                            w.push_block_break(2);
                         }
-                        stack.push(Frame::CloseThead);
-                    }
-                    "tr" => {
-                        let row_start = w.out.len();
-                        w.flush_breaks();
-                        w.inline_depth += 1;
-                        if let Some(t) = w.table.as_mut() {
-                            t.row_cols = 0;
-                            t.row_is_th_only = true;
-                            t.row_start = row_start;
-                            t.row_had_content = false;
-                        }
-                        w.out.push('|');
-                        stack.push(Frame::CloseTr);
-                    }
-                    "th" | "td" => {
-                        w.inline_depth += 1;
-                        if let Some(t) = w.table.as_mut() {
-                            t.row_cols += 1;
-                            if tag == "td" {
-                                t.row_is_th_only = false;
-                            }
-                        }
-                        w.out.push(' ');
-                        w.pending_space = false;
-                        w.pending_newlines = 0;
-                        let start_len = w.out.len();
-                        stack.push(Frame::CloseCell(start_len));
+                        continue;
                     }
                     _ => {}
                 }
