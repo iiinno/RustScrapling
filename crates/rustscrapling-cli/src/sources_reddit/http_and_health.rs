@@ -82,7 +82,7 @@ pub(super) fn build_http_client(
     let mut options = HttpOptions {
         direct,
         timeout,
-        connect_timeout: timeout.min(Duration::from_secs(10)),
+        connect_timeout: timeout.min(Duration::from_millis(1_800)),
         read_timeout: timeout,
         retries: 0, // Respect 429: never retry in-channel; demote immediately.
         follow_redirects: false,
@@ -126,6 +126,16 @@ pub(super) fn detect_bot_wall_redirect(
     None
 }
 
+/// Returns `true` when `text` contains unambiguous Reddit network-security block
+/// boilerplate that must never be returned as a valid post or comment.
+#[inline]
+pub(super) fn is_reddit_block_text(text: &str) -> bool {
+    contains_ascii_ci(text, "whoa there, pardner")
+        || contains_ascii_ci(text, "you've been blocked by network security")
+        || contains_ascii_ci(text, "blocked by network security")
+        || contains_ascii_ci(text, "prove your humanity")
+}
+
 /// Classify bot-wall responses cleanly without confusing them with 429, empty
 /// results, or transport errors. Scans zero-allocation over the response prefix
 /// instead of allocating a full-body lowercase copy.
@@ -145,6 +155,17 @@ pub fn classify_bot_wall(
 
     let trimmed = body.trim_start();
     if status == 200 && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        // Guard against HTTP 200 JSON block/error envelopes (e.g. Reddit returning
+        // `{"message":"Blocked","error":403}` or block text inside a small JSON payload).
+        if trimmed.len() <= 2048
+            && (is_reddit_block_text(trimmed)
+                || (contains_ascii_ci(trimmed, "\"error\"")
+                    && (contains_ascii_ci(trimmed, "\"blocked\"")
+                        || contains_ascii_ci(trimmed, "\"forbidden\"")
+                        || contains_ascii_ci(trimmed, "403"))))
+        {
+            return Some("reddit_block");
+        }
         return None;
     }
 
@@ -198,9 +219,7 @@ pub fn classify_bot_wall(
         return Some("cloudflare");
     }
 
-    if contains_ascii_ci(head, "whoa there, pardner")
-        || contains_ascii_ci(head, "you've been blocked by network security")
-        || contains_ascii_ci(head, "blocked by network security")
+    if is_reddit_block_text(head)
         || (status == 403 && contains_ascii_ci(head, "reddit") && !looks_like_feed_or_listing)
     {
         return Some("reddit_block");

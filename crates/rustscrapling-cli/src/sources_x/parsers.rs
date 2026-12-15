@@ -113,61 +113,91 @@ pub fn parse_handle(raw: &str) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Fast Snowflake-Aware Tweet Deduplication Set (Zero-Alloc Numeric Fast Path)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub(super) struct TweetDedupSet {
+    numeric_ids: HashSet<u64>,
+    other_keys: HashSet<String>,
+}
+
+impl TweetDedupSet {
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self {
+            numeric_ids: HashSet::with_capacity(cap),
+            other_keys: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: &str) -> bool {
+        if !key.is_empty() && key.len() <= 20 && key.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(id) = key.parse::<u64>() {
+                return self.numeric_ids.insert(id);
+            }
+        }
+        if self.other_keys.contains(key) {
+            return false;
+        }
+        self.other_keys.insert(key.to_owned())
+    }
+
+    #[inline]
+    pub(super) fn insert_post(&mut self, post: &XPost) -> bool {
+        let key = if post.id.is_empty() {
+            post.url.as_str()
+        } else {
+            post.id.as_str()
+        };
+        self.insert(key)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Sanitization & Untrusted Content Wrapping
 // ---------------------------------------------------------------------------
 
 pub(super) fn sanitize_post(post: &mut XPost, wrap: bool) -> usize {
     let mut escaped = 0usize;
-    let source = if post.url.is_empty() {
-        post.source_channel.as_deref().unwrap_or("x")
+    if wrap {
+        let source = if post.url.is_empty() {
+            post.source_channel.as_deref().unwrap_or("x")
+        } else {
+            post.url.as_str()
+        };
+        let (wrapped_text, n) = sanitize_and_wrap_untrusted(&post.text, source, true);
+        post.text = wrapped_text;
+        escaped += n;
     } else {
-        post.url.as_str()
-    };
-    let (wrapped_text, n) = sanitize_and_wrap_untrusted(&post.text, source, wrap);
-    post.text = wrapped_text;
-    escaped += n;
-    if let Some(name) = post.author_name.take() {
-        let (clean_name, n2) = escape_untrusted_markers(&strip_control_chars(&name));
-        post.author_name = Some(clean_name);
-        escaped += n2;
+        escaped += crate::sources_common::sanitize_untrusted_in_place(&mut post.text);
     }
-    if let Some(handle) = post.author_handle.take() {
-        let (clean_handle, n3) = escape_untrusted_markers(&strip_control_chars(&handle));
-        post.author_handle = Some(clean_handle);
-        escaped += n3;
+    if let Some(name) = post.author_name.as_mut() {
+        escaped += crate::sources_common::sanitize_untrusted_in_place(name);
+    }
+    if let Some(handle) = post.author_handle.as_mut() {
+        escaped += crate::sources_common::sanitize_untrusted_in_place(handle);
     }
     for m in &mut post.mentions {
-        let (clean, nm) = escape_untrusted_markers(&strip_control_chars(m));
-        *m = clean;
-        escaped += nm;
+        escaped += crate::sources_common::sanitize_untrusted_in_place(m);
     }
     for h in &mut post.hashtags {
-        let (clean, nh) = escape_untrusted_markers(&strip_control_chars(h));
-        *h = clean;
-        escaped += nh;
+        escaped += crate::sources_common::sanitize_untrusted_in_place(h);
     }
-    if let Some(reply_h) = post.in_reply_to_handle.take() {
-        let (clean, nr) = escape_untrusted_markers(&strip_control_chars(&reply_h));
-        post.in_reply_to_handle = Some(clean);
-        escaped += nr;
+    if let Some(reply_h) = post.in_reply_to_handle.as_mut() {
+        escaped += crate::sources_common::sanitize_untrusted_in_place(reply_h);
     }
     for media in &mut post.media_items {
-        if let Some(alt) = media.alt_text.take() {
-            let (clean, na) = escape_untrusted_markers(&strip_control_chars(&alt));
-            media.alt_text = Some(clean);
-            escaped += na;
+        if let Some(alt) = media.alt_text.as_mut() {
+            escaped += crate::sources_common::sanitize_untrusted_in_place(alt);
         }
     }
     if let Some(card) = post.card.as_mut() {
-        if let Some(t) = card.title.take() {
-            let (clean, nt) = escape_untrusted_markers(&strip_control_chars(&t));
-            card.title = Some(clean);
-            escaped += nt;
+        if let Some(t) = card.title.as_mut() {
+            escaped += crate::sources_common::sanitize_untrusted_in_place(t);
         }
-        if let Some(d) = card.description.take() {
-            let (clean, nd) = escape_untrusted_markers(&strip_control_chars(&d));
-            card.description = Some(clean);
-            escaped += nd;
+        if let Some(d) = card.description.as_mut() {
+            escaped += crate::sources_common::sanitize_untrusted_in_place(d);
         }
     }
     if let Some(quote) = post.quote.as_deref_mut() {
@@ -178,19 +208,19 @@ pub(super) fn sanitize_post(post: &mut XPost, wrap: bool) -> usize {
 
 pub(super) fn sanitize_profile(profile: &mut XUserProfile, wrap: bool) -> usize {
     let mut escaped = 0usize;
-    let (clean_handle, n0) = escape_untrusted_markers(&strip_control_chars(&profile.handle));
-    profile.handle = clean_handle;
-    escaped += n0;
-    if let Some(name) = profile.name.take() {
-        let (clean_name, n1) = escape_untrusted_markers(&strip_control_chars(&name));
-        profile.name = Some(clean_name);
-        escaped += n1;
+    escaped += crate::sources_common::sanitize_untrusted_in_place(&mut profile.handle);
+    if let Some(name) = profile.name.as_mut() {
+        escaped += crate::sources_common::sanitize_untrusted_in_place(name);
     }
-    if let Some(desc) = profile.description.take() {
-        let source = format!("https://x.com/{}", profile.handle);
-        let (wrapped_desc, n2) = sanitize_and_wrap_untrusted(&desc, &source, wrap);
-        profile.description = Some(wrapped_desc);
-        escaped += n2;
+    if let Some(desc) = profile.description.as_mut() {
+        if wrap {
+            let source = format!("https://x.com/{}", profile.handle);
+            let (wrapped_desc, n2) = sanitize_and_wrap_untrusted(desc, &source, true);
+            *desc = wrapped_desc;
+            escaped += n2;
+        } else {
+            escaped += crate::sources_common::sanitize_untrusted_in_place(desc);
+        }
     }
     escaped
 }
@@ -444,16 +474,9 @@ pub fn parse_timestamp(raw: &str) -> Option<(i64, String)> {
 pub(super) fn compute_freshness(posts: &[XPost]) -> Option<String> {
     posts
         .iter()
-        .filter_map(|p| {
-            p.created_epoch.map(|ep| {
-                (
-                    ep,
-                    p.created_at.clone().unwrap_or_else(|| epoch_to_iso8601(ep)),
-                )
-            })
-        })
+        .filter_map(|p| p.created_epoch.map(|ep| (ep, p)))
         .max_by_key(|(ep, _)| *ep)
-        .map(|(_, iso)| iso)
+        .map(|(ep, p)| p.created_at.clone().unwrap_or_else(|| epoch_to_iso8601(ep)))
         .or_else(|| posts.iter().find_map(|p| p.created_at.clone()))
 }
 

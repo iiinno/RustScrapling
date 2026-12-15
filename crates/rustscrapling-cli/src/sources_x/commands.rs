@@ -967,7 +967,7 @@ pub(super) async fn hydrate_posts_with_client(
         .map(|p| load_status_cache(p, now))
         .unwrap_or_default();
 
-    let hydrate_timeout = cfg.timeout.min(Duration::from_secs(6));
+    let hydrate_timeout = cfg.timeout.min(Duration::from_secs(4));
     let client = match shared_client {
         Some(c) if cfg.timeout <= hydrate_timeout => Arc::clone(c),
         _ => match build_http_client(hydrate_timeout, cfg.direct, cfg.max_body_bytes) {
@@ -975,8 +975,10 @@ pub(super) async fn hydrate_posts_with_client(
             Err(_) => return (0, 0),
         },
     };
+    let shared_cfg = Arc::new(cfg.clone());
     let sem = Arc::new(Semaphore::new(HYDRATION_CONCURRENCY));
     let mut join_set: JoinSet<(usize, Option<XPost>)> = JoinSet::new();
+    let mut scheduled_ids = TweetDedupSet::with_capacity(max_hydrate.min(posts.len()));
     let mut scheduled = 0usize;
     let mut hydrated_count = 0usize;
     let mut cache_hits = 0usize;
@@ -993,6 +995,9 @@ pub(super) async fn hydrate_posts_with_client(
         {
             continue;
         }
+        if !scheduled_ids.insert(&post.id) {
+            continue;
+        }
         scheduled += 1;
         if let Some((_, cached_post)) = disk_cache.get(&post.id) {
             if apply_hydrated_fields(post, cached_post.clone()) {
@@ -1005,7 +1010,7 @@ pub(super) async fn hydrate_posts_with_client(
             id: post.id.clone(),
             handle: post.author_handle.clone(),
         };
-        let cfg_clone = cfg.clone();
+        let cfg_clone = Arc::clone(&shared_cfg);
         let client_clone = Arc::clone(&client);
         let sem_clone = Arc::clone(&sem);
         join_set.spawn(async move {
@@ -1023,14 +1028,16 @@ pub(super) async fn hydrate_posts_with_client(
     let mut newly_cached = false;
     while let Some(joined) = join_set.join_next().await {
         if let Ok((idx, Some(full))) = joined {
-            let id_key = full.id.clone();
-            let cache_copy = full.clone();
-            if apply_hydrated_fields(&mut posts[idx], full) {
-                hydrated_count += 1;
-                if cache_file.is_some() {
+            if cache_file.is_some() {
+                let id_key = full.id.clone();
+                let cache_copy = full.clone();
+                if apply_hydrated_fields(&mut posts[idx], full) {
+                    hydrated_count += 1;
                     disk_cache.insert(id_key, (now, cache_copy));
                     newly_cached = true;
                 }
+            } else if apply_hydrated_fields(&mut posts[idx], full) {
+                hydrated_count += 1;
             }
         }
     }
@@ -1664,6 +1671,7 @@ pub(super) async fn run_profile(
             count,
             false,
             "yahoo_realtime_profile",
+            None,
         )
         .await;
         let mut y_posts: Vec<XPost> = yahoo_leg
@@ -2758,7 +2766,7 @@ pub(super) async fn run_local_site_x_fanout_with_client(
     indexed.sort_by_key(|(i, _)| *i);
 
     let mut merged_posts = Vec::new();
-    let mut seen_keys = HashSet::new();
+    let mut seen_keys = TweetDedupSet::with_capacity(64);
     let mut attempts = Vec::new();
     let mut any_ok = false;
 
@@ -2768,12 +2776,7 @@ pub(super) async fn run_local_site_x_fanout_with_client(
         }
         attempts.extend(leg.attempts);
         for p in leg.posts {
-            let key = if p.id.is_empty() {
-                p.url.clone()
-            } else {
-                p.id.clone()
-            };
-            if seen_keys.insert(key) {
+            if seen_keys.insert_post(&p) {
                 merged_posts.push(p);
             }
         }
@@ -2965,10 +2968,15 @@ pub(super) async fn run_search(
     }) || trimmed_query.to_ascii_lowercase().contains("filter:images");
 
     let mut attempts: Vec<ChannelAttempt> = Vec::new();
-    let mut merged: Vec<XPost> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut merged: Vec<XPost> = Vec::with_capacity(limit.min(200));
+    let mut seen_keys = TweetDedupSet::with_capacity(limit.min(200));
     let mut used_yahoo = false;
     let mut yahoo_succeeded = false;
+    let shared_client = Arc::new(build_http_client(
+        cfg.timeout,
+        cfg.direct,
+        cfg.max_body_bytes,
+    )?);
 
     // For Japanese queries (`--lang ja` or Japanese script in query), run Yahoo!
     // Realtime Search as the primary discovery leg; fall back to existing legs on
@@ -2985,6 +2993,7 @@ pub(super) async fn run_search(
             limit,
             media_image,
             "yahoo_realtime",
+            Some(&shared_client),
         )
         .await;
         attempts.extend(yahoo_leg.attempts);
@@ -2992,12 +3001,7 @@ pub(super) async fn run_search(
         if !yahoo_leg.posts.is_empty() {
             used_yahoo = true;
             for p in yahoo_leg.posts {
-                let key = if p.id.is_empty() {
-                    p.url.clone()
-                } else {
-                    p.id.clone()
-                };
-                if seen_keys.insert(key) {
+                if seen_keys.insert_post(&p) {
                     merged.push(p);
                 }
             }
@@ -3006,11 +3010,6 @@ pub(super) async fn run_search(
 
     // Auto-enable broad multi-query fan-out when --broad is set or limit > 10 with local RustXNG.
     let use_broad = !used_yahoo && local_provider.is_some() && (opts.broad || limit > 10);
-    let shared_client = Arc::new(build_http_client(
-        cfg.timeout,
-        cfg.direct,
-        cfg.max_body_bytes,
-    )?);
 
     // Execute Nitter rotation || local site:x.com search when Yahoo was not used or returned 0 posts.
     let (nitter_leg, local_leg) = if used_yahoo {
@@ -3152,12 +3151,7 @@ pub(super) async fn run_search(
     let mut used_local = false;
 
     for p in nitter_leg.posts {
-        let key = if p.id.is_empty() {
-            p.url.clone()
-        } else {
-            p.id.clone()
-        };
-        if seen_keys.insert(key) {
+        if seen_keys.insert_post(&p) {
             merged.push(p);
         }
     }
@@ -3167,12 +3161,7 @@ pub(super) async fn run_search(
         if !l.posts.is_empty() {
             used_local = true;
             for p in l.posts {
-                let key = if p.id.is_empty() {
-                    p.url.clone()
-                } else {
-                    p.id.clone()
-                };
-                if seen_keys.insert(key) {
+                if seen_keys.insert_post(&p) {
                     merged.push(p);
                 }
             }
@@ -3207,12 +3196,7 @@ pub(super) async fn run_search(
                 channel_name = "fxembed_v2_search".to_owned();
                 used_nitter = false;
                 for p in fx_posts {
-                    let key = if p.id.is_empty() {
-                        p.url.clone()
-                    } else {
-                        p.id.clone()
-                    };
-                    if seen_keys.insert(key) {
+                    if seen_keys.insert_post(&p) {
                         merged.push(p);
                     }
                 }

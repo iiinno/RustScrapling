@@ -703,3 +703,246 @@ fn reddit_hedged_racing_and_circuit_breaker_recovers_in_ms() {
         s2.abort();
     });
 }
+
+#[test]
+#[ignore = "Run with --release -- --ignored --nocapture for L5-09 Before/After benchmarks"]
+fn bench_l5_09_reddit_parsing() {
+    use std::hint::black_box;
+
+    // 50-post Reddit JSON listing
+    let children: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "kind": "t3",
+                "data": {
+                    "id": format!("post{i:04}"),
+                    "title": format!("Rust 1.90 release highlight #{i} &amp; zero-alloc benchmarks"),
+                    "author": format!("ferris_{i}"),
+                    "subreddit": "rust",
+                    "permalink": format!("/r/rust/comments/post{i:04}/rust_highlight_{i}/"),
+                    "url": format!("https://www.reddit.com/r/rust/comments/post{i:04}/rust_highlight_{i}/"),
+                    "score": 100 + i * 7,
+                    "num_comments": 10 + i,
+                    "created_utc": 1_765_426_200.0 + (i as f64) * 60.0,
+                    "selftext": format!("Detailed benchmark notes for post #{i}: latency dropped from 450ms to 85ms across all legs &amp; mirrors."),
+                    "link_flair_text": "Performance",
+                    "upvote_ratio": 0.96,
+                    "total_awards_received": 1,
+                    "domain": "self.rust"
+                }
+            })
+        })
+        .collect();
+    let listing_json = json!({
+        "kind": "Listing",
+        "data": { "children": children }
+    })
+    .to_string();
+
+    // 50-entry Reddit Atom RSS feed
+    let mut atom = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">"#,
+    );
+    for i in 0..50 {
+        atom.push_str(&format!(
+            r#"<entry><id>t3_atom{i:04}</id><title>Rust async guide #{i} &amp; performance</title><link href="https://www.reddit.com/r/rust/comments/atom{i:04}/rust_async_{i}/"/><author><name>/u/dev_{i}</name></author><category term="rust"/><updated>2026-12-11T04:{:02}:00+00:00</updated><content type="html">&lt;!-- SC_OFF --&gt;&lt;div class="md"&gt;&lt;p&gt;Benchmarking &lt;b&gt;single-pass&lt;/b&gt; XML &amp;amp; HTML parsing for post #{i}.&lt;/p&gt;&lt;p&gt;Second paragraph with &lt;a href="https://rust-lang.org"&gt;link&lt;/a&gt;.&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;</content></entry>"#,
+            i % 60
+        ));
+    }
+    atom.push_str("</feed>");
+
+    // 40-comment nested Reddit post JSON
+    let comments_children: Vec<Value> = (0..20)
+        .map(|i| {
+            json!({
+                "kind": "t1",
+                "data": {
+                    "id": format!("c{i}_0"),
+                    "parent_id": "t3_bench1",
+                    "author": format!("commenter_{i}"),
+                    "score": 40 - i,
+                    "body": format!("Top level comment #{i} discussing zero-copy parsing &amp; hedged racing."),
+                    "created_utc": 1_765_426_200 + i * 30,
+                    "author_flair_text": "Contributor",
+                    "replies": {
+                        "kind": "Listing",
+                        "data": {
+                            "children": [{
+                                "kind": "t1",
+                                "data": {
+                                    "id": format!("c{i}_1"),
+                                    "parent_id": format!("t1_c{i}_0"),
+                                    "author": format!("replier_{i}"),
+                                    "score": 15,
+                                    "body": format!("Nested reply #{i} confirming sub-second latency."),
+                                    "created_utc": 1_765_426_215 + i * 30,
+                                    "replies": ""
+                                }
+                            }]
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    let post_json = json!([
+        {
+            "kind": "Listing",
+            "data": {
+                "children": [{
+                    "kind": "t3",
+                    "data": {
+                        "id": "bench1",
+                        "title": "Reddit Thread Benchmark",
+                        "author": "op",
+                        "subreddit": "rust",
+                        "score": 500,
+                        "num_comments": 40,
+                        "selftext": "Benchmarking thread parsing",
+                        "created_utc": 1_765_426_200
+                    }
+                }]
+            }
+        },
+        {
+            "kind": "Listing",
+            "data": { "children": comments_children }
+        }
+    ])
+    .to_string();
+    let target = PostTarget {
+        subreddit: Some("rust".into()),
+        post_id: "bench1".into(),
+    };
+
+    let iters = 2_000;
+    let t_list = Instant::now();
+    for _ in 0..iters {
+        let posts = parse_reddit_listing_json(black_box(&listing_json)).unwrap();
+        black_box(posts.len());
+    }
+    let list_us = t_list.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+    let t_atom = Instant::now();
+    for _ in 0..iters {
+        let posts = parse_reddit_feed_posts(black_box(&atom)).unwrap();
+        black_box(posts.len());
+    }
+    let atom_us = t_atom.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+    let t_post = Instant::now();
+    for _ in 0..iters {
+        let (p, c) = parse_reddit_post_json(black_box(&post_json), &target, 40).unwrap();
+        black_box((p.is_some(), c.len()));
+    }
+    let post_us = t_post.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+    eprintln!(
+        "\n[BENCH L5-09 REDDIT]\n  listing_50_json_us = {:.2} us/op\n  atom_50_feed_us    = {:.2} us/op\n  post_40_json_us    = {:.2} us/op\n",
+        list_us, atom_us, post_us
+    );
+}
+
+#[test]
+fn l5_09_reddit_per_leg_budgets_and_block_validation() {
+    assert!(PRIMARY_LEG_BUDGET < Duration::from_secs(2));
+    assert!(ARCTIC_SHIFT_LEG_BUDGET < Duration::from_secs(2));
+    assert!(REDLIB_LEG_BUDGET < Duration::from_secs(2));
+
+    assert!(is_reddit_block_text(
+        "Whoa there, pardner! Your request has been blocked."
+    ));
+    assert!(is_reddit_block_text(
+        "You've been blocked by network security."
+    ));
+    assert!(!is_reddit_block_text("Normal Rust discussion about Tokio."));
+
+    let block_json =
+        r#"{"message":"Whoa there, pardner! Blocked by network security","error":403}"#;
+    assert_eq!(
+        classify_bot_wall(200, &[], block_json),
+        Some("reddit_block")
+    );
+    let block_html = "<html><body><h1>You've been blocked by network security.</h1></body></html>";
+    assert_eq!(
+        classify_bot_wall(200, &[], block_html),
+        Some("reddit_block")
+    );
+    let ok_json = r#"{"kind":"Listing","data":{"children":[]}}"#;
+    assert_eq!(classify_bot_wall(200, &[], ok_json), None);
+}
+
+#[test]
+fn l5_09_reddit_typed_json_and_atom_parser_parity() {
+    let listing = r#"{
+        "kind": "Listing",
+        "data": {
+            "children": [
+                {
+                    "kind": "t3",
+                    "data": {
+                        "id": "abc123",
+                        "title": "Zero-alloc Reddit parser",
+                        "author": "ferris",
+                        "subreddit": "rust",
+                        "permalink": "/r/rust/comments/abc123/zero_alloc/",
+                        "url": "https://www.reddit.com/r/rust/comments/abc123/zero_alloc/",
+                        "score": 420,
+                        "num_comments": 55,
+                        "created_utc": 1735689600.0,
+                        "selftext": "Benchmarked in release mode.",
+                        "link_flair_text": "Performance",
+                        "upvote_ratio": 0.98,
+                        "total_awards_received": 2,
+                        "over_18": false,
+                        "spoiler": false,
+                        "stickied": true,
+                        "domain": "self.rust",
+                        "crosspost_parent_list": [{"permalink": "/r/programming/comments/xyz/orig/"}]
+                    }
+                }
+            ]
+        }
+    }"#;
+    let posts = parse_reddit_listing_json_limit(listing, 10).unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].id.as_deref(), Some("abc123"));
+    assert_eq!(posts[0].flair.as_deref(), Some("Performance"));
+    assert_eq!(posts[0].awards, Some(2));
+    assert_eq!(posts[0].is_stickied, Some(true));
+    assert_eq!(
+        posts[0].crosspost_parent.as_deref(),
+        Some("/r/programming/comments/xyz/orig/")
+    );
+
+    let post_json = r#"[
+        {"kind":"Listing","data":{"children":[{"kind":"t3","data":{"id":"abc123","title":"T","author":"op","subreddit":"rust","created_utc":1735689600,"selftext":"Body"}}]}},
+        {"kind":"Listing","data":{"children":[
+            {"kind":"t1","data":{"id":"c1","parent_id":"t3_abc123","author":"u1","score":10,"created_utc":1735689610,"body":"Top comment","replies":{"kind":"Listing","data":{"children":[
+                {"kind":"t1","data":{"id":"c2","parent_id":"t1_c1","author":"op","score":5,"created_utc":1735689620,"body":"Nested reply","is_submitter":true,"replies":""}}
+            ]}}}},
+            {"kind":"more","data":{"id":"m1","children":["c3","c4"]}}
+        ]}}
+    ]"#;
+    let target = PostTarget {
+        post_id: "abc123".to_owned(),
+        subreddit: Some("rust".to_owned()),
+    };
+    let (post, comments) = parse_reddit_post_json(post_json, &target, 10).unwrap();
+    assert_eq!(post.unwrap().title, "T");
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0].depth, 0);
+    assert_eq!(comments[1].depth, 1);
+    assert_eq!(comments[1].is_submitter, Some(true));
+
+    let atom = r#"<?xml version="1.0" encoding="UTF-8"?><feed><entry><id>t3_abc123</id><title>Rust &amp; Tokio</title><link href="https://www.reddit.com/r/rust/comments/abc123/test/"/><author><name>/u/ferris</name></author><category term="rust"/><updated>2025-01-01T00:00:00+00:00</updated><content type="html">&lt;p&gt;Hello &amp;amp; &lt;b&gt;world&lt;/b&gt;&lt;/p&gt;</content></entry></feed>"#;
+    let feed_posts = parse_reddit_feed_posts_limit(atom, 5).unwrap();
+    assert_eq!(feed_posts.len(), 1);
+    assert_eq!(feed_posts[0].title, "Rust & Tokio");
+    assert_eq!(feed_posts[0].author.as_deref(), Some("ferris"));
+    assert_eq!(
+        feed_posts[0].created_utc.as_deref(),
+        Some("2025-01-01T00:00:00Z")
+    );
+    assert_eq!(feed_posts[0].body, "Hello & world");
+}

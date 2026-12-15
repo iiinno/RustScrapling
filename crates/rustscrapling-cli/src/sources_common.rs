@@ -273,6 +273,7 @@ pub(crate) fn escape_untrusted_markers_cow(input: &str) -> (Cow<'_, str>, usize)
 
 /// Case-insensitively escape untrusted-content boundary markers inside payload
 /// text and return `(escaped_text, collision_count)`.
+#[allow(dead_code)]
 pub fn escape_untrusted_markers(input: &str) -> (String, usize) {
     let (cow, count) = escape_untrusted_markers_cow(input);
     (cow.into_owned(), count)
@@ -1670,6 +1671,415 @@ pub fn extract_structured_page_post(
         metrics: BTreeMap::new(),
         extraction_source: "ogp_meta".to_owned(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-DOM Single-Pass Streaming JSON Scanner (Zero-Alloc Fast Path)
+// ---------------------------------------------------------------------------
+
+/// Lightweight RFC 8259 streaming JSON scanner that parses directly from `&str`
+/// without constructing intermediate `serde_json::Value` DOM trees or `BTreeMap`s.
+/// Unescaped keys and string values borrow directly from the input buffer; ignored
+/// values (nested objects, arrays, strings, numbers) are skipped at raw byte speed.
+pub struct JsonScanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    #[inline]
+    pub fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    pub fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn is_eof(&mut self) -> bool {
+        self.skip_ws();
+        self.pos >= self.bytes.len()
+    }
+
+    #[inline]
+    fn expect_byte(&mut self, expected: u8) -> Result<(), &'static str> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err("unexpected JSON token")
+        }
+    }
+
+    /// Parse a JSON string, borrowing directly when no escape sequences occur.
+    pub fn next_string(&mut self) -> Result<Cow<'a, str>, &'static str> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("expected JSON string");
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let s = &self.src[start..self.pos];
+                self.pos += 1;
+                return Ok(Cow::Borrowed(s));
+            }
+            if b == b'\\' {
+                return self.next_string_escaped(start);
+            }
+            if b < 0x20 {
+                return Err("unescaped control character in JSON string");
+            }
+            self.pos += 1;
+        }
+        Err("unterminated JSON string")
+    }
+
+    fn next_string_escaped(&mut self, start: usize) -> Result<Cow<'a, str>, &'static str> {
+        let mut out = String::with_capacity((self.pos - start) + 32);
+        out.push_str(&self.src[start..self.pos]);
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(Cow::Owned(out));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos).ok_or("unterminated JSON escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.read_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                self.pos += 2;
+                                let low = self.read_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let combined = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            } else {
+                                out.push('\u{FFFD}');
+                            }
+                        } else {
+                            out.push(char::from_u32(code as u32).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                    _ => return Err("invalid JSON escape sequence"),
+                }
+                continue;
+            }
+            if b < 0x20 {
+                return Err("unescaped control character in JSON string");
+            }
+            let chunk_start = self.pos;
+            self.pos += 1;
+            while self.pos < self.bytes.len() {
+                let nb = self.bytes[self.pos];
+                if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push_str(&self.src[chunk_start..self.pos]);
+        }
+        Err("unterminated JSON string")
+    }
+
+    fn read_hex4(&mut self) -> Result<u16, &'static str> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("incomplete \\uXXXX escape");
+        }
+        let hex = &self.src[self.pos..self.pos + 4];
+        self.pos += 4;
+        u16::from_str_radix(hex, 16).map_err(|_| "invalid hex in \\uXXXX escape")
+    }
+
+    fn read_number_slice(&mut self) -> Result<&'a str, &'static str> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        let digit_start = self.pos;
+        while self.pos < self.bytes.len()
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
+        {
+            self.pos += 1;
+        }
+        if self.pos == digit_start {
+            return Err("expected JSON number");
+        }
+        Ok(&self.src[start..self.pos])
+    }
+
+    /// Read an optional string (`null` or non-string returns `Ok(None)` cleanly).
+    pub fn next_opt_string(&mut self) -> Result<Option<Cow<'a, str>>, &'static str> {
+        match self.peek() {
+            Some(b'"') => self.next_string().map(Some),
+            Some(_) => {
+                self.skip_value()?;
+                Ok(None)
+            }
+            None => Err("unexpected EOF"),
+        }
+    }
+
+    /// Read a string or integer ID as a string (returns `None` on null/other).
+    pub fn next_opt_id_string(&mut self) -> Result<Option<Cow<'a, str>>, &'static str> {
+        match self.peek() {
+            Some(b'"') => self.next_string().map(Some),
+            Some(b'0'..=b'9' | b'-') => {
+                let s = self.read_number_slice()?;
+                Ok(Some(Cow::Borrowed(s)))
+            }
+            Some(_) => {
+                self.skip_value()?;
+                Ok(None)
+            }
+            None => Err("unexpected EOF"),
+        }
+    }
+
+    /// Read an optional `i64` (accepts integer, float truncated to i64, or numeric string).
+    pub fn next_opt_i64(&mut self) -> Result<Option<i64>, &'static str> {
+        match self.peek() {
+            Some(b'0'..=b'9' | b'-') => {
+                let s = self.read_number_slice()?;
+                if let Ok(n) = s.parse::<i64>() {
+                    Ok(Some(n))
+                } else if let Ok(f) = s.parse::<f64>() {
+                    Ok(Some(f as i64))
+                } else {
+                    Err("invalid JSON number")
+                }
+            }
+            Some(b'"') => {
+                let s = self.next_string()?;
+                Ok(s.trim().parse::<i64>().ok())
+            }
+            Some(_) => {
+                self.skip_value()?;
+                Ok(None)
+            }
+            None => Err("unexpected EOF"),
+        }
+    }
+
+    /// Read an optional `u64` (accepts non-negative integer, float, or numeric string).
+    pub fn next_opt_u64(&mut self) -> Result<Option<u64>, &'static str> {
+        match self.peek() {
+            Some(b'0'..=b'9') => {
+                let s = self.read_number_slice()?;
+                if let Ok(n) = s.parse::<u64>() {
+                    Ok(Some(n))
+                } else if let Ok(f) = s.parse::<f64>() {
+                    Ok((f >= 0.0).then_some(f as u64))
+                } else {
+                    Err("invalid JSON number")
+                }
+            }
+            Some(b'"') => {
+                let s = self.next_string()?;
+                Ok(s.trim().parse::<u64>().ok())
+            }
+            Some(_) => {
+                self.skip_value()?;
+                Ok(None)
+            }
+            None => Err("unexpected EOF"),
+        }
+    }
+
+    /// Read an optional `f64`.
+    pub fn next_opt_f64(&mut self) -> Result<Option<f64>, &'static str> {
+        match self.peek() {
+            Some(b'0'..=b'9' | b'-') => {
+                let s = self.read_number_slice()?;
+                s.parse::<f64>().map(Some).map_err(|_| "invalid JSON float")
+            }
+            Some(_) => {
+                self.skip_value()?;
+                Ok(None)
+            }
+            None => Err("unexpected EOF"),
+        }
+    }
+
+    /// Read an optional `bool`.
+    pub fn next_opt_bool(&mut self) -> Result<Option<bool>, &'static str> {
+        match self.peek() {
+            Some(b't') if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") => {
+                self.pos += 4;
+                Ok(Some(true))
+            }
+            Some(b'f') if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") => {
+                self.pos += 5;
+                Ok(Some(false))
+            }
+            Some(_) => {
+                self.skip_value()?;
+                Ok(None)
+            }
+            None => Err("unexpected EOF"),
+        }
+    }
+
+    /// Skip any JSON value (object, array, string, number, bool, null) with zero allocations.
+    pub fn skip_value(&mut self) -> Result<(), &'static str> {
+        let mut depth = 0usize;
+        loop {
+            self.skip_ws();
+            let b = *self.bytes.get(self.pos).ok_or("unexpected EOF")?;
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    while self.pos < self.bytes.len() {
+                        let c = self.bytes[self.pos];
+                        if c == b'"' {
+                            self.pos += 1;
+                            break;
+                        }
+                        if c == b'\\' {
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    if self.pos > self.bytes.len() {
+                        return Err("unterminated JSON string");
+                    }
+                }
+                b'{' | b'[' => {
+                    self.pos += 1;
+                    depth += 1;
+                    if depth > 128 {
+                        return Err("JSON nesting too deep");
+                    }
+                    self.skip_ws();
+                    if matches!(self.bytes.get(self.pos), Some(b'}' | b']')) {
+                        self.pos += 1;
+                        depth -= 1;
+                    } else {
+                        continue;
+                    }
+                }
+                b't' if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") => self.pos += 4,
+                b'f' if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") => self.pos += 5,
+                b'n' if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") => self.pos += 4,
+                b'-' | b'0'..=b'9' => {
+                    let _ = self.read_number_slice()?;
+                }
+                _ => return Err("unexpected JSON value byte"),
+            }
+
+            // Close any enclosing containers / consume separators
+            while depth > 0 {
+                self.skip_ws();
+                match self.bytes.get(self.pos) {
+                    Some(b',' | b':') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    Some(b'}' | b']') => {
+                        self.pos += 1;
+                        depth -= 1;
+                    }
+                    _ => return Err("expected separator or closing bracket while skipping JSON"),
+                }
+            }
+            if depth == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Iterate over all fields of a JSON object `{ "k": v, ... }`.
+    /// The callback MUST consume or skip the value for every field.
+    pub fn read_object<F>(&mut self, mut on_field: F) -> Result<(), &'static str>
+    where
+        F: FnMut(&str, &mut Self) -> Result<(), &'static str>,
+    {
+        self.expect_byte(b'{')?;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            let key = self.next_string()?;
+            self.expect_byte(b':')?;
+            on_field(key.as_ref(), self)?;
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err("expected ',' or '}' in JSON object"),
+            }
+        }
+    }
+
+    /// Iterate over all elements of a JSON array `[ v, ... ]`.
+    /// The callback MUST consume or skip each element.
+    pub fn read_array<F>(&mut self, mut on_elem: F) -> Result<(), &'static str>
+    where
+        F: FnMut(&mut Self) -> Result<(), &'static str>,
+    {
+        self.expect_byte(b'[')?;
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            on_elem(self)?;
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err("expected ',' or ']' in JSON array"),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -7,16 +7,21 @@
 //! supports `oldestTweetId` pagination with ID deduplication, and classifies
 //! bot-walls, rate limits, schema drift, and empty responses honestly.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Instant;
 
+use crate::sources_common::JsonScanner;
 use rustscrapling_http::HttpClient;
 use serde_json::{json, Map, Value};
 use url::Url;
 
 use super::commands::SearchLegOutcome;
 use super::http_and_nitter::{build_http_client, fetch_checked};
-use super::parsers::{epoch_to_iso8601, parse_timestamp, value_str, value_str_ref, value_u64};
+use super::parsers::{
+    epoch_to_iso8601, parse_timestamp, value_str, value_str_ref, value_u64, TweetDedupSet,
+};
 use super::*;
 
 pub(super) const DEFAULT_YAHOO_REALTIME_BASE: &str = "https://search.yahoo.co.jp/realtime/search";
@@ -279,6 +284,7 @@ fn value_i64(val: &Value, keys: &[&str]) -> Option<i64> {
     None
 }
 
+#[allow(dead_code)]
 fn extract_yahoo_media(entry: &Value) -> (Vec<String>, Vec<XMediaItem>) {
     let mut urls: Vec<String> = Vec::new();
     let mut items: Vec<XMediaItem> = Vec::new();
@@ -350,6 +356,7 @@ fn extract_yahoo_media(entry: &Value) -> (Vec<String>, Vec<XMediaItem>) {
     (urls, items)
 }
 
+#[allow(dead_code)]
 fn extract_yahoo_card(entry: &Value) -> Option<XCardPreview> {
     let card = entry
         .get("card")
@@ -390,6 +397,7 @@ fn extract_string_list(entry: &Value, key: &str, obj_keys: &[&str]) -> Vec<Strin
     out
 }
 
+#[allow(dead_code)]
 fn extract_display_text(entry: &Value) -> String {
     if let Some(s) = value_str_ref(entry, &["displayText", "display_text", "text"]) {
         return s.to_owned();
@@ -413,10 +421,12 @@ fn extract_display_text(entry: &Value) -> String {
 }
 
 /// Parse a single entry from `props.pageProps.pageData.timeline.entry[]`.
+#[allow(dead_code)]
 pub fn parse_yahoo_entry(entry: &Value, channel: &str) -> Option<XPost> {
     parse_yahoo_entry_inner(entry, channel, 0)
 }
 
+#[allow(dead_code)]
 fn parse_yahoo_entry_inner(entry: &Value, channel: &str, depth: u8) -> Option<XPost> {
     let id = value_str(entry, &["id", "tweetId", "id_str"]).or_else(|| {
         entry
@@ -511,13 +521,545 @@ fn parse_yahoo_entry_inner(entry: &Value, channel: &str, depth: u8) -> Option<XP
     })
 }
 
+// ---------------------------------------------------------------------------
+// Zero-DOM JsonScanner Fast Path for Yahoo! Realtime `__NEXT_DATA__` Timeline
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn trim_cow_opt(s: Cow<'_, str>) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else if t.len() == s.len() {
+        Some(s.into_owned())
+    } else {
+        Some(t.to_owned())
+    }
+}
+
+fn scan_yahoo_display_text(sc: &mut JsonScanner<'_>) -> Result<String, &'static str> {
+    match sc.peek() {
+        Some(b'"') => Ok(sc.next_string()?.trim().to_owned()),
+        Some(b'[') => {
+            let mut out = String::new();
+            sc.read_array(|sc| {
+                match sc.peek() {
+                    Some(b'"') => out.push_str(&sc.next_string()?),
+                    Some(b'{') => {
+                        let mut text: Option<String> = None;
+                        let mut body: Option<String> = None;
+                        sc.read_object(|k, sc| {
+                            match k {
+                                "text" => text = sc.next_opt_string()?.map(Cow::into_owned),
+                                "body" => body = sc.next_opt_string()?.map(Cow::into_owned),
+                                _ => sc.skip_value()?,
+                            }
+                            Ok(())
+                        })?;
+                        if let Some(s) = text.or(body) {
+                            out.push_str(&s);
+                        }
+                    }
+                    _ => sc.skip_value()?,
+                }
+                Ok(())
+            })?;
+            Ok(out)
+        }
+        _ => {
+            sc.skip_value()?;
+            Ok(String::new())
+        }
+    }
+}
+
+fn scan_yahoo_media_array(
+    sc: &mut JsonScanner<'_>,
+) -> Result<(Vec<String>, Vec<XMediaItem>), &'static str> {
+    if sc.peek() != Some(b'[') {
+        sc.skip_value()?;
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut urls: Vec<String> = Vec::new();
+    let mut items: Vec<XMediaItem> = Vec::new();
+
+    let push_media = |urls: &mut Vec<String>,
+                      items: &mut Vec<XMediaItem>,
+                      u: &str,
+                      kind: Option<&str>,
+                      alt_text: Option<&str>,
+                      width: Option<u64>,
+                      height: Option<u64>| {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && !urls.iter().any(|existing| existing == trimmed) {
+            let owned = trimmed.to_owned();
+            urls.push(owned.clone());
+            items.push(XMediaItem {
+                url: owned,
+                kind: kind.map(str::to_owned),
+                alt_text: alt_text
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                width,
+                height,
+            });
+        }
+    };
+
+    sc.read_array(|sc| {
+        match sc.peek() {
+            Some(b'"') => {
+                let s = sc.next_string()?;
+                push_media(&mut urls, &mut items, &s, None, None, None, None);
+            }
+            Some(b'{') => {
+                let mut outer_url: Option<String> = None;
+                let mut outer_kind: Option<String> = None;
+                let mut outer_alt: Option<String> = None;
+                let mut outer_w: Option<u64> = None;
+                let mut outer_h: Option<u64> = None;
+                let mut inner_url: Option<String> = None;
+                let mut inner_kind: Option<String> = None;
+                let mut inner_alt: Option<String> = None;
+                let mut inner_w: Option<u64> = None;
+                let mut inner_h: Option<u64> = None;
+
+                sc.read_object(|k, sc| {
+                    match k {
+                        "url" | "mediaUrl" | "imageUrl" | "thumbnailUrl" | "src"
+                            if outer_url.is_none() =>
+                        {
+                            outer_url = sc.next_opt_string()?.and_then(trim_cow_opt);
+                        }
+                        "type" | "kind" | "mediaType" if outer_kind.is_none() => {
+                            outer_kind = sc.next_opt_string()?.and_then(trim_cow_opt);
+                        }
+                        "altText" | "alt_text" | "alt" if outer_alt.is_none() => {
+                            outer_alt = sc.next_opt_string()?.and_then(trim_cow_opt);
+                        }
+                        "width" => outer_w = sc.next_opt_u64()?,
+                        "height" => outer_h = sc.next_opt_u64()?,
+                        "item" if sc.peek() == Some(b'{') => {
+                            sc.read_object(|ik, sc| {
+                                match ik {
+                                    "mediaUrl" | "url" | "imageUrl" | "thumbnailUrl"
+                                    | "mediaUrlHttps"
+                                        if inner_url.is_none() =>
+                                    {
+                                        inner_url = sc.next_opt_string()?.and_then(trim_cow_opt);
+                                    }
+                                    "type" | "kind" if inner_kind.is_none() => {
+                                        inner_kind = sc.next_opt_string()?.and_then(trim_cow_opt);
+                                    }
+                                    "altText" | "alt_text" | "alt" if inner_alt.is_none() => {
+                                        inner_alt = sc.next_opt_string()?.and_then(trim_cow_opt);
+                                    }
+                                    "width" => inner_w = sc.next_opt_u64()?,
+                                    "height" => inner_h = sc.next_opt_u64()?,
+                                    _ => sc.skip_value()?,
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        _ => sc.skip_value()?,
+                    }
+                    Ok(())
+                })?;
+
+                if let Some(ref u) = outer_url {
+                    push_media(
+                        &mut urls,
+                        &mut items,
+                        u,
+                        outer_kind.as_deref(),
+                        outer_alt.as_deref(),
+                        outer_w,
+                        outer_h,
+                    );
+                }
+                if let Some(ref u) = inner_url {
+                    push_media(
+                        &mut urls,
+                        &mut items,
+                        u,
+                        inner_kind.as_deref().or(outer_kind.as_deref()),
+                        inner_alt.as_deref().or(outer_alt.as_deref()),
+                        inner_w.or(outer_w),
+                        inner_h.or(outer_h),
+                    );
+                }
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok((urls, items))
+}
+
+fn scan_yahoo_card(sc: &mut JsonScanner<'_>) -> Result<Option<XCardPreview>, &'static str> {
+    if sc.peek() != Some(b'{') {
+        sc.skip_value()?;
+        return Ok(None);
+    }
+    let mut title: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut domain: Option<String> = None;
+    let mut image_url: Option<String> = None;
+    sc.read_object(|k, sc| {
+        match k {
+            "title" | "headline" if title.is_none() => {
+                title = sc.next_opt_string()?.and_then(trim_cow_opt);
+            }
+            "description" | "summary" if description.is_none() => {
+                description = sc.next_opt_string()?.and_then(trim_cow_opt);
+            }
+            "url" | "expandedUrl" | "linkUrl" if url.is_none() => {
+                url = sc.next_opt_string()?.and_then(trim_cow_opt);
+            }
+            "domain" | "siteName" if domain.is_none() => {
+                domain = sc.next_opt_string()?.and_then(trim_cow_opt);
+            }
+            "imageUrl" | "thumbnailUrl" | "image" if image_url.is_none() => {
+                image_url = sc.next_opt_string()?.and_then(trim_cow_opt);
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+    if title.is_some() || description.is_some() || url.is_some() {
+        Ok(Some(XCardPreview {
+            title,
+            description,
+            url,
+            domain,
+            image_url,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn scan_yahoo_tag_list(
+    sc: &mut JsonScanner<'_>,
+    prefer_screen_name: bool,
+) -> Result<Vec<String>, &'static str> {
+    if sc.peek() != Some(b'[') {
+        sc.skip_value()?;
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    sc.read_array(|sc| {
+        match sc.peek() {
+            Some(b'"') => {
+                if let Some(s) = trim_cow_opt(sc.next_string()?) {
+                    if !out.iter().any(|e| e == &s) {
+                        out.push(s);
+                    }
+                }
+            }
+            Some(b'{') => {
+                let mut screen_name: Option<String> = None;
+                let mut text: Option<String> = None;
+                let mut tag: Option<String> = None;
+                let mut name: Option<String> = None;
+                sc.read_object(|k, sc| {
+                    match k {
+                        "screenName" => screen_name = sc.next_opt_string()?.and_then(trim_cow_opt),
+                        "text" => text = sc.next_opt_string()?.and_then(trim_cow_opt),
+                        "tag" => tag = sc.next_opt_string()?.and_then(trim_cow_opt),
+                        "name" => name = sc.next_opt_string()?.and_then(trim_cow_opt),
+                        _ => sc.skip_value()?,
+                    }
+                    Ok(())
+                })?;
+                let cand = if prefer_screen_name {
+                    screen_name.or(name).or(text)
+                } else {
+                    text.or(tag).or(name)
+                };
+                if let Some(s) = cand {
+                    if !out.iter().any(|e| e == &s) {
+                        out.push(s);
+                    }
+                }
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn scan_yahoo_entry(
+    sc: &mut JsonScanner<'_>,
+    channel: &str,
+    depth: u8,
+) -> Result<Option<XPost>, &'static str> {
+    if sc.peek() != Some(b'{') {
+        sc.skip_value()?;
+        return Ok(None);
+    }
+    let mut id: Option<String> = None;
+    let mut author_handle: Option<String> = None;
+    let mut author_name: Option<String> = None;
+    let mut text = String::new();
+    let mut fallback_text: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut created_epoch: Option<i64> = None;
+    let mut created_at: Option<String> = None;
+    let mut likes: Option<u64> = None;
+    let mut retweets: Option<u64> = None;
+    let mut replies: Option<u64> = None;
+    let mut lang: Option<String> = None;
+    let mut in_reply_to_id: Option<String> = None;
+    let mut media_urls: Vec<String> = Vec::new();
+    let mut media_items: Vec<XMediaItem> = Vec::new();
+    let mut card: Option<XCardPreview> = None;
+    let mut mentions: Vec<String> = Vec::new();
+    let mut hashtags: Vec<String> = Vec::new();
+    let mut quote: Option<Box<XPost>> = None;
+
+    sc.read_object(|k, sc| {
+        match k {
+            "id" | "tweetId" | "id_str" if id.is_none() => {
+                id = sc.next_opt_id_string()?.and_then(trim_cow_opt);
+            }
+            "screenName" | "screen_name" if author_handle.is_none() => {
+                author_handle = sc.next_opt_string()?.and_then(|s| {
+                    let h = s.trim().trim_start_matches('@');
+                    if h.is_empty() {
+                        None
+                    } else {
+                        Some(h.to_owned())
+                    }
+                });
+            }
+            "name" | "userName" if author_name.is_none() => {
+                author_name = sc.next_opt_string()?.and_then(trim_cow_opt);
+            }
+            "displayText" | "display_text" if text.is_empty() => {
+                text = scan_yahoo_display_text(sc)?;
+            }
+            "text" if fallback_text.is_none() => {
+                fallback_text = sc.next_opt_string()?.and_then(trim_cow_opt);
+            }
+            "url" => url = sc.next_opt_string()?.and_then(trim_cow_opt),
+            "createdAt" | "created_at" if created_at.is_none() => match sc.peek() {
+                Some(b'0'..=b'9' | b'-') => {
+                    if let Some(ep) = sc.next_opt_i64()? {
+                        created_epoch = Some(ep);
+                        created_at = Some(epoch_to_iso8601(ep));
+                    }
+                }
+                Some(b'"') => {
+                    let raw_ts = sc.next_string()?;
+                    let t = raw_ts.trim();
+                    if !t.is_empty() {
+                        if let Ok(ep) = t.parse::<i64>() {
+                            created_epoch = Some(ep);
+                            created_at = Some(epoch_to_iso8601(ep));
+                        } else if let Some((ep, iso)) = parse_timestamp(t) {
+                            created_epoch = Some(ep);
+                            created_at = Some(iso);
+                        } else {
+                            created_at = Some(t.to_owned());
+                        }
+                    }
+                }
+                _ => sc.skip_value()?,
+            },
+            "likesCount" | "likes_count" | "likes" if likes.is_none() => {
+                likes = sc.next_opt_u64()?;
+            }
+            "rtCount" | "rt_count" | "retweets" if retweets.is_none() => {
+                retweets = sc.next_opt_u64()?;
+            }
+            "replyCount" | "reply_count" | "replies" if replies.is_none() => {
+                replies = sc.next_opt_u64()?;
+            }
+            "lang" => lang = sc.next_opt_string()?.and_then(trim_cow_opt),
+            "inReplyTo" | "in_reply_to" | "inReplyToStatusId" if in_reply_to_id.is_none() => {
+                match sc.peek() {
+                    Some(b'{') => {
+                        sc.read_object(|rk, sc| {
+                            if matches!(rk, "id" | "tweetId" | "statusId")
+                                && in_reply_to_id.is_none()
+                            {
+                                in_reply_to_id = sc.next_opt_id_string()?.and_then(trim_cow_opt);
+                            } else {
+                                sc.skip_value()?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    _ => {
+                        in_reply_to_id = sc.next_opt_id_string()?.and_then(trim_cow_opt);
+                    }
+                }
+            }
+            "media" => {
+                let (u, m) = scan_yahoo_media_array(sc)?;
+                media_urls = u;
+                media_items = m;
+            }
+            "card" | "linkCard" | "urlCard" if card.is_none() => {
+                card = scan_yahoo_card(sc)?;
+            }
+            "mentions" => mentions = scan_yahoo_tag_list(sc, true)?,
+            "hashtags" => hashtags = scan_yahoo_tag_list(sc, false)?,
+            "quote" | "quotedTweet" | "quoted_tweet" if depth == 0 && quote.is_none() => {
+                quote = scan_yahoo_entry(sc, channel, 1)?.map(Box::new);
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    if text.is_empty() {
+        if let Some(ft) = fallback_text {
+            text = ft;
+        }
+    }
+    let url = url.unwrap_or_else(|| match &author_handle {
+        Some(h) => format!("https://x.com/{h}/status/{id}"),
+        None => format!("https://x.com/i/status/{id}"),
+    });
+    let has_full_payload = !text.is_empty()
+        && (likes.is_some() || retweets.is_some() || replies.is_some() || author_handle.is_some());
+
+    Ok(Some(XPost {
+        id,
+        url,
+        author_handle,
+        author_name,
+        text,
+        created_at,
+        created_epoch,
+        likes,
+        retweets,
+        replies,
+        lang: lang.or_else(|| Some("ja".to_owned())),
+        in_reply_to_id,
+        media_urls,
+        media_items,
+        card,
+        mentions,
+        hashtags,
+        quote,
+        hydrated: if has_full_payload { Some(true) } else { None },
+        source_channel: Some(channel.to_owned()),
+        kind: Some("post".to_owned()),
+        ..Default::default()
+    }))
+}
+
 /// Parse timeline entries and pagination metadata from Yahoo! Realtime Search HTML.
 pub fn parse_yahoo_timeline_html(
     html: &str,
     channel: &str,
 ) -> Result<YahooTimelinePage, ChannelFailure> {
     let json_str = extract_next_data_json(html)?;
-    let root: Value = serde_json::from_str(json_str).map_err(|e| {
+    let mut sc = JsonScanner::new(json_str);
+    let mut saw_page_data = false;
+    let mut saw_timeline = false;
+    let mut saw_entry = false;
+    let mut posts = Vec::with_capacity(40);
+    let mut seen = TweetDedupSet::with_capacity(40);
+    let mut pagination_params = Vec::new();
+    let mut explicit_has_next: Option<bool> = None;
+    let mut explicit_oldest: Option<String> = None;
+
+    sc.read_object(|k, sc| {
+        if k == "props" && sc.peek() == Some(b'{') {
+            sc.read_object(|pk, sc| {
+                if pk == "pageProps" && sc.peek() == Some(b'{') {
+                    sc.read_object(|ppk, sc| {
+                        if ppk == "pageData" && sc.peek() == Some(b'{') {
+                            saw_page_data = true;
+                            sc.read_object(|pdk, sc| match pdk {
+                                "timeline" if sc.peek() == Some(b'{') => {
+                                    saw_timeline = true;
+                                    sc.read_object(|tk, sc| {
+                                        if tk == "entry" && sc.peek() == Some(b'[') {
+                                            saw_entry = true;
+                                            sc.read_array(|sc| {
+                                                if let Some(post) =
+                                                    scan_yahoo_entry(sc, channel, 0)?
+                                                {
+                                                    if seen.insert(&post.id) {
+                                                        posts.push(post);
+                                                    }
+                                                }
+                                                Ok(())
+                                            })
+                                        } else {
+                                            sc.skip_value()
+                                        }
+                                    })
+                                }
+                                "pagination" if sc.peek() == Some(b'{') => {
+                                    sc.read_object(|pgk, sc| {
+                                        match pgk {
+                                            "hasNext" | "has_next" => {
+                                                explicit_has_next = sc.next_opt_bool()?;
+                                            }
+                                            "params" if sc.peek() == Some(b'{') => {
+                                                sc.read_object(|param_k, sc| {
+                                                    let val_opt = match sc.peek() {
+                                                        Some(b'"') => {
+                                                            Some(sc.next_string()?.into_owned())
+                                                        }
+                                                        Some(b'0'..=b'9' | b'-') => sc
+                                                            .next_opt_id_string()?
+                                                            .map(Cow::into_owned),
+                                                        Some(b't' | b'f') => sc
+                                                            .next_opt_bool()?
+                                                            .map(|b| b.to_string()),
+                                                        _ => {
+                                                            sc.skip_value()?;
+                                                            None
+                                                        }
+                                                    };
+                                                    if let Some(val_str) = val_opt {
+                                                        if param_k == "oldestTweetId"
+                                                            && !val_str.is_empty()
+                                                        {
+                                                            explicit_oldest = Some(val_str);
+                                                        } else {
+                                                            pagination_params.push((
+                                                                param_k.to_owned(),
+                                                                val_str,
+                                                            ));
+                                                        }
+                                                    }
+                                                    Ok(())
+                                                })?;
+                                            }
+                                            _ => sc.skip_value()?,
+                                        }
+                                        Ok(())
+                                    })
+                                }
+                                _ => sc.skip_value(),
+                            })
+                        } else {
+                            sc.skip_value()
+                        }
+                    })
+                } else {
+                    sc.skip_value()
+                }
+            })
+        } else {
+            sc.skip_value()
+        }
+    })
+    .map_err(|e| {
         ChannelFailure::new(
             ChannelFailureKind::SchemaDrift,
             Some(200),
@@ -525,78 +1067,30 @@ pub fn parse_yahoo_timeline_html(
         )
     })?;
 
-    let page_data = root
-        .get("props")
-        .and_then(|p| p.get("pageProps"))
-        .and_then(|p| p.get("pageData"))
-        .ok_or_else(|| {
-            ChannelFailure::new(
-                ChannelFailureKind::SchemaDrift,
-                Some(200),
-                "missing props.pageProps.pageData in Yahoo! Realtime __NEXT_DATA__",
-            )
-        })?;
-
-    let timeline = page_data.get("timeline").ok_or_else(|| {
-        ChannelFailure::new(
+    if !saw_page_data {
+        return Err(ChannelFailure::new(
+            ChannelFailureKind::SchemaDrift,
+            Some(200),
+            "missing props.pageProps.pageData in Yahoo! Realtime __NEXT_DATA__",
+        ));
+    }
+    if !saw_timeline {
+        return Err(ChannelFailure::new(
             ChannelFailureKind::SchemaDrift,
             Some(200),
             "missing pageData.timeline in Yahoo! Realtime __NEXT_DATA__",
-        )
-    })?;
-
-    let entries = timeline
-        .get("entry")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ChannelFailure::new(
-                ChannelFailureKind::SchemaDrift,
-                Some(200),
-                "missing pageData.timeline.entry array in Yahoo! Realtime __NEXT_DATA__",
-            )
-        })?;
-
-    let mut posts = Vec::with_capacity(entries.len());
-    let mut seen = HashSet::with_capacity(entries.len());
-    for item in entries {
-        if let Some(post) = parse_yahoo_entry(item, channel) {
-            if seen.insert(post.id.clone()) {
-                posts.push(post);
-            }
-        }
+        ));
+    }
+    if !saw_entry {
+        return Err(ChannelFailure::new(
+            ChannelFailureKind::SchemaDrift,
+            Some(200),
+            "missing pageData.timeline.entry array in Yahoo! Realtime __NEXT_DATA__",
+        ));
     }
 
-    let mut pagination_params = Vec::new();
-    let mut has_next = !posts.is_empty();
-    let mut explicit_oldest: Option<String> = None;
+    let has_next = explicit_has_next.unwrap_or(!posts.is_empty());
 
-    if let Some(pag) = page_data.get("pagination") {
-        if let Some(flag) = pag
-            .get("hasNext")
-            .or_else(|| pag.get("has_next"))
-            .and_then(Value::as_bool)
-        {
-            has_next = flag;
-        }
-        if let Some(params_obj) = pag.get("params").and_then(Value::as_object) {
-            for (k, v) in params_obj {
-                let val_str = match v {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    _ => continue,
-                };
-                if k == "oldestTweetId" && !val_str.is_empty() {
-                    explicit_oldest = Some(val_str);
-                    continue;
-                }
-                pagination_params.push((k.clone(), val_str));
-            }
-        }
-    }
-
-    // Oldest tweet ID: prefer explicit pagination oldestTweetId if non-empty,
-    // otherwise pick the numerically smallest snowflake ID (or last entry's ID).
     let oldest_tweet_id = explicit_oldest.or_else(|| {
         let min_numeric = posts
             .iter()
@@ -752,36 +1246,40 @@ pub(super) async fn run_yahoo_realtime_timeline_leg(
     limit: usize,
     media_image: bool,
     channel: &str,
+    shared_client: Option<&Arc<HttpClient>>,
 ) -> SearchLegOutcome {
     let mut attempts = Vec::new();
-    let client = match build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes) {
-        Ok(c) => c,
-        Err(e) => {
-            attempts.push(ChannelAttempt {
-                channel: channel.to_owned(),
-                target: cfg.yahoo_realtime_base_url.clone(),
-                status: None,
-                outcome: "failed".to_owned(),
-                error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
-                elapsed_ms: 0,
-                detail: Some(e),
-            });
-            return SearchLegOutcome {
-                posts: Vec::new(),
-                succeeded: false,
-                instance: Some(cfg.yahoo_realtime_base_url.clone()),
-                query_decomposed: false,
-                sub_queries_used: Vec::new(),
-                attempts,
-            };
-        }
+    let client: Arc<HttpClient> = match shared_client {
+        Some(c) => Arc::clone(c),
+        None => match build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                attempts.push(ChannelAttempt {
+                    channel: channel.to_owned(),
+                    target: cfg.yahoo_realtime_base_url.clone(),
+                    status: None,
+                    outcome: "failed".to_owned(),
+                    error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
+                    elapsed_ms: 0,
+                    detail: Some(e),
+                });
+                return SearchLegOutcome {
+                    posts: Vec::new(),
+                    succeeded: false,
+                    instance: Some(cfg.yahoo_realtime_base_url.clone()),
+                    query_decomposed: false,
+                    sub_queries_used: Vec::new(),
+                    attempts,
+                };
+            }
+        },
     };
 
     // Each Yahoo! Realtime page typically returns ~20-40 entries.
     // Cap pages generously enough to cover `--limit 50`..`200` without runaway loops.
     let max_pages = (limit.div_ceil(20) + 1).clamp(1, 10);
-    let mut collected: Vec<XPost> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut collected: Vec<XPost> = Vec::with_capacity(limit.min(200));
+    let mut seen_ids = TweetDedupSet::with_capacity(limit.min(200));
     let mut seen_oldest_ids: HashSet<String> = HashSet::new();
     let mut next_params: Vec<(String, String)> = Vec::new();
     let mut next_oldest: Option<String> = None;
@@ -825,7 +1323,7 @@ pub(super) async fn run_yahoo_realtime_timeline_leg(
                     let page_count = page.posts.len();
                     let mut newly_added = 0usize;
                     for post in page.posts {
-                        if seen_ids.insert(post.id.clone()) {
+                        if seen_ids.insert(&post.id) {
                             collected.push(post);
                             newly_added += 1;
                         }

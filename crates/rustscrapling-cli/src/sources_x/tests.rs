@@ -2144,3 +2144,155 @@ fn bench_l3_01_x_ladder() {
         hotpath_us_per_iter,
     );
 }
+
+#[test]
+#[ignore = "Run with --release -- --ignored --nocapture for L5-09 Before/After benchmarks"]
+fn bench_l5_09_x_yahoo_batch() {
+    use super::yahoo_realtime::parse_yahoo_timeline_html;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // 100-tweet Yahoo Realtime __NEXT_DATA__ HTML payload (with 20% duplicate IDs)
+    let entries: Vec<Value> = (0..120)
+        .map(|i| {
+            let id = 1_890_000_000_000_000_000u64 + (i % 100) as u64;
+            json!({
+                "id": id.to_string(),
+                "displayTextBody": format!("Rust async performance update #{i} #rustlang @ferris_dev"),
+                "screenName": format!("dev_{}", i % 50),
+                "name": format!("Developer {}", i % 50),
+                "createdAt": 1_765_426_200 + i as i64,
+                "likesCount": i * 3,
+                "rtCount": i,
+                "replyCount": i % 5,
+                "url": format!("https://x.com/dev_{}/status/{id}", i % 50),
+                "media": [{ "item": { "mediaUrl": format!("https://pbs.twimg.com/media/img_{i}.jpg") } }]
+            })
+        })
+        .collect();
+    let next_data = json!({
+        "props": {
+            "pageProps": {
+                "pageData": {
+                    "timeline": {
+                        "entry": entries
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let yahoo_html = format!(
+        r#"<!doctype html><html><head><title>Yahoo Realtime</title></head><body><script id="__NEXT_DATA__" type="application/json">{next_data}</script></body></html>"#
+    );
+
+    let batch_posts: Vec<XPost> = (0..100)
+        .map(|i| XPost {
+            id: format!("{}", 1_890_000_000_000_000_000u64 + i as u64),
+            url: format!(
+                "https://x.com/dev_{i}/status/{}",
+                1_890_000_000_000_000_000u64 + i as u64
+            ),
+            author_handle: Some(format!("dev_{i}")),
+            author_name: Some(format!("Developer {i}")),
+            text: format!("Clean tweet body #{i} discussing Rust & Tokio performance."),
+            created_at: Some(format!("2026-12-11T04:{:02}:00Z", i % 60)),
+            created_epoch: Some(1_765_426_200 + i as i64 * 10),
+            mentions: vec!["@ferris".to_owned(), "@rustlang".to_owned()],
+            hashtags: vec!["#rust".to_owned(), "#perf".to_owned()],
+            in_reply_to_handle: Some("parent_dev".to_owned()),
+            media_items: vec![XMediaItem {
+                url: format!("https://pbs.twimg.com/media/{i}.jpg"),
+                kind: Some("photo".to_owned()),
+                alt_text: Some("Benchmark chart".to_owned()),
+                width: Some(1200),
+                height: Some(675),
+            }],
+            card: Some(XCardPreview {
+                title: Some("RustScrapling Benchmarks".to_owned()),
+                description: Some("Sub-second social live acquisition".to_owned()),
+                url: Some("https://github.com/iiinno/RustScrapling".to_owned()),
+                domain: Some("github.com".to_owned()),
+                image_url: None,
+            }),
+            ..Default::default()
+        })
+        .collect();
+
+    let iters = 500;
+    let t_yahoo = Instant::now();
+    for _ in 0..iters {
+        let page = parse_yahoo_timeline_html(black_box(&yahoo_html), "yahoo_realtime").unwrap();
+        black_box(page.posts.len());
+    }
+    let yahoo_us = t_yahoo.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+    let t_san = Instant::now();
+    for _ in 0..iters {
+        let mut batch = batch_posts.clone();
+        let mut total = 0usize;
+        for p in &mut batch {
+            total += sanitize_post(p, false);
+        }
+        let fresh = compute_freshness(&batch);
+        black_box((total, fresh));
+    }
+    let sanitize_100_us = t_san.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+
+    eprintln!(
+        "\n[BENCH L5-09 X/YAHOO]\n  yahoo_100_next_data_us = {:.2} us/op\n  sanitize_fresh_100_us  = {:.2} us/op\n",
+        yahoo_us, sanitize_100_us
+    );
+}
+
+#[test]
+fn l5_09_x_tweet_dedup_set_and_zero_alloc_sanitize() {
+    let mut set = TweetDedupSet::with_capacity(16);
+    assert!(set.insert("1900000000000000001"));
+    assert!(!set.insert("1900000000000000001"));
+    assert!(set.insert("1900000000000000002"));
+    assert!(set.insert("https://x.com/rustlang/status/custom-slug"));
+    assert!(!set.insert("https://x.com/rustlang/status/custom-slug"));
+
+    let mut post = XPost {
+        id: "1900000000000000001".to_owned(),
+        url: "https://x.com/rustlang/status/1900000000000000001".to_owned(),
+        author_handle: Some("rustlang".to_owned()),
+        author_name: Some("Rust Language".to_owned()),
+        text: "Clean tweet text without control chars".to_owned(),
+        created_at: Some("2025-03-01T12:00:00Z".to_owned()),
+        created_epoch: Some(1_740_830_400),
+        ..Default::default()
+    };
+    assert!(!set.insert_post(&post));
+    assert_eq!(sanitize_post(&mut post, false), 0);
+    assert_eq!(
+        compute_freshness(&[post]).as_deref(),
+        Some("2025-03-01T12:00:00Z")
+    );
+}
+
+#[test]
+fn l5_09_x_yahoo_typed_timeline_100_batch_dedup() {
+    let mut entries = Vec::with_capacity(102);
+    for i in 0..100u64 {
+        let id = 1_900_000_000_000_000_000u64 + i;
+        entries.push(format!(
+            r#"{{"id":"{id}","screenName":"user_{i}","name":"User {i}","displayText":"Rust #{i}","createdAt":{},"likesCount":{},"rtCount":1,"replyCount":0,"hashtags":[{{"text":"rust"}}]}}"#,
+            1_740_000_000 + i,
+            i * 2
+        ));
+    }
+    // Duplicate entries should be deduplicated by TweetDedupSet
+    entries.push(entries[0].clone());
+    entries.push(entries[1].clone());
+    let html = format!(
+        r#"<html><script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{{"pageData":{{"timeline":{{"entry":[{}]}},"pagination":{{"hasNext":true,"params":{{"p":"rust","oldestTweetId":"1900000000000000000"}}}}}}}}}}}}</script></html>"#,
+        entries.join(",")
+    );
+    let page = parse_yahoo_timeline_html(&html, "yahoo_realtime").unwrap();
+    assert_eq!(page.posts.len(), 100);
+    assert!(page.has_next);
+    assert_eq!(page.oldest_tweet_id.as_deref(), Some("1900000000000000000"));
+    assert_eq!(page.posts[0].hashtags, vec!["rust".to_owned()]);
+}

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
@@ -12,13 +13,138 @@ use super::render_and_cache::*;
 use super::*;
 use crate::sources_common::{
     decode_xml_entities, extract_xml_blocks, extract_xml_tag_attr as extract_xml_attr, strip_cdata,
+    JsonScanner,
 };
 
 // ---------------------------------------------------------------------------
-// XML (Atom / RSS 2.0) Parser
+// XML (Atom / RSS 2.0) Parser — Single-Pass Streaming Scanner
 // ---------------------------------------------------------------------------
 
+/// Find the first ASCII case-insensitive occurrence of `needle` (must be ASCII) in `haystack`.
+#[inline]
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    if n.len() > h.len() {
+        return None;
+    }
+    let first_l = n[0].to_ascii_lowercase();
+    let first_u = n[0].to_ascii_uppercase();
+    let mut i = 0usize;
+    let end = h.len() - n.len();
+    while i <= end {
+        let b = h[i];
+        if (b == first_l || b == first_u) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-alloc iterator over `<tag ...>inner</tag>` blocks without pre-allocating a `Vec`.
+struct XmlBlockIter<'a> {
+    rest: &'a str,
+    open_prefix: &'static str,
+    close_tag: &'static str,
+}
+
+impl<'a> XmlBlockIter<'a> {
+    fn new(xml: &'a str, open_prefix: &'static str, close_tag: &'static str) -> Self {
+        Self {
+            rest: xml,
+            open_prefix,
+            close_tag,
+        }
+    }
+}
+
+impl<'a> Iterator for XmlBlockIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let prefix_len = self.open_prefix.len();
+        let close_len = self.close_tag.len();
+        loop {
+            let start = find_ascii_ci(self.rest, self.open_prefix)?;
+            let after_name = start + prefix_len;
+            let bytes = self.rest.as_bytes();
+            let boundary_ok = bytes
+                .get(after_name)
+                .is_some_and(|&b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'));
+            if !boundary_ok {
+                self.rest = &self.rest[after_name..];
+                continue;
+            }
+            let gt_rel = self.rest[after_name..].find('>')?;
+            let open_end = after_name + gt_rel;
+            let tag_header = &self.rest[start..=open_end];
+            if tag_header.ends_with("/>") {
+                self.rest = &self.rest[open_end + 1..];
+                continue;
+            }
+            let inner_start = open_end + 1;
+            let close_rel = find_ascii_ci(&self.rest[inner_start..], self.close_tag)?;
+            let inner = &self.rest[inner_start..inner_start + close_rel];
+            self.rest = &self.rest[inner_start + close_rel + close_len..];
+            return Some(inner);
+        }
+    }
+}
+
+/// Extract the first `<tag ...>inner</tag>` slice directly without allocating a `Vec`.
+#[inline]
+fn extract_first_xml_slice<'a>(
+    xml: &'a str,
+    open_prefix: &str,
+    close_tag: &str,
+) -> Option<&'a str> {
+    let mut rest = xml;
+    let prefix_len = open_prefix.len();
+    loop {
+        let start = find_ascii_ci(rest, open_prefix)?;
+        let after_name = start + prefix_len;
+        let bytes = rest.as_bytes();
+        let boundary_ok = bytes
+            .get(after_name)
+            .is_some_and(|&b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'));
+        if !boundary_ok {
+            rest = &rest[after_name..];
+            continue;
+        }
+        let gt_rel = rest[after_name..].find('>')?;
+        let open_end = after_name + gt_rel;
+        if rest[start..=open_end].ends_with("/>") {
+            rest = &rest[open_end + 1..];
+            continue;
+        }
+        let inner_start = open_end + 1;
+        let close_rel = find_ascii_ci(&rest[inner_start..], close_tag)?;
+        return Some(strip_cdata(&rest[inner_start..inner_start + close_rel]).trim());
+    }
+}
+
+/// Decode XML entities only when `&` is present (avoids extra scan on clean strings).
+#[inline]
+fn decode_xml_cow(s: &str) -> Cow<'_, str> {
+    if s.as_bytes().contains(&b'&') {
+        Cow::Owned(decode_xml_entities(s))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 pub(super) fn parse_reddit_feed_posts(xml: &str) -> Result<Vec<RawPost>, ChannelFailure> {
+    parse_reddit_feed_posts_limit(xml, usize::MAX)
+}
+
+pub(super) fn parse_reddit_feed_posts_limit(
+    xml: &str,
+    limit: usize,
+) -> Result<Vec<RawPost>, ChannelFailure> {
     if !contains_ascii_ci(xml, "<feed") && !contains_ascii_ci(xml, "<rss") {
         return Err(ChannelFailure::new(
             FailureKind::ParseError,
@@ -27,15 +153,22 @@ pub(super) fn parse_reddit_feed_posts(xml: &str) -> Result<Vec<RawPost>, Channel
         ));
     }
 
-    let mut posts = Vec::new();
+    let cap = limit.min(64);
+    let mut posts = Vec::with_capacity(cap);
     if contains_ascii_ci(xml, "<entry") {
-        for block in extract_xml_blocks(xml, "entry") {
+        for block in XmlBlockIter::new(xml, "<entry", "</entry>") {
+            if posts.len() >= limit {
+                break;
+            }
             if let Some(post) = parse_atom_entry(block) {
                 posts.push(post);
             }
         }
     } else if contains_ascii_ci(xml, "<item") {
-        for block in extract_xml_blocks(xml, "item") {
+        for block in XmlBlockIter::new(xml, "<item", "</item>") {
+            if posts.len() >= limit {
+                break;
+            }
             if let Some(post) = parse_rss_item(block) {
                 posts.push(post);
             }
@@ -92,44 +225,59 @@ pub(super) fn parse_reddit_comments_feed(
 }
 
 pub(super) fn parse_atom_entry(block: &str) -> Option<RawPost> {
-    let title = extract_xml_text(block, "title")
-        .map(|s| decode_xml_entities(&s))
+    let title = extract_first_xml_slice(block, "<title", "</title>")
+        .map(|s| decode_xml_cow(s).into_owned())
         .unwrap_or_default();
     let link = extract_xml_attr(block, "link", "href")
-        .or_else(|| extract_xml_text(block, "link"))
-        .map(|s| decode_xml_entities(&s))
+        .map(|s| decode_xml_cow(&s).into_owned())
+        .or_else(|| {
+            extract_first_xml_slice(block, "<link", "</link>")
+                .map(|s| decode_xml_cow(s).into_owned())
+        })
         .unwrap_or_default();
     if title.is_empty() && link.is_empty() {
         return None;
     }
 
-    let raw_id = extract_xml_text(block, "id").map(|s| decode_xml_entities(&s));
+    let raw_id = extract_first_xml_slice(block, "<id", "</id>");
     let id = extract_post_id_from_url(&link).or_else(|| {
-        raw_id
-            .as_deref()
-            .and_then(|s| s.strip_prefix("t3_").or_else(|| s.strip_prefix("t1_")))
-            .map(str::to_owned)
-            .or(raw_id)
+        raw_id.map(|s| {
+            let decoded = decode_xml_cow(s);
+            decoded
+                .strip_prefix("t3_")
+                .or_else(|| decoded.strip_prefix("t1_"))
+                .unwrap_or(decoded.as_ref())
+                .to_owned()
+        })
     });
 
-    let author = extract_xml_blocks(block, "author")
-        .into_iter()
-        .next()
-        .and_then(|a| extract_xml_text(a, "name"))
-        .map(|s| decode_xml_entities(&s).trim_start_matches("/u/").to_owned());
+    let author = extract_first_xml_slice(block, "<author", "</author>")
+        .and_then(|a| extract_first_xml_slice(a, "<name", "</name>"))
+        .map(|s| {
+            let decoded = decode_xml_cow(s);
+            decoded.trim_start_matches("/u/").to_owned()
+        });
 
     let subreddit = extract_xml_attr(block, "category", "term")
-        .map(|s| decode_xml_entities(&s))
+        .map(|s| decode_xml_cow(&s).into_owned())
         .or_else(|| extract_subreddit_from_url(&link));
 
-    let created_utc = extract_xml_text(block, "updated")
-        .or_else(|| extract_xml_text(block, "published"))
-        .map(|s| normalize_timestamp_str(&decode_xml_entities(&s)));
+    let created_utc = extract_first_xml_slice(block, "<updated", "</updated>")
+        .or_else(|| extract_first_xml_slice(block, "<published", "</published>"))
+        .map(|s| {
+            let decoded = decode_xml_cow(s);
+            normalize_timestamp_str(&decoded)
+        });
 
-    let content_raw = extract_xml_text(block, "content")
-        .or_else(|| extract_xml_text(block, "summary"))
-        .unwrap_or_default();
-    let body = html_to_plain_text(&decode_xml_entities(&content_raw));
+    let content_raw = extract_first_xml_slice(block, "<content", "</content>")
+        .or_else(|| extract_first_xml_slice(block, "<summary", "</summary>"))
+        .unwrap_or("");
+    let body = if content_raw.is_empty() {
+        String::new()
+    } else {
+        let decoded = decode_xml_cow(content_raw);
+        html_to_plain_text(&decoded)
+    };
 
     let permalink = extract_permalink_from_url(&link);
 
@@ -149,28 +297,39 @@ pub(super) fn parse_atom_entry(block: &str) -> Option<RawPost> {
 }
 
 pub(super) fn parse_rss_item(block: &str) -> Option<RawPost> {
-    let title = extract_xml_text(block, "title")
-        .map(|s| decode_xml_entities(&s))
+    let title = extract_first_xml_slice(block, "<title", "</title>")
+        .map(|s| decode_xml_cow(s).into_owned())
         .unwrap_or_default();
-    let link = extract_xml_text(block, "link")
-        .map(|s| decode_xml_entities(&s))
+    let link = extract_first_xml_slice(block, "<link", "</link>")
+        .map(|s| decode_xml_cow(s).into_owned())
         .unwrap_or_default();
     if title.is_empty() && link.is_empty() {
         return None;
     }
 
-    let id = extract_post_id_from_url(&link)
-        .or_else(|| extract_xml_text(block, "guid").map(|s| decode_xml_entities(&s)));
-    let author = extract_xml_text(block, "author")
-        .or_else(|| extract_xml_text(block, "dc:creator"))
-        .map(|s| decode_xml_entities(&s).trim_start_matches("/u/").to_owned());
-    let subreddit = extract_xml_text(block, "category")
-        .map(|s| decode_xml_entities(&s))
+    let id = extract_post_id_from_url(&link).or_else(|| {
+        extract_first_xml_slice(block, "<guid", "</guid>").map(|s| decode_xml_cow(s).into_owned())
+    });
+    let author = extract_first_xml_slice(block, "<author", "</author>")
+        .or_else(|| extract_first_xml_slice(block, "<dc:creator", "</dc:creator>"))
+        .map(|s| {
+            let decoded = decode_xml_cow(s);
+            decoded.trim_start_matches("/u/").to_owned()
+        });
+    let subreddit = extract_first_xml_slice(block, "<category", "</category>")
+        .map(|s| decode_xml_cow(s).into_owned())
         .or_else(|| extract_subreddit_from_url(&link));
-    let created_utc = extract_xml_text(block, "pubDate")
-        .map(|s| normalize_timestamp_str(&decode_xml_entities(&s)));
-    let desc = extract_xml_text(block, "description").unwrap_or_default();
-    let body = html_to_plain_text(&decode_xml_entities(&desc));
+    let created_utc = extract_first_xml_slice(block, "<pubDate", "</pubDate>").map(|s| {
+        let decoded = decode_xml_cow(s);
+        normalize_timestamp_str(&decoded)
+    });
+    let desc = extract_first_xml_slice(block, "<description", "</description>").unwrap_or("");
+    let body = if desc.is_empty() {
+        String::new()
+    } else {
+        let decoded = decode_xml_cow(desc);
+        html_to_plain_text(&decoded)
+    };
     let permalink = extract_permalink_from_url(&link);
 
     Some(RawPost {
@@ -188,30 +347,100 @@ pub(super) fn parse_rss_item(block: &str) -> Option<RawPost> {
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
     let raw = extract_xml_blocks(xml, tag).into_iter().next()?;
     Some(strip_cdata(raw).trim().to_owned())
 }
 
+/// Single-pass HTML-to-plain-text + entity decode + whitespace collapse.
 pub(super) fn html_to_plain_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
+    let mut out = String::with_capacity(html.len().min(4096));
+    let bytes = html.as_bytes();
     let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                if !out.ends_with([' ', '\n']) && !out.is_empty() {
-                    out.push(' ');
-                }
+    let mut prev_space = false;
+    let mut i = 0usize;
+
+    let push_collapsed = |out: &mut String, prev_space: &mut bool, ch: char| {
+        if ch == '\n' {
+            if out.ends_with(' ') {
+                out.pop();
             }
-            '>' => {
+            if !out.ends_with("\n\n") && !out.is_empty() {
+                out.push('\n');
+            }
+            *prev_space = false;
+        } else if ch.is_whitespace() {
+            if !*prev_space && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+                *prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            *prev_space = false;
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_tag {
+            if b == b'>' {
                 in_tag = false;
             }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+            i += 1;
+            continue;
+        }
+        if b == b'<' {
+            in_tag = true;
+            if !prev_space && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            if let Some(semi_rel) = bytes[i + 1..bytes.len().min(i + 12)]
+                .iter()
+                .position(|&c| c == b';')
+            {
+                let entity = &html[i + 1..i + 1 + semi_rel];
+                let decoded_char = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" | "#x27" => Some('\''),
+                    "nbsp" | "#160" | "#xA0" | "#xa0" => Some(' '),
+                    s if s.starts_with("#x") || s.starts_with("#X") => {
+                        u32::from_str_radix(&s[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded_char {
+                    push_collapsed(&mut out, &mut prev_space, ch);
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        if b < 0x80 {
+            push_collapsed(&mut out, &mut prev_space, b as char);
+            i += 1;
+        } else {
+            let ch = html[i..].chars().next().unwrap();
+            push_collapsed(&mut out, &mut prev_space, ch);
+            i += ch.len_utf8();
         }
     }
-    collapse_whitespace(&decode_xml_entities(&out))
+
+    while out.ends_with([' ', '\n']) {
+        out.pop();
+    }
+    out
 }
 
 pub(super) fn collapse_whitespace(input: &str) -> String {
@@ -862,7 +1091,7 @@ pub(super) fn url_matches_reddit(url: &str, subreddit: Option<&str>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Reddit Official / old.reddit.com JSON Parser (Listing + Post/Comment Tree)
+// Reddit Official / old.reddit.com JSON Parser (Zero-DOM JsonScanner Fast Path)
 // ---------------------------------------------------------------------------
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {
@@ -901,84 +1130,343 @@ fn extract_crosspost_parent(data: &Value) -> Option<String> {
         .or_else(|| non_empty_str(data.get("crosspost_parent")))
 }
 
-fn parse_reddit_json_post_data(data: &Value) -> Option<RawPost> {
-    let title = data
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let id = data.get("id").and_then(Value::as_str).map(str::to_owned);
-    let subreddit = data
-        .get("subreddit")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            data.get("subreddit_name_prefixed")
-                .and_then(Value::as_str)
-                .map(|s| s.trim_start_matches("r/").to_owned())
-        });
-    let permalink = data
-        .get("permalink")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| match (subreddit.as_deref(), id.as_deref()) {
-            (Some(sub), Some(pid)) => Some(format!("/r/{sub}/comments/{pid}/")),
-            _ => None,
-        });
-    let url = data
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+#[inline]
+fn trim_cow_non_empty(s: Cow<'_, str>) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == s.len() {
+        Some(s.into_owned())
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn scan_reddit_timestamp(sc: &mut JsonScanner<'_>) -> Result<Option<String>, &'static str> {
+    match sc.peek() {
+        Some(b'0'..=b'9' | b'-') => Ok(sc.next_opt_i64()?.map(unix_secs_to_iso_utc)),
+        Some(b'"') => {
+            let s = sc.next_string()?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if let Ok(n) = trimmed.parse::<i64>() {
+                Ok(Some(unix_secs_to_iso_utc(n)))
+            } else {
+                Ok(Some(normalize_timestamp_str(trimmed)))
+            }
+        }
+        Some(_) => {
+            sc.skip_value()?;
+            Ok(None)
+        }
+        None => Err("unexpected EOF"),
+    }
+}
+
+fn scan_media_video_fallback(sc: &mut JsonScanner<'_>) -> Result<Option<String>, &'static str> {
+    if sc.peek() != Some(b'{') {
+        sc.skip_value()?;
+        return Ok(None);
+    }
+    let mut found: Option<String> = None;
+    sc.read_object(|k, sc| {
+        if k == "reddit_video" && sc.peek() == Some(b'{') {
+            sc.read_object(|vk, sc| {
+                if vk == "fallback_url" {
+                    if let Some(s) = sc.next_opt_string()? {
+                        let d = decode_xml_cow(s.trim());
+                        if !d.is_empty() {
+                            found = Some(d.into_owned());
+                        }
+                    }
+                } else {
+                    sc.skip_value()?;
+                }
+                Ok(())
+            })
+        } else {
+            sc.skip_value()
+        }
+    })?;
+    Ok(found)
+}
+
+fn scan_preview_source_url(sc: &mut JsonScanner<'_>) -> Result<Option<String>, &'static str> {
+    if sc.peek() != Some(b'{') {
+        sc.skip_value()?;
+        return Ok(None);
+    }
+    let mut found: Option<String> = None;
+    sc.read_object(|k, sc| {
+        if k == "images" && sc.peek() == Some(b'[') {
+            let mut first = true;
+            sc.read_array(|sc| {
+                if first && sc.peek() == Some(b'{') {
+                    first = false;
+                    sc.read_object(|ik, sc| {
+                        if ik == "source" && sc.peek() == Some(b'{') {
+                            sc.read_object(|sk, sc| {
+                                if sk == "url" {
+                                    if let Some(s) = sc.next_opt_string()? {
+                                        let d = decode_xml_cow(s.trim());
+                                        if !d.is_empty() {
+                                            found = Some(d.into_owned());
+                                        }
+                                    }
+                                } else {
+                                    sc.skip_value()?;
+                                }
+                                Ok(())
+                            })
+                        } else {
+                            sc.skip_value()
+                        }
+                    })
+                } else {
+                    first = false;
+                    sc.skip_value()
+                }
+            })
+        } else {
+            sc.skip_value()
+        }
+    })?;
+    Ok(found)
+}
+
+fn scan_crosspost_list_permalink(sc: &mut JsonScanner<'_>) -> Result<Option<String>, &'static str> {
+    if sc.peek() != Some(b'[') {
+        sc.skip_value()?;
+        return Ok(None);
+    }
+    let mut found: Option<String> = None;
+    let mut first = true;
+    sc.read_array(|sc| {
+        if first && sc.peek() == Some(b'{') {
+            first = false;
+            sc.read_object(|k, sc| {
+                if k == "permalink" {
+                    if let Some(s) = sc.next_opt_string()? {
+                        found = trim_cow_non_empty(s);
+                    }
+                } else {
+                    sc.skip_value()?;
+                }
+                Ok(())
+            })
+        } else {
+            first = false;
+            sc.skip_value()
+        }
+    })?;
+    Ok(found)
+}
+
+fn scan_reddit_post_data(sc: &mut JsonScanner<'_>) -> Result<Option<RawPost>, &'static str> {
+    if sc.peek() != Some(b'{') {
+        sc.skip_value()?;
+        return Ok(None);
+    }
+    let mut id: Option<String> = None;
+    let mut title = String::new();
+    let mut author: Option<String> = None;
+    let mut subreddit: Option<String> = None;
+    let mut subreddit_prefixed: Option<String> = None;
+    let mut permalink: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut url_dest: Option<String> = None;
+    let mut score: Option<i64> = None;
+    let mut num_comments: Option<u64> = None;
+    let mut created_utc: Option<String> = None;
+    let mut body = String::new();
+    let mut flair: Option<String> = None;
+    let mut upvote_ratio: Option<f64> = None;
+    let mut awards: Option<u64> = None;
+    let mut is_nsfw: Option<bool> = None;
+    let mut is_spoiler: Option<bool> = None;
+    let mut is_stickied: Option<bool> = None;
+    let mut domain: Option<String> = None;
+    let mut post_hint: Option<String> = None;
+    let mut secure_media_url: Option<String> = None;
+    let mut media_video_url: Option<String> = None;
+    let mut preview_url: Option<String> = None;
+    let mut crosspost_list_perm: Option<String> = None;
+    let mut crosspost_parent_id: Option<String> = None;
+
+    sc.read_object(|k, sc| {
+        match k {
+            "id" => id = sc.next_opt_string()?.map(Cow::into_owned),
+            "title" => {
+                if let Some(s) = sc.next_opt_string()? {
+                    title = s.into_owned();
+                }
+            }
+            "author" => author = sc.next_opt_string()?.map(Cow::into_owned),
+            "subreddit" => subreddit = sc.next_opt_string()?.map(Cow::into_owned),
+            "subreddit_name_prefixed" => {
+                subreddit_prefixed = sc
+                    .next_opt_string()?
+                    .map(|s| s.trim_start_matches("r/").to_owned());
+            }
+            "permalink" => permalink = sc.next_opt_string()?.map(Cow::into_owned),
+            "url" => url = sc.next_opt_string()?.map(Cow::into_owned),
+            "url_overridden_by_dest" => {
+                url_dest = sc.next_opt_string()?.and_then(trim_cow_non_empty);
+            }
+            "score" => score = sc.next_opt_i64()?,
+            "num_comments" => num_comments = sc.next_opt_u64()?,
+            "created_utc" => created_utc = scan_reddit_timestamp(sc)?,
+            "selftext" => {
+                if let Some(s) = sc.next_opt_string()? {
+                    body = s.into_owned();
+                }
+            }
+            "link_flair_text" => flair = sc.next_opt_string()?.and_then(trim_cow_non_empty),
+            "upvote_ratio" => upvote_ratio = sc.next_opt_f64()?,
+            "total_awards_received" => awards = sc.next_opt_u64()?.filter(|&n| n > 0),
+            "over_18" => is_nsfw = sc.next_opt_bool()?,
+            "spoiler" => is_spoiler = sc.next_opt_bool()?,
+            "stickied" => is_stickied = sc.next_opt_bool()?,
+            "domain" => domain = sc.next_opt_string()?.and_then(trim_cow_non_empty),
+            "post_hint" => post_hint = sc.next_opt_string()?.map(Cow::into_owned),
+            "secure_media" => secure_media_url = scan_media_video_fallback(sc)?,
+            "media" => media_video_url = scan_media_video_fallback(sc)?,
+            "preview" => preview_url = scan_preview_source_url(sc)?,
+            "crosspost_parent_list" => crosspost_list_perm = scan_crosspost_list_permalink(sc)?,
+            "crosspost_parent" => {
+                crosspost_parent_id = sc.next_opt_string()?.and_then(trim_cow_non_empty);
+            }
+            _ => sc.skip_value()?,
+        }
+        Ok(())
+    })?;
+
+    let subreddit = subreddit.or(subreddit_prefixed);
+    let permalink = permalink.or_else(|| match (subreddit.as_deref(), id.as_deref()) {
+        (Some(sub), Some(pid)) => Some(format!("/r/{sub}/comments/{pid}/")),
+        _ => None,
+    });
+    let url_str = url
+        .clone()
         .or_else(|| {
             permalink
                 .as_ref()
                 .map(|p| format!("https://www.reddit.com{p}"))
         })
         .unwrap_or_default();
-    if title.is_empty() && url.is_empty() {
-        return None;
+    if title.is_empty() && url_str.is_empty() {
+        return Ok(None);
     }
-    let author = data
-        .get("author")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let score = data.get("score").and_then(Value::as_i64);
-    let num_comments = data.get("num_comments").and_then(Value::as_u64);
-    let created_utc = data.get("created_utc").and_then(value_to_iso_utc);
-    let body = data
-        .get("selftext")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
 
-    Some(RawPost {
+    let media_url = secure_media_url
+        .or(media_video_url)
+        .or(preview_url)
+        .or_else(|| {
+            if matches!(
+                post_hint.as_deref(),
+                Some("image" | "hosted:video" | "rich:video")
+            ) {
+                url_dest.or_else(|| {
+                    url.and_then(|u| {
+                        let t = u.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_owned())
+                        }
+                    })
+                })
+            } else {
+                None
+            }
+        });
+
+    let crosspost_parent = crosspost_list_perm.or(crosspost_parent_id);
+
+    Ok(Some(RawPost {
         id,
         title,
         author,
         subreddit,
-        url,
+        url: url_str,
         permalink,
         score,
         num_comments,
         created_utc,
         body,
-        flair: non_empty_str(data.get("link_flair_text")),
-        upvote_ratio: data.get("upvote_ratio").and_then(Value::as_f64),
-        awards: data
-            .get("total_awards_received")
-            .and_then(Value::as_u64)
-            .filter(|&n| n > 0),
-        is_nsfw: data.get("over_18").and_then(Value::as_bool),
-        is_spoiler: data.get("spoiler").and_then(Value::as_bool),
-        is_stickied: data.get("stickied").and_then(Value::as_bool),
-        domain: non_empty_str(data.get("domain")),
-        media_url: extract_reddit_media_url(data),
-        crosspost_parent: extract_crosspost_parent(data),
-    })
+        flair,
+        upvote_ratio,
+        awards,
+        is_nsfw,
+        is_spoiler,
+        is_stickied,
+        domain,
+        media_url,
+        crosspost_parent,
+    }))
 }
 
+#[allow(dead_code)]
 pub(super) fn parse_reddit_listing_json(raw: &str) -> Result<Vec<RawPost>, ChannelFailure> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|e| {
+    parse_reddit_listing_json_limit(raw, usize::MAX)
+}
+
+pub(super) fn parse_reddit_listing_json_limit(
+    raw: &str,
+    limit: usize,
+) -> Result<Vec<RawPost>, ChannelFailure> {
+    let mut sc = JsonScanner::new(raw);
+    let mut posts = Vec::with_capacity(limit.min(64));
+    let mut saw_children = false;
+
+    sc.read_object(|k, sc| {
+        if k == "data" && sc.peek() == Some(b'{') {
+            sc.read_object(|dk, sc| {
+                if dk == "children" && sc.peek() == Some(b'[') {
+                    saw_children = true;
+                    sc.read_array(|sc| {
+                        if posts.len() >= limit || sc.peek() != Some(b'{') {
+                            return sc.skip_value();
+                        }
+                        let mut is_t3 = true;
+                        let mut post_opt: Option<RawPost> = None;
+                        sc.read_object(|ck, sc| {
+                            match ck {
+                                "kind" => {
+                                    if let Some(kind) = sc.next_opt_string()? {
+                                        if kind.as_ref() != "t3" {
+                                            is_t3 = false;
+                                        }
+                                    }
+                                }
+                                "data" => {
+                                    if is_t3 {
+                                        post_opt = scan_reddit_post_data(sc)?;
+                                    } else {
+                                        sc.skip_value()?;
+                                    }
+                                }
+                                _ => sc.skip_value()?,
+                            }
+                            Ok(())
+                        })?;
+                        if is_t3 {
+                            if let Some(p) = post_opt {
+                                posts.push(p);
+                            }
+                        }
+                        Ok(())
+                    })
+                } else {
+                    sc.skip_value()
+                }
+            })
+        } else {
+            sc.skip_value()
+        }
+    })
+    .map_err(|e| {
         ChannelFailure::new(
             FailureKind::ParseError,
             None,
@@ -986,96 +1474,146 @@ pub(super) fn parse_reddit_listing_json(raw: &str) -> Result<Vec<RawPost>, Chann
         )
     })?;
 
-    let children = parsed
-        .pointer("/data/children")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ChannelFailure::new(
-                FailureKind::ParseError,
-                None,
-                "Reddit listing JSON missing `/data/children` array",
-            )
-        })?;
-
-    let mut posts = Vec::with_capacity(children.len());
-    for child in children {
-        if let Some(kind) = child.get("kind").and_then(Value::as_str) {
-            if kind != "t3" {
-                continue;
-            }
-        }
-        let Some(data) = child.get("data") else {
-            continue;
-        };
-        if let Some(post) = parse_reddit_json_post_data(data) {
-            posts.push(post);
-        }
+    if !saw_children {
+        return Err(ChannelFailure::new(
+            FailureKind::ParseError,
+            None,
+            "Reddit listing JSON missing `/data/children` array",
+        ));
     }
+
     Ok(posts)
 }
 
-fn collect_reddit_json_comments(
-    children: &[Value],
+fn scan_reddit_comment_listing(
+    sc: &mut JsonScanner<'_>,
     depth: usize,
     limit: usize,
     out: &mut Vec<RawComment>,
-) {
-    if depth >= 32 || out.len() >= limit {
-        return;
+) -> Result<(), &'static str> {
+    if depth >= 32 || out.len() >= limit || sc.peek() != Some(b'{') {
+        return sc.skip_value();
     }
-    for child in children {
-        if out.len() >= limit {
-            break;
+    sc.read_object(|k, sc| {
+        if k == "data" && sc.peek() == Some(b'{') {
+            sc.read_object(|dk, sc| {
+                if dk == "children" && sc.peek() == Some(b'[') {
+                    sc.read_array(|sc| {
+                        if out.len() >= limit || sc.peek() != Some(b'{') {
+                            return sc.skip_value();
+                        }
+                        let mut is_t1 = false;
+                        let mut saw_kind = false;
+                        let start_len = out.len();
+                        sc.read_object(|ck, sc| {
+                            match ck {
+                                "kind" => {
+                                    saw_kind = true;
+                                    if let Some(kind) = sc.next_opt_string()? {
+                                        is_t1 = kind.as_ref() == "t1";
+                                    }
+                                }
+                                "data" => {
+                                    if (!saw_kind || is_t1) && sc.peek() == Some(b'{') {
+                                        scan_reddit_comment_data(sc, depth, limit, out)?;
+                                    } else {
+                                        sc.skip_value()?;
+                                    }
+                                }
+                                _ => sc.skip_value()?,
+                            }
+                            Ok(())
+                        })?;
+                        if !is_t1 {
+                            out.truncate(start_len);
+                        }
+                        Ok(())
+                    })
+                } else {
+                    sc.skip_value()
+                }
+            })
+        } else {
+            sc.skip_value()
         }
-        if child.get("kind").and_then(Value::as_str) != Some("t1") {
-            continue;
+    })
+}
+
+fn scan_reddit_comment_data(
+    sc: &mut JsonScanner<'_>,
+    depth: usize,
+    limit: usize,
+    out: &mut Vec<RawComment>,
+) -> Result<(), &'static str> {
+    let mut id: Option<String> = None;
+    let mut parent_id: Option<String> = None;
+    let mut author: Option<String> = None;
+    let mut score: Option<i64> = None;
+    let mut created_utc: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut author_flair: Option<String> = None;
+    let mut awards: Option<u64> = None;
+    let mut is_submitter: Option<bool> = None;
+    let mut distinguished: Option<String> = None;
+    let mut stickied: Option<bool> = None;
+    let mut controversiality: Option<u64> = None;
+    let mut nested_replies: Vec<RawComment> = Vec::new();
+
+    sc.read_object(|k, sc| {
+        match k {
+            "id" => id = sc.next_opt_string()?.map(Cow::into_owned),
+            "parent_id" => parent_id = sc.next_opt_string()?.map(Cow::into_owned),
+            "author" => author = sc.next_opt_string()?.map(Cow::into_owned),
+            "score" => score = sc.next_opt_i64()?,
+            "created_utc" => created_utc = scan_reddit_timestamp(sc)?,
+            "body" => body = sc.next_opt_string()?.and_then(trim_cow_non_empty),
+            "author_flair_text" => {
+                author_flair = sc.next_opt_string()?.and_then(trim_cow_non_empty);
+            }
+            "total_awards_received" => awards = sc.next_opt_u64()?.filter(|&n| n > 0),
+            "is_submitter" => is_submitter = sc.next_opt_bool()?,
+            "distinguished" => distinguished = sc.next_opt_string()?.and_then(trim_cow_non_empty),
+            "stickied" => stickied = sc.next_opt_bool()?,
+            "controversiality" => controversiality = sc.next_opt_u64()?.filter(|&n| n > 0),
+            "replies" => {
+                if sc.peek() == Some(b'{') && out.len() + 1 < limit {
+                    let rem = limit.saturating_sub(out.len() + 1);
+                    scan_reddit_comment_listing(sc, depth + 1, rem, &mut nested_replies)?;
+                } else {
+                    sc.skip_value()?;
+                }
+            }
+            _ => sc.skip_value()?,
         }
-        let Some(data) = child.get("data") else {
-            continue;
-        };
-        let body = data
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if body.is_empty() {
-            continue;
-        }
-        out.push(RawComment {
-            id: data.get("id").and_then(Value::as_str).map(str::to_owned),
-            parent_id: data
-                .get("parent_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            author: data
-                .get("author")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            score: data.get("score").and_then(Value::as_i64),
-            created_utc: data.get("created_utc").and_then(value_to_iso_utc),
-            depth,
-            body,
-            author_flair: non_empty_str(data.get("author_flair_text")),
-            awards: data
-                .get("total_awards_received")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0),
-            is_submitter: data.get("is_submitter").and_then(Value::as_bool),
-            distinguished: non_empty_str(data.get("distinguished")),
-            stickied: data.get("stickied").and_then(Value::as_bool),
-            controversiality: data
-                .get("controversiality")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0),
-        });
-        if let Some(replies) = data
-            .pointer("/replies/data/children")
-            .and_then(Value::as_array)
-        {
-            collect_reddit_json_comments(replies, depth + 1, limit, out);
+        Ok(())
+    })?;
+
+    if let Some(body_text) = body {
+        if out.len() < limit {
+            out.push(RawComment {
+                id,
+                parent_id,
+                author,
+                score,
+                created_utc,
+                depth,
+                body: body_text,
+                author_flair,
+                awards,
+                is_submitter,
+                distinguished,
+                stickied,
+                controversiality,
+            });
+            for r in nested_replies {
+                if out.len() >= limit {
+                    break;
+                }
+                out.push(r);
+            }
         }
     }
+    Ok(())
 }
 
 pub(super) fn parse_reddit_post_json(
@@ -1083,26 +1621,69 @@ pub(super) fn parse_reddit_post_json(
     target: &PostTarget,
     limit: usize,
 ) -> Result<(Option<RawPost>, Vec<RawComment>), ChannelFailure> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|e| {
+    let mut sc = JsonScanner::new(raw);
+    if sc.peek() != Some(b'[') {
+        return Err(ChannelFailure::new(
+            FailureKind::ParseError,
+            None,
+            "Reddit post JSON expected top-level 2-element array",
+        ));
+    }
+
+    let mut post: Option<RawPost> = None;
+    let mut comments = Vec::with_capacity(limit.min(64));
+    let mut elem_idx = 0usize;
+
+    sc.read_array(|sc| {
+        if elem_idx == 0 {
+            if sc.peek() == Some(b'{') {
+                sc.read_object(|k, sc| {
+                    if k == "data" && sc.peek() == Some(b'{') {
+                        sc.read_object(|dk, sc| {
+                            if dk == "children" && sc.peek() == Some(b'[') {
+                                let mut first = true;
+                                sc.read_array(|sc| {
+                                    if first && sc.peek() == Some(b'{') {
+                                        first = false;
+                                        sc.read_object(|ck, sc| {
+                                            if ck == "data" {
+                                                post = scan_reddit_post_data(sc)?;
+                                            } else {
+                                                sc.skip_value()?;
+                                            }
+                                            Ok(())
+                                        })
+                                    } else {
+                                        first = false;
+                                        sc.skip_value()
+                                    }
+                                })
+                            } else {
+                                sc.skip_value()
+                            }
+                        })
+                    } else {
+                        sc.skip_value()
+                    }
+                })?;
+            } else {
+                sc.skip_value()?;
+            }
+        } else if elem_idx == 1 {
+            scan_reddit_comment_listing(sc, 0, limit, &mut comments)?;
+        } else {
+            sc.skip_value()?;
+        }
+        elem_idx += 1;
+        Ok(())
+    })
+    .map_err(|e| {
         ChannelFailure::new(
             FailureKind::ParseError,
             None,
             format!("invalid Reddit post JSON: {e}"),
         )
     })?;
-
-    let arr = parsed.as_array().ok_or_else(|| {
-        ChannelFailure::new(
-            FailureKind::ParseError,
-            None,
-            "Reddit post JSON expected top-level 2-element array",
-        )
-    })?;
-
-    let mut post = arr
-        .first()
-        .and_then(|v| v.pointer("/data/children/0/data"))
-        .and_then(parse_reddit_json_post_data);
 
     if let Some(p) = post.as_mut() {
         if p.id.is_none() {
@@ -1111,15 +1692,6 @@ pub(super) fn parse_reddit_post_json(
         if p.subreddit.is_none() {
             p.subreddit = target.subreddit.clone();
         }
-    }
-
-    let mut comments = Vec::new();
-    if let Some(children) = arr
-        .get(1)
-        .and_then(|v| v.pointer("/data/children"))
-        .and_then(Value::as_array)
-    {
-        collect_reddit_json_comments(children, 0, limit, &mut comments);
     }
 
     Ok((post, comments))
