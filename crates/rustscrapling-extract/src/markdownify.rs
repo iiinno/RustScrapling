@@ -503,6 +503,16 @@ impl<'a> Converter<'a> {
 
     fn process_tag(&self, id: NodeId, parent_flags: AncestorFlags) -> String {
         let tag = self.tag(id);
+        if tag == "math" || self.attr(id, "data-latex").is_some() {
+            if let Some((latex, is_block)) =
+                crate::sanitize::extract_element_math_latex(self.dom, id)
+            {
+                if is_block && !parent_flags.inline() {
+                    return format!("\n\n{latex}\n\n");
+                }
+                return latex;
+            }
+        }
         let child_flags = parent_flags.with_tag(tag);
         let in_pre = child_flags.in_pre();
         let items = self.children(id);
