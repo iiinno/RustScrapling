@@ -1,7 +1,9 @@
 use rustscrapling_daemon::{
-    DaemonClient, DaemonConfig, DaemonServer, FetchBackend, FetchFuture, FetchRequest, FetchResult,
-    FetchTier, PoolError, PoolKey, SlotFactory, SpawnFuture, Status, WarmBrowserPool,
-    WarmPoolConfig, WarmPoolStatus, WarmSlot,
+    decode_ipc_frame, encode_ipc_frame_into, parse_proc_statm_rss_bytes, sample_process_rss_bytes,
+    sample_process_rss_mib, DaemonClient, DaemonConfig, DaemonRequest, DaemonResponse,
+    DaemonServer, FetchBackend, FetchFuture, FetchRequest, FetchResult, FetchTier, PoolError,
+    PoolKey, SlotFactory, SpawnFuture, Status, WarmBrowserPool, WarmPoolConfig, WarmPoolStatus,
+    WarmSlot,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -383,8 +385,7 @@ async fn daemon_status_exposes_warm_pool_telemetry_and_auth_release_evicts_profi
         .unwrap();
 
     let pool = WarmBrowserPool::with_defaults(MockFactory::new());
-    server.set_warm_pool_stats(pool.stats_provider());
-    server.set_warm_pool_evictor(pool.profile_evictor());
+    server.attach_warm_pool(&pool);
 
     let cdp_work = PoolKey::new("cdp", "work-acct");
     let headed_work = PoolKey::new("headed", "work-acct");
@@ -452,6 +453,7 @@ async fn bench_10k_concurrent_acquisitions() {
             idle_ttl: Duration::from_secs(60),
             max_slot_age: None,
             max_reuses: None,
+            max_rss_mib: None,
         },
     );
     let key = PoolKey::new("cdp", "swarm");
@@ -495,5 +497,233 @@ async fn bench_10k_concurrent_acquisitions() {
         stats.avg_acquire_us,
         stats.warm_hits,
         stats.cold_spawns,
+    );
+}
+
+#[test]
+fn proc_statm_parser_and_live_rss_sampler_work() {
+    assert_eq!(
+        parse_proc_statm_rss_bytes("123456 2048 1024 10 0 1000 0\n", 4096),
+        Some(2048 * 4096)
+    );
+    assert_eq!(parse_proc_statm_rss_bytes("only_one_field", 4096), None);
+    assert_eq!(parse_proc_statm_rss_bytes("100 not_a_num 0", 4096), None);
+    assert_eq!(
+        parse_proc_statm_rss_bytes(&format!("0 {} 0", u64::MAX), 4096),
+        None
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let rss_bytes = sample_process_rss_bytes().expect("Linux /proc/self/statm readable");
+        assert!(rss_bytes > 0, "process RSS must be positive");
+        assert_eq!(sample_process_rss_mib(), Some(rss_bytes / (1024 * 1024)));
+    }
+}
+
+struct RssTrackedSlot {
+    rss_bytes: Arc<AtomicU64>,
+    slot_rss_bytes: u64,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl WarmSlot for RssTrackedSlot {}
+
+impl Drop for RssTrackedSlot {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        let prev = self.rss_bytes.load(Ordering::Acquire);
+        self.rss_bytes
+            .store(prev.saturating_sub(self.slot_rss_bytes), Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+struct RssTrackedFactory {
+    rss_bytes: Arc<AtomicU64>,
+    slot_rss_bytes: u64,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl SlotFactory for RssTrackedFactory {
+    type Slot = RssTrackedSlot;
+    type Error = &'static str;
+
+    fn spawn<'a>(&'a self, _key: &'a PoolKey) -> SpawnFuture<'a, Self::Slot, Self::Error> {
+        let rss_bytes = Arc::clone(&self.rss_bytes);
+        let slot_rss_bytes = self.slot_rss_bytes;
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            Ok(RssTrackedSlot {
+                rss_bytes,
+                slot_rss_bytes,
+                dropped,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn memory_pressure_evicts_coldest_idle_slots_under_simulated_rss_spikes() {
+    const MIB: u64 = 1024 * 1024;
+    let simulated_rss = Arc::new(AtomicU64::new(200 * MIB));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let factory = RssTrackedFactory {
+        rss_bytes: Arc::clone(&simulated_rss),
+        slot_rss_bytes: 100 * MIB,
+        dropped: Arc::clone(&dropped),
+    };
+    let sampler_rss = Arc::clone(&simulated_rss);
+    let pool = WarmBrowserPool::with_rss_sampler(
+        factory,
+        WarmPoolConfig {
+            max_concurrency: 4,
+            max_total_idle: 4,
+            max_idle_per_key: 4,
+            idle_ttl: Duration::from_secs(60),
+            max_slot_age: None,
+            max_reuses: None,
+            max_rss_mib: Some(256),
+        },
+        Arc::new(move || Some(sampler_rss.load(Ordering::Acquire))),
+    );
+
+    let k1 = PoolKey::new("cdp", "coldest-1");
+    let k2 = PoolKey::new("cdp", "coldest-2");
+    let k3 = PoolKey::new("cdp", "warm-3");
+    let k4 = PoolKey::new("cdp", "warm-4");
+
+    // Populate 4 idle slots with strictly ordered idle_since timestamps.
+    for key in [&k1, &k2, &k3, &k4] {
+        drop(pool.acquire(key).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(pool.stats().idle_slots, 4);
+    assert_eq!(pool.stats().memory_evictions, 0);
+
+    // Below ceiling (200 MiB <= 256 MiB): no eviction.
+    assert_eq!(pool.reap_for_memory_pressure(), 0);
+    assert_eq!(pool.stats().idle_slots, 4);
+    assert_eq!(pool.stats().memory_evictions, 0);
+
+    // Spike RSS to 420 MiB: each dropped slot frees 100 MiB -> 420 -> 320 -> 220 <= 256.
+    // Exactly 2 coldest slots (k1, k2) must be evicted; warmest (k3, k4) remain warm.
+    simulated_rss.store(420 * MIB, Ordering::Release);
+    assert_eq!(pool.reap_for_memory_pressure(), 2);
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    let stats = pool.stats();
+    assert_eq!(stats.idle_slots, 2);
+    assert_eq!(stats.evictions, 2);
+    assert_eq!(stats.memory_evictions, 2);
+
+    // Warmest slots k3 and k4 are still warm hits.
+    {
+        let g3 = pool.acquire(&k3).await.unwrap();
+        let g4 = pool.acquire(&k4).await.unwrap();
+        assert!(
+            g3.is_warm_hit(),
+            "warm-3 should survive partial memory reap"
+        );
+        assert!(
+            g4.is_warm_hit(),
+            "warm-4 should survive partial memory reap"
+        );
+    }
+
+    // Speculative pre-warm pauses while RSS exceeds ceiling.
+    simulated_rss.store(300 * MIB, Ordering::Release);
+    assert_eq!(pool.prewarm(&k1, 2).await, 0);
+
+    // Background idle reaper automatically enforces memory ceiling on spike.
+    let reaper = pool.start_idle_reaper(Duration::from_millis(15));
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert_eq!(pool.stats().idle_slots, 1);
+    assert_eq!(pool.stats().memory_evictions, 3);
+
+    // Verify WarmPoolStatus::memory_evictions backward-compatible serde default.
+    let legacy_warm = r#"{"warm_hits":5,"cold_spawns":2,"evictions":1,"active_slots":0,"idle_slots":1,"avg_acquire_us":4}"#;
+    let decoded: WarmPoolStatus = serde_json::from_str(legacy_warm).unwrap();
+    assert_eq!(decoded.memory_evictions, 0);
+    assert_eq!(decoded.warm_hits, 5);
+
+    pool.close();
+    reaper.await.unwrap();
+}
+
+#[test]
+fn bench_10k_ipc_frame_encode_decode_round_trips() {
+    const ITERS: usize = 10_000;
+    const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+    let req = DaemonRequest::Fetch {
+        request: FetchRequest::get("https://example.com/articles/rust-daemon-ipc"),
+    };
+    let resp = DaemonResponse::Status(Status {
+        pid: 4242,
+        address: "127.0.0.1:49152".into(),
+        requests: 12_345,
+        upstream_requests: 1_234,
+        coalesced_requests: 321,
+        cache_entries: 64,
+        learned_sites: 18,
+        public_only: false,
+        limitbreak: Default::default(),
+        browsers_closed_idle: 3,
+        browser_idle_relaunches: 1,
+        fetch_errors: 0,
+        session_http: 100,
+        session_http_errors: 0,
+        session_browser: 50,
+        session_browser_errors: 0,
+        warm_pool: WarmPoolStatus {
+            warm_hits: 9_992,
+            cold_spawns: 8,
+            evictions: 2,
+            memory_evictions: 1,
+            active_slots: 2,
+            idle_slots: 6,
+            avg_acquire_us: 2,
+        },
+    });
+
+    let mut req_buf = Vec::with_capacity(512);
+    let mut resp_buf = Vec::with_capacity(1024);
+
+    // Warm up buffer capacities once.
+    encode_ipc_frame_into(&req, &mut req_buf, MAX_FRAME).unwrap();
+    encode_ipc_frame_into(&resp, &mut resp_buf, MAX_FRAME).unwrap();
+    let req_cap = req_buf.capacity();
+    let resp_cap = resp_buf.capacity();
+
+    let started = Instant::now();
+    for _ in 0..ITERS {
+        encode_ipc_frame_into(&req, &mut req_buf, MAX_FRAME).unwrap();
+        let decoded_req: DaemonRequest = decode_ipc_frame(&req_buf).unwrap();
+        std::hint::black_box(&decoded_req);
+
+        encode_ipc_frame_into(&resp, &mut resp_buf, MAX_FRAME).unwrap();
+        let decoded_resp: DaemonResponse = decode_ipc_frame(&resp_buf).unwrap();
+        std::hint::black_box(&decoded_resp);
+    }
+    let elapsed = started.elapsed();
+
+    // Reusable buffers must never reallocate across all 10,000 round-trips.
+    assert_eq!(req_buf.capacity(), req_cap);
+    assert_eq!(resp_buf.capacity(), resp_cap);
+
+    let decoded_req: DaemonRequest = decode_ipc_frame(&req_buf).unwrap();
+    let decoded_resp: DaemonResponse = decode_ipc_frame(&resp_buf).unwrap();
+    assert_eq!(decoded_req, req);
+    assert_eq!(decoded_resp, resp);
+
+    let ops_per_sec = ITERS as f64 / elapsed.as_secs_f64();
+    let ns_per_rt = elapsed.as_nanos() as f64 / ITERS as f64;
+    println!(
+        "ipc_frame_bench: round_trips={} elapsed={:.2}ms throughput={:.0} rt/s avg_round_trip={:.0}ns",
+        ITERS,
+        elapsed.as_secs_f64() * 1000.0,
+        ops_per_sec,
+        ns_per_rt,
     );
 }

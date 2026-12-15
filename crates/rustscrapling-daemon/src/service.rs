@@ -1,11 +1,13 @@
 use crate::persistence::{
     safe_request, safe_response, Persistence, Restored, MAX_CACHE_BODY, MAX_CACHE_ENTRIES,
 };
+use crate::pool::{SlotFactory, WarmBrowserPool};
 use crate::protocol::{
-    DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult, FetchTier,
-    LimitBreakInfo, NetworkRecord, Status, WarmPoolStatus,
+    encode_ipc_frame_into, DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult,
+    FetchTier, LimitBreakInfo, NetworkRecord, Status, WarmPoolStatus,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Write;
@@ -850,8 +852,9 @@ fn challenge(body: &[u8]) -> bool {
 }
 
 #[derive(Deserialize)]
-struct WireRequest {
-    token: String,
+struct WireRequest<'a> {
+    #[serde(borrow)]
+    token: Cow<'a, str>,
     request: DaemonRequest,
 }
 
@@ -1082,18 +1085,19 @@ async fn handle(
     let mut write_buf = Vec::with_capacity(1024);
 
     loop {
-        let has_frame = timeout(
+        let Some(frame) = timeout(
             shared.config.request_timeout,
-            reader.read_frame(&mut socket, &mut frame_buf, MAX_REQUEST_FRAME),
+            reader.read_frame_slice(&mut socket, &mut frame_buf, MAX_REQUEST_FRAME),
         )
         .await
-        .map_err(|_| DaemonError::new("timeout", "IPC request timed out"))??;
-        if !has_frame {
+        .map_err(|_| DaemonError::new("timeout", "IPC request timed out"))??
+        else {
             return Ok(());
-        }
+        };
         let mut stop_after_reply = false;
         let mut close_after_reply = false;
-        let response = match serde_json::from_slice::<WireRequest>(&frame_buf) {
+        let parsed = serde_json::from_slice::<WireRequest<'_>>(frame);
+        let response = match parsed {
             Ok(wire) if constant_time_eq(wire.token.as_bytes(), state.token.as_bytes()) => {
                 match wire.request {
                     DaemonRequest::Status => DaemonResponse::Status(shared.status(&state.address)),
@@ -1392,17 +1396,17 @@ impl DaemonClient {
             MAX_REQUEST_FRAME,
         )
         .await?;
-        let got = timeout(
+        let Some(frame) = timeout(
             Duration::from_secs(70),
             conn.reader
-                .read_frame(&mut conn.stream, &mut conn.frame_buf, MAX_REPLY_FRAME),
+                .read_frame_slice(&mut conn.stream, &mut conn.frame_buf, MAX_REPLY_FRAME),
         )
         .await
-        .map_err(|_| DaemonError::new("timeout", "daemon reply timeout"))??;
-        if !got {
+        .map_err(|_| DaemonError::new("timeout", "daemon reply timeout"))??
+        else {
             return Err(DaemonError::new("protocol", "unexpected end of IPC stream"));
-        }
-        serde_json::from_slice(&conn.frame_buf).map_err(io_err)
+        };
+        serde_json::from_slice(frame).map_err(io_err)
     }
 
     async fn call(&self, request: DaemonRequest) -> Result<DaemonResponse, DaemonError> {
@@ -1540,37 +1544,69 @@ impl FrameReader {
         }
     }
 
-    /// Reads the next `\n`-delimited frame into `out`.
-    /// Returns `Ok(false)` on clean EOF at a frame boundary.
-    async fn read_frame(
-        &mut self,
+    /// Reads the next `\n`-delimited frame, borrowing directly from the internal
+    /// read buffer when a full frame is already available (zero intermediate copy)
+    /// and falling back to `overflow` only when a frame spans multiple reads.
+    /// Returns `Ok(None)` on clean EOF at a frame boundary.
+    async fn read_frame_slice<'a>(
+        &'a mut self,
         stream: &mut TcpStream,
-        out: &mut Vec<u8>,
+        overflow: &'a mut Vec<u8>,
         max: usize,
-    ) -> Result<bool, DaemonError> {
-        out.clear();
+    ) -> Result<Option<&'a [u8]>, DaemonError> {
+        // Fast path 1: complete frame already buffered from a previous read.
+        if self.pos < self.filled {
+            if let Some(nl) = self.buf[self.pos..self.filled]
+                .iter()
+                .position(|&b| b == b'\n')
+            {
+                if nl > max {
+                    return Err(frame_too_large(max));
+                }
+                let start = self.pos;
+                self.pos += nl + 1;
+                return Ok(Some(&self.buf[start..start + nl]));
+            }
+        } else {
+            // Fast path 2: buffer empty -> single read contains a full frame.
+            self.pos = 0;
+            self.filled = stream.read(&mut self.buf).await.map_err(io_err)?;
+            if self.filled == 0 {
+                return Ok(None);
+            }
+            if let Some(nl) = self.buf[..self.filled].iter().position(|&b| b == b'\n') {
+                if nl > max {
+                    return Err(frame_too_large(max));
+                }
+                self.pos = nl + 1;
+                return Ok(Some(&self.buf[..nl]));
+            }
+        }
+
+        // Slow path: frame spans multiple reads -> accumulate in reusable `overflow`.
+        overflow.clear();
         loop {
             if self.pos < self.filled {
                 let avail = &self.buf[self.pos..self.filled];
                 if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
-                    if out.len() + nl > max {
+                    if overflow.len() + nl > max {
                         return Err(frame_too_large(max));
                     }
-                    out.extend_from_slice(&avail[..nl]);
+                    overflow.extend_from_slice(&avail[..nl]);
                     self.pos += nl + 1;
-                    return Ok(true);
+                    return Ok(Some(overflow.as_slice()));
                 }
-                if out.len() + avail.len() > max {
+                if overflow.len() + avail.len() > max {
                     return Err(frame_too_large(max));
                 }
-                out.extend_from_slice(avail);
+                overflow.extend_from_slice(avail);
                 self.pos = self.filled;
             }
             self.pos = 0;
             self.filled = stream.read(&mut self.buf).await.map_err(io_err)?;
             if self.filled == 0 {
-                if out.is_empty() {
-                    return Ok(false);
+                if overflow.is_empty() {
+                    return Ok(None);
                 }
                 return Err(DaemonError::new("protocol", "unexpected end of IPC stream"));
             }
@@ -1584,12 +1620,7 @@ async fn write_frame_into<T: Serialize>(
     buf: &mut Vec<u8>,
     max: usize,
 ) -> Result<(), DaemonError> {
-    buf.clear();
-    serde_json::to_writer(&mut *buf, object).map_err(io_err)?;
-    if buf.len() > max {
-        return Err(frame_too_large(max));
-    }
-    buf.push(b'\n');
+    encode_ipc_frame_into(object, buf, max)?;
     stream.write_all(buf).await.map_err(io_err)
 }
 
@@ -1718,6 +1749,13 @@ impl DaemonServer {
             .warm_pool_evictor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evictor);
+    }
+
+    /// Wire a [`WarmBrowserPool`] directly into daemon status reporting and
+    /// `AuthRelease` profile eviction in one call.
+    pub fn attach_warm_pool<F: SlotFactory>(&self, pool: &WarmBrowserPool<F>) {
+        self.set_warm_pool_stats(pool.stats_provider());
+        self.set_warm_pool_evictor(pool.profile_evictor());
     }
 }
 

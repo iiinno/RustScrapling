@@ -41,6 +41,72 @@ impl fmt::Display for PoolKey {
     }
 }
 
+/// Type-erased process RSS sampler returning Resident Set Size in bytes.
+pub type RssSampler = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Parse the resident page count (2nd whitespace-delimited field) from a Linux
+/// `/proc/self/statm` line and convert it to bytes using `page_size`.
+pub fn parse_proc_statm_rss_bytes(statm: &str, page_size: u64) -> Option<u64> {
+    let resident_pages: u64 = statm.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    resident_pages.checked_mul(page_size)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_page_size() -> u64 {
+    static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        const AT_PAGESZ: usize = 6;
+        if let Ok(auxv) = std::fs::read("/proc/self/auxv") {
+            let word = std::mem::size_of::<usize>();
+            for chunk in auxv.chunks_exact(word * 2) {
+                let key = usize::from_ne_bytes(
+                    chunk[..word]
+                        .try_into()
+                        .unwrap_or([0; std::mem::size_of::<usize>()]),
+                );
+                let val = usize::from_ne_bytes(
+                    chunk[word..]
+                        .try_into()
+                        .unwrap_or([0; std::mem::size_of::<usize>()]),
+                );
+                if key == 0 {
+                    break;
+                }
+                if key == AT_PAGESZ && val > 0 {
+                    return val as u64;
+                }
+            }
+        }
+        4096
+    })
+}
+
+/// Lightweight, zero-allocation process RSS sampler.
+///
+/// On Linux, reads `/proc/self/statm` into a stack buffer and multiplies the
+/// resident page count by the kernel page size (`AT_PAGESZ`). On non-Linux
+/// platforms, returns `None` as a graceful fallback unless a custom
+/// [`RssSampler`] is provided via [`WarmBrowserPool::with_rss_sampler`].
+#[cfg(target_os = "linux")]
+pub fn sample_process_rss_bytes() -> Option<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/proc/self/statm").ok()?;
+    let mut buf = [0u8; 128];
+    let n = file.read(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
+    parse_proc_statm_rss_bytes(text, linux_page_size())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sample_process_rss_bytes() -> Option<u64> {
+    None
+}
+
+/// Convenience wrapper returning the current process RSS in MiB.
+pub fn sample_process_rss_mib() -> Option<u64> {
+    sample_process_rss_bytes().map(|bytes| bytes / (1024 * 1024))
+}
+
 /// Configuration for [`WarmBrowserPool`].
 #[derive(Debug, Clone)]
 pub struct WarmPoolConfig {
@@ -57,6 +123,10 @@ pub struct WarmPoolConfig {
     pub max_slot_age: Option<Duration>,
     /// Optional maximum number of checkouts per slot before recycling.
     pub max_reuses: Option<u64>,
+    /// Optional soft RSS ceiling in MiB. When sampled process RSS exceeds this
+    /// ceiling, [`WarmBrowserPool::reap_for_memory_pressure`] evicts the
+    /// coldest idle slots outside locks and pauses speculative pre-warming.
+    pub max_rss_mib: Option<u64>,
 }
 
 impl Default for WarmPoolConfig {
@@ -68,6 +138,7 @@ impl Default for WarmPoolConfig {
             idle_ttl: Duration::from_secs(180),
             max_slot_age: Some(Duration::from_secs(1800)),
             max_reuses: None,
+            max_rss_mib: None,
         }
     }
 }
@@ -116,6 +187,7 @@ struct PoolMetrics {
     warm_hits: AtomicU64,
     cold_spawns: AtomicU64,
     evictions: AtomicU64,
+    memory_evictions: AtomicU64,
     active_slots: AtomicU64,
     idle_slots: AtomicU64,
     total_acquire_ns: AtomicU64,
@@ -128,6 +200,7 @@ impl PoolMetrics {
             warm_hits: AtomicU64::new(0),
             cold_spawns: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            memory_evictions: AtomicU64::new(0),
             active_slots: AtomicU64::new(0),
             idle_slots: AtomicU64::new(0),
             total_acquire_ns: AtomicU64::new(0),
@@ -156,6 +229,7 @@ impl PoolMetrics {
             warm_hits: self.warm_hits.load(Ordering::Relaxed),
             cold_spawns: self.cold_spawns.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
+            memory_evictions: self.memory_evictions.load(Ordering::Relaxed),
             active_slots: self.active_slots.load(Ordering::Relaxed),
             idle_slots: self.idle_slots.load(Ordering::Relaxed),
             avg_acquire_us: self.avg_acquire_ns() / 1_000,
@@ -164,6 +238,7 @@ impl PoolMetrics {
 }
 
 struct IdleSlot<S> {
+    key: Arc<PoolKey>,
     slot: S,
     created_at: Instant,
     idle_since: Instant,
@@ -171,7 +246,7 @@ struct IdleSlot<S> {
 }
 
 struct IdleState<S> {
-    buckets: HashMap<PoolKey, VecDeque<IdleSlot<S>>>,
+    buckets: HashMap<Arc<PoolKey>, VecDeque<IdleSlot<S>>>,
     total_idle: usize,
 }
 
@@ -188,6 +263,7 @@ struct IdleStore<S> {
     config: WarmPoolConfig,
     closed: AtomicBool,
     metrics: Arc<PoolMetrics>,
+    rss_sampler: RssSampler,
     idle: SyncMutex<IdleState<S>>,
 }
 
@@ -252,7 +328,7 @@ impl<S: WarmSlot> IdleStore<S> {
 
     /// Return a healthy slot to the idle pool, enforcing per-key and global
     /// idle caps via LRU eviction. Evicted slots are dropped outside the lock.
-    fn push_idle(&self, key: PoolKey, entry: IdleSlot<S>) {
+    fn push_idle(&self, entry: IdleSlot<S>) {
         if self.closed.load(Ordering::Acquire)
             || self.config.max_idle_per_key == 0
             || self.config.max_total_idle == 0
@@ -273,10 +349,10 @@ impl<S: WarmSlot> IdleStore<S> {
             let state = &mut *guard;
             let per_key_full = state
                 .buckets
-                .get(&key)
+                .get(&entry.key)
                 .is_some_and(|b| b.len() >= self.config.max_idle_per_key);
             if per_key_full {
-                if let Some(bucket) = state.buckets.get_mut(&key) {
+                if let Some(bucket) = state.buckets.get_mut(&entry.key) {
                     if let Some(oldest) = bucket.pop_front() {
                         state.total_idle = state.total_idle.saturating_sub(1);
                         evicted = Some(oldest.slot);
@@ -289,7 +365,7 @@ impl<S: WarmSlot> IdleStore<S> {
                     .iter()
                     .filter_map(|(k, b)| b.front().map(|front| (k, front.idle_since)))
                     .min_by_key(|(_, idle_since)| *idle_since)
-                    .map(|(k, _)| k.clone());
+                    .map(|(k, _)| Arc::clone(k));
                 if let Some(vk) = victim_key {
                     let mut empty = false;
                     if let Some(bucket) = state.buckets.get_mut(&vk) {
@@ -304,7 +380,14 @@ impl<S: WarmSlot> IdleStore<S> {
                     }
                 }
             }
-            state.buckets.entry(key).or_default().push_back(entry);
+            if let Some(bucket) = state.buckets.get_mut(&entry.key) {
+                bucket.push_back(entry);
+            } else {
+                let map_key = Arc::clone(&entry.key);
+                let mut bucket = VecDeque::with_capacity(self.config.max_idle_per_key.min(8));
+                bucket.push_back(entry);
+                state.buckets.insert(map_key, bucket);
+            }
             state.total_idle += 1;
             self.metrics
                 .idle_slots
@@ -314,6 +397,72 @@ impl<S: WarmSlot> IdleStore<S> {
             self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
             drop(slot);
         }
+    }
+
+    /// Pop the globally coldest (oldest `idle_since`) idle slot so it can be
+    /// dropped outside the lock.
+    fn pop_coldest_idle(&self) -> Option<S> {
+        let mut guard = lock_sync(&self.idle);
+        let state = &mut *guard;
+        let victim_key = state
+            .buckets
+            .iter()
+            .filter_map(|(k, b)| b.front().map(|front| (k, front.idle_since)))
+            .min_by_key(|(_, idle_since)| *idle_since)
+            .map(|(k, _)| Arc::clone(k))?;
+        let mut empty = false;
+        let mut popped = None;
+        if let Some(bucket) = state.buckets.get_mut(&victim_key) {
+            if let Some(oldest) = bucket.pop_front() {
+                state.total_idle = state.total_idle.saturating_sub(1);
+                popped = Some(oldest.slot);
+            }
+            empty = bucket.is_empty();
+        }
+        if empty {
+            state.buckets.remove(&victim_key);
+        }
+        self.metrics
+            .idle_slots
+            .store(state.total_idle as u64, Ordering::Relaxed);
+        popped
+    }
+
+    fn is_over_memory_ceiling(&self) -> bool {
+        let Some(max_rss_mib) = self.config.max_rss_mib else {
+            return false;
+        };
+        let ceiling_bytes = max_rss_mib.saturating_mul(1024 * 1024);
+        let Some(rss_bytes) = (self.rss_sampler)() else {
+            return false;
+        };
+        rss_bytes > ceiling_bytes
+    }
+
+    /// Evict the coldest idle slots (outside locks) while sampled process RSS
+    /// exceeds `config.max_rss_mib`. Returns the number of slots evicted.
+    fn reap_for_memory_pressure(&self) -> usize {
+        let Some(max_rss_mib) = self.config.max_rss_mib else {
+            return 0;
+        };
+        let ceiling_bytes = max_rss_mib.saturating_mul(1024 * 1024);
+        let mut evicted_count = 0usize;
+        while let Some(rss_bytes) = (self.rss_sampler)() {
+            if rss_bytes <= ceiling_bytes {
+                break;
+            }
+            let Some(slot) = self.pop_coldest_idle() else {
+                break;
+            };
+            // Drop outside the idle mutex so browser teardown never blocks pool operations.
+            drop(slot);
+            evicted_count += 1;
+            self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .memory_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        evicted_count
     }
 
     /// Reap all idle slots that exceeded `idle_ttl`, `max_slot_age`,
@@ -388,11 +537,11 @@ impl<S: WarmSlot> IdleStore<S> {
         let mut evicted: Vec<S> = Vec::new();
         {
             let mut state = lock_sync(&self.idle);
-            let matching_keys: Vec<PoolKey> = state
+            let matching_keys: Vec<Arc<PoolKey>> = state
                 .buckets
                 .keys()
                 .filter(|k| k.profile_key == profile_key)
-                .cloned()
+                .map(Arc::clone)
                 .collect();
             for key in matching_keys {
                 if let Some(bucket) = state.buckets.remove(&key) {
@@ -443,6 +592,7 @@ impl<S: WarmSlot> IdleStore<S> {
 }
 
 struct ActiveSlot<S> {
+    key: Arc<PoolKey>,
     slot: S,
     created_at: Instant,
     reuses: u64,
@@ -455,7 +605,6 @@ struct ActiveSlot<S> {
 /// and counted as evictions.
 pub struct WarmSlotGuard<S: WarmSlot> {
     store: Arc<IdleStore<S>>,
-    key: PoolKey,
     active: Option<ActiveSlot<S>>,
     _permit: OwnedSemaphorePermit,
     evict_on_drop: bool,
@@ -465,7 +614,7 @@ pub struct WarmSlotGuard<S: WarmSlot> {
 impl<S: WarmSlot> WarmSlotGuard<S> {
     /// Pool key under which this slot was checked out.
     pub fn key(&self) -> &PoolKey {
-        &self.key
+        &self.active.as_ref().expect("active slot present").key
     }
 
     /// `true` when this checkout reused a warm idle slot; `false` on a cold spawn.
@@ -522,16 +671,13 @@ impl<S: WarmSlot> Drop for WarmSlotGuard<S> {
                 .store
                 .is_expired_lifetime(active.created_at, active.reuses, now);
         if reusable {
-            let key = std::mem::replace(&mut self.key, PoolKey::new("", ""));
-            self.store.push_idle(
-                key,
-                IdleSlot {
-                    slot: active.slot,
-                    created_at: active.created_at,
-                    idle_since: now,
-                    reuses: active.reuses,
-                },
-            );
+            self.store.push_idle(IdleSlot {
+                key: active.key,
+                slot: active.slot,
+                created_at: active.created_at,
+                idle_since: now,
+                reuses: active.reuses,
+            });
         } else {
             self.store.metrics.evictions.fetch_add(1, Ordering::Relaxed);
             drop(active.slot);
@@ -559,7 +705,17 @@ impl<F: SlotFactory> Clone for WarmBrowserPool<F> {
 }
 
 impl<F: SlotFactory> WarmBrowserPool<F> {
-    pub fn new(factory: F, mut config: WarmPoolConfig) -> Self {
+    pub fn new(factory: F, config: WarmPoolConfig) -> Self {
+        Self::with_rss_sampler(factory, config, Arc::new(sample_process_rss_bytes))
+    }
+
+    /// Construct a pool with an explicit [`RssSampler`] (useful for
+    /// deterministic tests or platform-specific memory telemetry).
+    pub fn with_rss_sampler(
+        factory: F,
+        mut config: WarmPoolConfig,
+        rss_sampler: RssSampler,
+    ) -> Self {
         if config.max_concurrency == 0 {
             config.max_concurrency = 1;
         }
@@ -568,6 +724,7 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
             config,
             closed: AtomicBool::new(false),
             metrics: Arc::new(PoolMetrics::new()),
+            rss_sampler,
             idle: SyncMutex::new(IdleState::new()),
         });
         Self {
@@ -593,13 +750,17 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
             return Err(PoolError::Closed);
         }
         let started = Instant::now();
-        let permit = self
-            .inner
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| PoolError::Closed)?;
+        let permit = match self.inner.semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => self
+                .inner
+                .semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| PoolError::Closed)?,
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(PoolError::Closed),
+        };
         self.acquire_with_permit(key, permit, started).await
     }
 
@@ -647,8 +808,8 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
                 .record_acquire_latency(started.elapsed());
             return Ok(WarmSlotGuard {
                 store: Arc::clone(&self.inner.store),
-                key: key.clone(),
                 active: Some(ActiveSlot {
+                    key: idle.key,
                     slot: idle.slot,
                     created_at: idle.created_at,
                     reuses: idle.reuses + 1,
@@ -682,8 +843,8 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
             .record_acquire_latency(started.elapsed());
         Ok(WarmSlotGuard {
             store: Arc::clone(&self.inner.store),
-            key: key.clone(),
             active: Some(ActiveSlot {
+                key: Arc::new(key.clone()),
                 slot,
                 created_at: spawned_at,
                 reuses: 1,
@@ -697,10 +858,13 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
     /// Speculatively pre-warm up to `target_count` idle slots for `key`.
     ///
     /// Uses non-blocking permit acquisition (`try_acquire_owned`) so
-    /// speculative pre-warming never starves or queues ahead of live callers.
+    /// speculative pre-warming never starves or queues ahead of live callers,
+    /// and skips spawning when process RSS exceeds `max_rss_mib`.
     /// Returns the number of slots newly spawned and placed into the idle pool.
     pub async fn prewarm(&self, key: &PoolKey, target_count: usize) -> usize {
-        if self.inner.store.closed.load(Ordering::Acquire) {
+        if self.inner.store.closed.load(Ordering::Acquire)
+            || self.inner.store.is_over_memory_ceiling()
+        {
             return 0;
         }
         let cap = target_count
@@ -711,9 +875,12 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         }
         let existing = self.inner.store.idle_count_for_key(key);
         let needed = cap.saturating_sub(existing);
+        let shared_key = Arc::new(key.clone());
         let mut warmed = 0;
         for _ in 0..needed {
-            if self.inner.store.closed.load(Ordering::Acquire) {
+            if self.inner.store.closed.load(Ordering::Acquire)
+                || self.inner.store.is_over_memory_ceiling()
+            {
                 break;
             }
             let Ok(permit) = self.inner.semaphore.clone().try_acquire_owned() else {
@@ -728,15 +895,13 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
                         .cold_spawns
                         .fetch_add(1, Ordering::Relaxed);
                     if slot.is_healthy() && !self.inner.store.closed.load(Ordering::Acquire) {
-                        self.inner.store.push_idle(
-                            key.clone(),
-                            IdleSlot {
-                                slot,
-                                created_at: now,
-                                idle_since: now,
-                                reuses: 0,
-                            },
-                        );
+                        self.inner.store.push_idle(IdleSlot {
+                            key: Arc::clone(&shared_key),
+                            slot,
+                            created_at: now,
+                            idle_since: now,
+                            reuses: 0,
+                        });
                         warmed += 1;
                     } else {
                         self.inner
@@ -773,7 +938,14 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
         self.inner.store.reap_idle()
     }
 
-    /// Spawn a background task that periodically reaps expired idle slots.
+    /// Evict the coldest idle slots (outside locks) while sampled process RSS
+    /// exceeds `WarmPoolConfig::max_rss_mib`. Returns the number evicted.
+    pub fn reap_for_memory_pressure(&self) -> usize {
+        self.inner.store.reap_for_memory_pressure()
+    }
+
+    /// Spawn a background task that periodically reaps expired idle slots and
+    /// enforces the `max_rss_mib` soft memory ceiling.
     /// Automatically stops when the pool is closed or all pool handles drop.
     pub fn start_idle_reaper(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let weak: Weak<IdleStore<F::Slot>> = Arc::downgrade(&self.inner.store);
@@ -796,6 +968,7 @@ impl<F: SlotFactory> WarmBrowserPool<F> {
                     break;
                 }
                 store.reap_idle();
+                store.reap_for_memory_pressure();
             }
         })
     }
