@@ -870,7 +870,9 @@ fn network_bandit_planning_respects_tier_pins_and_graduation() {
         &[FetchBackend::Obscura]
     );
 
-    let mut ledger = DomainLedger::default();
+    let mut ledger = DomainLedger::new(
+        crate::domain_ledger::GraduationConfig::default().with_obscura_fallback(true),
+    );
     let t0 = 1_700_000_000u64;
     let url = "https://target.example.com/page";
 
@@ -1113,7 +1115,9 @@ fn l5_07_native_chrome_selected_first_on_waf_and_graduated_domains() {
     ])
     .opts;
 
-    let mut ledger = DomainLedger::default();
+    let mut ledger = DomainLedger::new(
+        crate::domain_ledger::GraduationConfig::default().with_obscura_fallback(true),
+    );
     let t0 = 1_700_000_000u64;
     let url = "https://waf-target.example.com/article";
 

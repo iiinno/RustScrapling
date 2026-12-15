@@ -133,11 +133,11 @@
 | `BaseFetcher.__init__` | `scrapling/engines/toolbelt/custom.py:193` | `rustscrapling-fetch` | — | 未検証 |
 | `BaseFetcher.display_config` | `scrapling/engines/toolbelt/custom.py:206` | `rustscrapling-fetch` | `crates/rustscrapling-http/src/fetcher.rs::display_config` | 未検証 |
 | `BaseFetcher.configure` | `scrapling/engines/toolbelt/custom.py:217` | `rustscrapling-fetch` | `crates/rustscrapling-http/src/fetcher.rs::configure` | 未検証 |
-| `Fetcher.get` | `scrapling/fetchers/requests.py:32` | `rustscrapling-http` | `crates/rustscrapling-http/src/fetcher.rs::get`, `crates/rustscrapling-http/src/fetcher.rs::get#2`, `crates/rustscrapling-http/src/lib.rs::get` (ほか) | 未検証 |
+| `Fetcher.get` | `scrapling/fetchers/requests.py:32` | `rustscrapling-http` | `crates/rustscrapling-http/src/conformance.rs::get`, `crates/rustscrapling-http/src/fetcher.rs::get`, `crates/rustscrapling-http/src/fetcher.rs::get#2` (ほか) | 未検証 |
 | `Fetcher.post` | `scrapling/fetchers/requests.py:36` | `rustscrapling-http` | `crates/rustscrapling-http/src/fetcher.rs::post`, `crates/rustscrapling-http/src/fetcher.rs::post#2` | 未検証 |
 | `Fetcher.put` | `scrapling/fetchers/requests.py:40` | `rustscrapling-http` | `crates/rustscrapling-http/src/fetcher.rs::put`, `crates/rustscrapling-http/src/fetcher.rs::put#2` | 未検証 |
 | `Fetcher.delete` | `scrapling/fetchers/requests.py:44` | `rustscrapling-http` | `crates/rustscrapling-http/src/fetcher.rs::delete`, `crates/rustscrapling-http/src/fetcher.rs::delete#2`, `crates/rustscrapling-select/src/text_handler.rs::delete` | 未検証 |
-| `AsyncFetcher.get` | `scrapling/fetchers/requests.py:52` | `rustscrapling-http` | `crates/rustscrapling-http/src/fetcher.rs::get`, `crates/rustscrapling-http/src/fetcher.rs::get#2`, `crates/rustscrapling-http/src/lib.rs::get` (ほか) | 未検証 |
+| `AsyncFetcher.get` | `scrapling/fetchers/requests.py:52` | `rustscrapling-http` | `crates/rustscrapling-http/src/conformance.rs::get`, `crates/rustscrapling-http/src/fetcher.rs::get`, `crates/rustscrapling-http/src/fetcher.rs::get#2` (ほか) | 未検証 |
 | `AsyncFetcher.post` | `scrapling/fetchers/requests.py:56` | `rustscrapling-http` | `crates/rustscrapling-http/src/fetcher.rs::post`, `crates/rustscrapling-http/src/fetcher.rs::post#2` | 未検証 |
 | `AsyncFetcher.put` | `scrapling/fetchers/requests.py:60` | `rustscrapling-http` | `crates/rustscrapling-http/src/fetcher.rs::put`, `crates/rustscrapling-http/src/fetcher.rs::put#2` | 未検証 |
 | `AsyncFetcher.delete` | `scrapling/fetchers/requests.py:64` | `rustscrapling-http` | `crates/rustscrapling-http/src/fetcher.rs::delete`, `crates/rustscrapling-http/src/fetcher.rs::delete#2`, `crates/rustscrapling-select/src/text_handler.rs::delete` | 未検証 |

@@ -1398,8 +1398,7 @@ impl HttpClient {
             || self.options.dns_over_https.is_some()
             || self.options.ip_family.is_some();
         if !(self.options.follow_redirects && guarded) {
-            return self
-                .request_hop(request, &initial_url, first_hop_checked, deadline)
+            return Box::pin(self.request_hop(request, &initial_url, first_hop_checked, deadline))
                 .await;
         }
         let limit = self.options.max_redirects.unwrap_or(100).min(100);
@@ -1411,14 +1410,13 @@ impl HttpClient {
             // The first URL is checked by `request_hop` unless already pre-checked;
             // every later hop was checked by the walker below, so it is never resolved twice.
             let active_request = owned_request.as_ref().unwrap_or(request);
-            let response = self
-                .request_hop(
-                    active_request,
-                    &current_url,
-                    first_hop_checked || hop > 0,
-                    deadline,
-                )
-                .await?;
+            let response = Box::pin(self.request_hop(
+                active_request,
+                &current_url,
+                first_hop_checked || hop > 0,
+                deadline,
+            ))
+            .await?;
             let location = response
                 .headers
                 .iter()

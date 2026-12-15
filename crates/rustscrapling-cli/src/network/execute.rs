@@ -1496,7 +1496,7 @@ pub(crate) fn select_browser_engine_order(
     if options.chrome_path.is_some() {
         return BrowserEngineOrder::PinnedChrome;
     }
-    if !has_installed_chrome {
+    if !has_installed_chrome && has_installed_obscura {
         return BrowserEngineOrder::ObscuraFirst;
     }
     if selection.primary == FetchBackend::Obscura
@@ -2233,7 +2233,7 @@ fn execute_tier_inner(
                 && options.obscura_path.is_none()
                 && options.cdp_url.is_none()
             {
-                rustscrapling_browser::installed::obscura_executable()
+                rustscrapling_browser::installed::obscura_executable_if_allowed()
             } else {
                 None
             };
