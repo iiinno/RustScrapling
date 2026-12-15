@@ -937,7 +937,8 @@ fn l5_07_zero_bot_wall_guarantee_escalates_200_ok_waf_and_antibot_walls() {
     let verbose_pad =
         "Security verification policy details and browser diagnostic notice. ".repeat(30);
 
-    let cases: &[(&str, u16, Vec<(String, String)>, String, &str)] = &[
+    type BotWallCase<'a> = (&'a str, u16, Vec<(String, String)>, String, &'a str);
+    let cases: &[BotWallCase<'_>] = &[
         (
             "vercel_200_security_checkpoint",
             200,
