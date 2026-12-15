@@ -95,12 +95,12 @@ class CliSmoke(unittest.TestCase):
         return proc
 
     def test_http_get(self):
-        result = self.cli("get", self.url + "/redirect", "--format", "json")
+        result = self.cli("auto", "--tier", "http", self.url + "/redirect", "--format", "json")
         self.assertEqual(result["schema_version"], 1)
         self.assertIn("article", json.dumps(result).lower())
 
     def test_markdown_and_metadata(self):
-        result = self.cli("md", self.url + "/article", "--format", "json")
+        result = self.cli("auto", "--tier", "http", self.url + "/article", "--format", "json")
         self.assertEqual(result["schema_version"], 1)
         serialized = json.dumps(result)
         self.assertIn("Integration article", serialized)
@@ -114,11 +114,11 @@ class CliSmoke(unittest.TestCase):
         # answers over HTTP otherwise. Either way the article arrives.
         self.assertIn(result["tier"], ("http", "browser"))
         self.assertIn("deterministic local web extraction", result["content"]["text"])
-        failure = self.cli("get", self.url + "/blocked", "--direct", ok=False)
+        failure = self.cli("auto", "--tier", "http", self.url + "/blocked", "--direct", ok=False)
         self.assertEqual(json.loads(failure.stderr)["error"]["kind"], "source_refused")
 
     def test_post_body(self):
-        result = self.cli("post", self.url + "/echo", "--data", "agent-echo-test", "--direct")
+        result = self.cli("auto", "--tier", "http", "--method", "post", self.url + "/echo", "--data", "agent-echo-test", "--direct")
         self.assertEqual(result["status"], 200)
         self.assertIn("agent-echo-test", result["content"]["text"])
 
@@ -157,7 +157,7 @@ class CliSmoke(unittest.TestCase):
             receipt = self.cli("select", str(page), "--css", "h1", "--out", str(dest))
             self.assertEqual(receipt["schema_version"], 1)
             self.assertEqual(len(json.loads(dest.read_text())["results"]), 1)
-            selector = self.cli("selector-gen", str(page), "--css", "h1", "--compat")
+            selector = self.cli("select", "selector-gen", str(page), "--css", "h1", "--compat")
             self.assertEqual(selector["schema_version"], 1)
             # Scrapling intentionally shortens an element with an ID to
             # "#title" instead of redundantly retaining its h1 tag.

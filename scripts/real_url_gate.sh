@@ -18,10 +18,11 @@ fail=0 pdf_total=0 pdf_ok=0 core_total=0 core_ok=0
 printf '%-6s %-5s %8s %8s  %s\n' kind exit rss_mb secs url
 while read -r kind url; do
   case "$kind" in ''|\#*) continue ;; esac
-  cmd=auto; [ "$kind" = pdf ] && cmd=get
+  args=(auto "$url" --format text --max-chars 2000)
+  [ "$kind" = pdf ] && args=(auto --tier http "$url" --format text --max-chars 2000)
   start=$(date +%s)
   ( ulimit -v "$vm_kb"; rm -f "$work/rss"; exec "${timer[@]}" \
-      timeout -k 5 "$secs" "$bin" "$cmd" "$url" --format text --max-chars 2000 \
+      timeout -k 5 "$secs" "$bin" "${args[@]}" \
       >"$work/out" 2>"$work/err" )
   code=$?
   rss=$(tail -1 "$work/rss" 2>/dev/null | tr -dc 0-9); rss=${rss:-0}

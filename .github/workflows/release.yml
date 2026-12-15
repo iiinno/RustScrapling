@@ -384,7 +384,7 @@ jobs:
           mkdir -p "$HOME"
           RUSTSCRAPLING_RELEASE_BASE_URL=http://127.0.0.1:8760 sh scripts/install.sh
           # No --obscura-path: the installed Obscura has to be found by itself.
-          out="$(env -u RUSTSCRAPLING_OBSCURA_PATH timeout 120 "$HOME/.local/bin/rustscrapling" fetch http://127.0.0.1:8761/ --format json)"
+          out="$(env -u RUSTSCRAPLING_OBSCURA_PATH timeout 120 "$HOME/.local/bin/rustscrapling" auto --tier browser http://127.0.0.1:8761/ --format json)"
           echo "$out"
           echo "$out" | grep -q 'rendered-by-js'
           # A tampered archive installs nothing.
@@ -433,7 +433,7 @@ jobs:
             Get-Content -Raw scripts\install.ps1 | Invoke-Expression
             $exe = Join-Path $env:LOCALAPPDATA "rustscrapling\bin\rustscrapling.exe"
             # No --obscura-path: the installed Obscura has to be found by itself.
-            $out = (& $exe fetch http://127.0.0.1:8761/ --format json) -join "`n"
+            $out = (& $exe auto --tier browser http://127.0.0.1:8761/ --format json) -join "`n"
             if ($LASTEXITCODE -ne 0) { throw "fetch failed with $LASTEXITCODE" }
             Write-Host $out
             if ($out -notmatch "rendered-by-js") { throw "the page was not rendered by Obscura" }
