@@ -172,6 +172,7 @@ fn edgar_submissions_by_ticker_and_xbrl_facts_csv() {
     // 1. Ticker resolution + form filtering + JSON output with official/primary tier metadata.
     let out = Command::new(bin)
         .args([
+            "source",
             "official",
             "edgar",
             "AAPL",
@@ -212,6 +213,7 @@ fn edgar_submissions_by_ticker_and_xbrl_facts_csv() {
     let csv_out = Command::new(bin)
         .env("RUSTSCRAPLING_EDGAR_BASE_URL", server.base_url())
         .args([
+            "source",
             "official",
             "edgar",
             "320193",
@@ -311,6 +313,7 @@ fn egov_law_search_and_article_retrieval() {
     let search = Command::new(bin)
         .env("RUSTSCRAPLING_EGOV_BASE_URL", server.base_url())
         .args([
+            "source",
             "official",
             "egov",
             "--search",
@@ -336,6 +339,7 @@ fn egov_law_search_and_article_retrieval() {
     // 2. Article-level retrieval (`--article 1`).
     let art = Command::new(bin)
         .args([
+            "source",
             "official",
             "egov",
             "415AC0000000057",
@@ -411,6 +415,7 @@ fn worldbank_indicator_series_filters_nulls_and_exports_md_and_csv() {
     let out = Command::new(bin)
         .env("RUSTSCRAPLING_WORLDBANK_BASE_URL", server.base_url())
         .args([
+            "source",
             "official",
             "worldbank",
             "NY.GDP.MKTP.CD",
@@ -440,6 +445,7 @@ fn worldbank_indicator_series_filters_nulls_and_exports_md_and_csv() {
     // Verify `--csv` output.
     let csv_out = Command::new(bin)
         .args([
+            "source",
             "official",
             "worldbank",
             "NY.GDP.MKTP.CD",
@@ -468,7 +474,14 @@ fn edinet_and_estat_require_opt_in_keys_and_redact_credentials() {
     // 1. EDINET without API key returns structured `auth_required` error.
     let missing = Command::new(bin)
         .env_remove("EDINET_API_KEY")
-        .args(["official", "edinet", "--date", "2025-06-25", "--direct"])
+        .args([
+            "source",
+            "official",
+            "edinet",
+            "--date",
+            "2025-06-25",
+            "--direct",
+        ])
         .output()
         .expect("run edinet without key");
     assert!(!missing.status.success());
@@ -552,6 +565,7 @@ fn edinet_and_estat_require_opt_in_keys_and_redact_credentials() {
         .env("EDINET_API_KEY", "edinet-secret-xyz")
         .env("RUSTSCRAPLING_EDINET_BASE_URL", server.base_url())
         .args([
+            "source",
             "official",
             "edinet",
             "--date",
@@ -581,7 +595,14 @@ fn edinet_and_estat_require_opt_in_keys_and_redact_credentials() {
     let estat_ok = Command::new(bin)
         .env("ESTAT_APP_ID", "estat-secret-999")
         .env("RUSTSCRAPLING_ESTAT_BASE_URL", server.base_url())
-        .args(["official", "estat", "--stats-id", "0003410379", "--direct"])
+        .args([
+            "source",
+            "official",
+            "estat",
+            "--stats-id",
+            "0003410379",
+            "--direct",
+        ])
         .output()
         .expect("run estat with appId");
     assert!(
@@ -605,7 +626,7 @@ fn official_help_json_and_skills_compact_budget() {
     let bin = env!("CARGO_BIN_EXE_rustscrapling");
 
     let help = Command::new(bin)
-        .args(["official", "--help-json"])
+        .args(["source", "official", "--help-json"])
         .output()
         .expect("run official --help-json");
     assert!(help.status.success());

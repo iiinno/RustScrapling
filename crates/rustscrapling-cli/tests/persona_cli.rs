@@ -53,7 +53,7 @@ fn spawn_header_echo_server() -> (String, CapturedHeaders) {
 #[test]
 fn persona_list_and_show_report_consistent_builtin_presets() {
     let list_out = Command::new(bin())
-        .args(["persona", "list"])
+        .args(["doctor", "persona", "list"])
         .output()
         .expect("run persona list");
     assert!(
@@ -72,7 +72,7 @@ fn persona_list_and_show_report_consistent_builtin_presets() {
     }
 
     let show_out = Command::new(bin())
-        .args(["persona", "show", "chrome_mac_ja"])
+        .args(["doctor", "persona", "show", "chrome_mac_ja"])
         .output()
         .expect("run persona show");
     assert!(show_out.status.success());
@@ -87,7 +87,14 @@ fn persona_list_and_show_report_consistent_builtin_presets() {
 fn persona_check_observe_verifies_wire_headers_for_chrome_and_firefox() {
     for (preset, expect_ch) in [("chrome_mac_ja", true), ("firefox_linux_en", false)] {
         let out = Command::new(bin())
-            .args(["persona", "check", preset, "--observe", "--strict"])
+            .args([
+                "doctor",
+                "persona",
+                "check",
+                preset,
+                "--observe",
+                "--strict",
+            ])
             .output()
             .expect("run persona check --observe");
         assert!(
@@ -120,6 +127,7 @@ fn persona_check_observe_verifies_wire_headers_for_chrome_and_firefox() {
 fn persona_check_detects_cross_layer_contradictions_and_strict_fails() {
     let out = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "check",
             "chrome_mac_ja",
@@ -144,6 +152,7 @@ fn persona_check_detects_cross_layer_contradictions_and_strict_fails() {
 
     let strict_out = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "check",
             "chrome_mac_ja",
@@ -161,7 +170,15 @@ fn get_with_persona_applies_headers_and_opt_in_default_is_unaffected() {
     // 1. With --persona chrome_mac_ja
     let (url, captured) = spawn_header_echo_server();
     let out = Command::new(bin())
-        .args(["get", &url, "--persona", "chrome_mac_ja", "--direct"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            &url,
+            "--persona",
+            "chrome_mac_ja",
+            "--direct",
+        ])
         .output()
         .expect("run get --persona");
     assert!(
@@ -195,7 +212,9 @@ fn get_with_persona_applies_headers_and_opt_in_default_is_unaffected() {
     let (url2, _) = spawn_header_echo_server();
     let warn_out = Command::new(bin())
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             &url2,
             "--persona",
             "chrome_mac_ja",
@@ -222,7 +241,7 @@ fn get_with_persona_applies_headers_and_opt_in_default_is_unaffected() {
     // 3. Without --persona (opt-in check): "persona" key is absent
     let (url3, _) = spawn_header_echo_server();
     let plain_out = Command::new(bin())
-        .args(["get", &url3, "--direct"])
+        .args(["auto", "--tier", "http", &url3, "--direct"])
         .output()
         .expect("run plain get");
     assert!(plain_out.status.success());
@@ -232,7 +251,9 @@ fn get_with_persona_applies_headers_and_opt_in_default_is_unaffected() {
     // 4. Unknown persona returns structured invalid_arguments error
     let bad_out = Command::new(bin())
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "http://127.0.0.1:9/x",
             "--persona",
             "no_such_persona",

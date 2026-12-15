@@ -90,6 +90,7 @@ fn select_similar_relocate_and_adaptive_fallback_match_oracle() {
     assert_eq!(direct, vec!["/html/body/main/section[1]/div/article[2]"]);
 
     let similar = paths(&run(&[
+        "select",
         "similar",
         a,
         "--css",
@@ -111,7 +112,7 @@ fn select_similar_relocate_and_adaptive_fallback_match_oracle() {
         "--format",
         "text",
     ];
-    let mut relocate_args = vec!["relocate", b];
+    let mut relocate_args = vec!["select", "relocate", b];
     relocate_args.extend(args);
     let relocated = paths(&run(&relocate_args));
     assert_eq!(relocated, expected_paths(&data["relocated_40"]));
@@ -122,6 +123,7 @@ fn select_similar_relocate_and_adaptive_fallback_match_oracle() {
 
     // Domain mismatches must not accidentally reuse saved fingerprints.
     let wrong_domain = run(&[
+        "select",
         "relocate",
         b,
         "--id",
@@ -145,6 +147,7 @@ fn select_similar_relocate_and_adaptive_fallback_match_oracle() {
     assert_eq!(default_json["results"][0]["kind"], "element");
 
     let limited_out = run(&[
+        "select",
         "similar",
         a,
         "--css",
@@ -181,6 +184,7 @@ fn select_similar_relocate_and_adaptive_fallback_match_oracle() {
     assert_eq!(on_disk["results"][0]["path"], direct[0]);
 
     let ndjson = run(&[
+        "select",
         "similar",
         a,
         "--css",
@@ -233,6 +237,7 @@ fn select_similar_relocate_and_adaptive_fallback_match_oracle() {
         String::from_utf8_lossy(&save.stderr)
     );
     let fresh_relocated = run(&[
+        "select",
         "relocate",
         b,
         "--compat",

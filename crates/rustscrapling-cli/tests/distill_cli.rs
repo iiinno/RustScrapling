@@ -101,6 +101,7 @@ fn distill_cli_captures_replays_manages_and_promotes_auto_to_rung0() {
     // 1. Distill from capture + save + export TOML + immediate HTTP/2 replay
     let out = Command::new(bin())
         .args([
+            "playbook",
             "distill",
             "--from-capture",
             capture_path.to_str().unwrap(),
@@ -140,6 +141,7 @@ fn distill_cli_captures_replays_manages_and_promotes_auto_to_rung0() {
     // 2. `rscr distill list` & `show`
     let list_out = Command::new(bin())
         .args([
+            "playbook",
             "distill",
             "list",
             "--distill-dir",
@@ -153,6 +155,7 @@ fn distill_cli_captures_replays_manages_and_promotes_auto_to_rung0() {
 
     let show_out = Command::new(bin())
         .args([
+            "playbook",
             "distill",
             "show",
             &pb_id,
@@ -169,6 +172,7 @@ fn distill_cli_captures_replays_manages_and_promotes_auto_to_rung0() {
     // 3. `rscr distill replay` on a dynamic sibling URL (/items/77)
     let replay_out = Command::new(bin())
         .args([
+            "playbook",
             "distill",
             "replay",
             &format!("{base}/items/77"),
@@ -240,6 +244,7 @@ fn distill_cli_captures_replays_manages_and_promotes_auto_to_rung0() {
     // 6. `rscr distill remove` deletes the playbook
     let rm_out = Command::new(bin())
         .args([
+            "playbook",
             "distill",
             "remove",
             &pb_id,

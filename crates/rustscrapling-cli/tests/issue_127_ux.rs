@@ -68,7 +68,9 @@ fn max_chars_compacts_json_envelope_and_reports_minimum_when_too_small() {
 
     // 300 chars fits after compacting bulky metadata/headers and trimming content.
     let ok = run_cli(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         &format!("{base}/article"),
         "--direct",
         "--max-chars",
@@ -90,7 +92,9 @@ fn max_chars_compacts_json_envelope_and_reports_minimum_when_too_small() {
 
     // 40 chars is smaller than even the minimal 0-char-body envelope: must report minimum chars.
     let too_small = run_cli(&[
-        "get",
+        "auto",
+        "--tier",
+        "http",
         &format!("{base}/article"),
         "--direct",
         "--max-chars",

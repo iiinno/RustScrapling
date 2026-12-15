@@ -694,7 +694,10 @@ fn private_state_dir(root: &Path) -> PathBuf {
 
 /// `rustscrapling session tool <name> --args <json>` in its own process.
 fn run_tool(state: &Path, tool: &str, arguments: &str) -> Output {
-    run_cli(&["session", "tool", tool, "--args", arguments], state)
+    run_cli(
+        &["daemon", "session", "tool", tool, "--args", arguments],
+        state,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -932,13 +935,13 @@ fn cli_single_shot_operations_and_typed_errors() {
     let host = origin.addr.split(':').next().unwrap().to_owned();
 
     let article = origin.url("/article");
-    let got = json_ok(&run_cli(&["get", &article], &state));
+    let got = json_ok(&run_cli(&["auto", "--tier", "http", &article], &state));
     assert_eq!(got["schema_version"], 1);
     assert_eq!(got["status"], 200);
     let text = text_of(&got["content"]["text"]);
     assert!(text.contains("marker /article"), "{got}");
 
-    let markdown = stdout_text(&run_cli(&["get", &article], &state));
+    let markdown = stdout_text(&run_cli(&["auto", "--tier", "http", &article], &state));
     assert!(markdown.contains("marker /article"), "{markdown}");
 
     // The page is thin and fills a paragraph from a script, so `auto` renders
@@ -956,7 +959,10 @@ fn cli_single_shot_operations_and_typed_errors() {
 
     let saved_path = root.join("article.json");
     let saved_arg = saved_path.to_str().unwrap();
-    let receipt = run_cli(&["get", &article, "--out", saved_arg], &state);
+    let receipt = run_cli(
+        &["auto", "--tier", "http", &article, "--out", saved_arg],
+        &state,
+    );
     assert_eq!(json_ok(&receipt)["schema_version"], 1);
     let written = std::fs::read_to_string(&saved_path).unwrap();
     let saved: Value = serde_json::from_str(&written).unwrap();
@@ -964,12 +970,18 @@ fn cli_single_shot_operations_and_typed_errors() {
     assert!(written.contains("marker /article"), "{written}");
 
     let echo_url = format!("{base}/echo");
-    let posted = json_ok(&run_cli(&["post", &echo_url, "--data", "g02"], &state));
+    let posted = json_ok(&run_cli(
+        &["auto", "--method", "POST", &echo_url, "--data", "g02"],
+        &state,
+    ));
     assert_eq!(posted["status"], 200);
     assert!(text_of(&posted["content"]["text"]).contains("echo g02"));
-    let put = run_cli(&["put", &echo_url, "--data", "g02-put"], &state);
+    let put = run_cli(
+        &["auto", "--method", "PUT", &echo_url, "--data", "g02-put"],
+        &state,
+    );
     assert!(text_of(&json_ok(&put)["content"]["text"]).contains("echo g02-put"));
-    let delete = run_cli(&["delete", &echo_url], &state);
+    let delete = run_cli(&["auto", "--method", "DELETE", &echo_url], &state);
     assert_eq!(json_ok(&delete)["status"], 200);
 
     let local = root.join("local.html");
@@ -979,7 +991,7 @@ fn cli_single_shot_operations_and_typed_errors() {
     std::fs::write(&local, page).unwrap();
     let local_arg = local.to_str().unwrap();
 
-    let local_md = json_ok(&run_cli(&["md", local_arg], &state));
+    let local_md = json_ok(&run_cli(&["auto", local_arg], &state));
     assert_eq!(local_md["tier"], "local");
     let text = text_of(&local_md["content"]["text"]);
     assert!(text.contains("local marker"), "{local_md}");
@@ -992,12 +1004,15 @@ fn cli_single_shot_operations_and_typed_errors() {
     assert_eq!(list_of(&json_ok(&by_text)["results"]).len(), 1);
     let regex = run_cli(&["select", local_arg, "--regex", "^local marker$"], &state);
     assert_eq!(list_of(&json_ok(&regex)["results"]).len(), 1);
-    let similar = run_cli(&["similar", local_arg, "--css", "p.content"], &state);
+    let similar = run_cli(
+        &["select", "similar", local_arg, "--css", "p.content"],
+        &state,
+    );
     assert!(!list_of(&json_ok(&similar)["results"]).is_empty());
 
-    let no_reference = run_cli(&["selector-gen", local_arg], &state);
+    let no_reference = run_cli(&["select", "selector-gen", local_arg], &state);
     assert_eq!(error_kind(&no_reference), "invalid_arguments");
-    let generated = run_cli(&["selector-gen", local_arg, "--css", "p"], &state);
+    let generated = run_cli(&["select", "selector-gen", local_arg, "--css", "p"], &state);
     let generated = json_ok(&generated);
     assert!(text_of(&generated["css"]).contains('p'), "{generated}");
     assert!(!text_of(&generated["xpath"]).is_empty(), "{generated}");
@@ -1064,7 +1079,10 @@ obey_robots = true\n",
     // Typed errors on the same path.
     let missing = root.join("missing.html");
     let missing_arg = missing.to_str().unwrap();
-    let zero = run_cli(&["get", &article, "--timeout", "0"], &state);
+    let zero = run_cli(
+        &["auto", "--tier", "http", &article, "--timeout", "0"],
+        &state,
+    );
     assert_eq!(error_kind(&zero), "invalid_request");
     let absent = run_cli(&["select", missing_arg], &state);
     assert_eq!(error_kind(&absent), "io");
@@ -1072,11 +1090,11 @@ obey_robots = true\n",
     assert_eq!(error_kind(&bad_parser), "parse");
     let no_selector = run_cli(&["select", local_arg], &state);
     assert_eq!(error_kind(&no_selector), "invalid_arguments");
-    let not_found = run_cli(&["get", &origin.url("/missing")], &state);
+    let not_found = run_cli(&["auto", "--tier", "http", &origin.url("/missing")], &state);
     assert_eq!(error_kind(&not_found), "source_http");
-    let network = run_cli(&["network", "search"], &state);
+    let network = run_cli(&["daemon", "network", "search"], &state);
     assert_eq!(error_kind(&network), "not_running");
-    let session = run_cli(&["session", "list"], &state);
+    let session = run_cli(&["daemon", "session", "list"], &state);
     assert_eq!(error_kind(&session), "not_running");
     let install = run_cli(&["install", "--sha256", "zz"], &state);
     assert_eq!(error_kind(&install), "invalid_arguments");
@@ -1111,7 +1129,15 @@ fn select_with_storage(state: &Path, target: &str, storage: &str) -> Output {
 /// Relocates the element saved by `select_with_storage` in another process.
 fn relocate_from_storage(state: &Path, target: &str, storage: &str) -> Value {
     let relocated = run_cli(
-        &["relocate", target, "--id", "g02", "--storage-file", storage],
+        &[
+            "select",
+            "relocate",
+            target,
+            "--id",
+            "g02",
+            "--storage-file",
+            storage,
+        ],
         state,
     );
     json_ok(&relocated)
@@ -1132,18 +1158,48 @@ fn cli_browser_tier_commands_use_obscura() {
     let page = origin.url("/cli-browser");
     let executable = browser.executable();
 
-    let fetched = run_cli(&["fetch", &page, "--obscura-path", &executable], &state);
+    let fetched = run_cli(
+        &[
+            "auto",
+            "--tier",
+            "browser",
+            &page,
+            "--obscura-path",
+            &executable,
+        ],
+        &state,
+    );
     let fetched = json_ok(&fetched);
     assert_eq!(fetched["status"], 200, "{fetched}");
     assert_eq!(fetched["tier"], "browser");
     assert!(text_of(&fetched["content"]["text"]).contains("rendered-by-js"));
 
-    let stealth = run_cli(&["stealth", &page, "--obscura-path", &executable], &state);
+    let stealth = run_cli(
+        &[
+            "auto",
+            "--tier",
+            "stealth",
+            &page,
+            "--obscura-path",
+            &executable,
+        ],
+        &state,
+    );
     let stealth = json_ok(&stealth);
     assert_eq!(stealth["tier"], "browser");
     assert!(text_of(&stealth["content"]["text"]).contains("rendered-by-js"));
 
-    let broken = run_cli(&["fetch", &page, "--obscura-path", "/missing"], &state);
+    let broken = run_cli(
+        &[
+            "auto",
+            "--tier",
+            "browser",
+            &page,
+            "--obscura-path",
+            "/missing",
+        ],
+        &state,
+    );
     // An engine that cannot start is `unavailable` (D-041).
     assert_eq!(error_kind(&broken), "unavailable");
 
@@ -1161,23 +1217,26 @@ fn daemon_ipc_operations_and_restart_are_typed() {
 
     let before = daemon_requests(&state);
     let article = origin.url("/daemon-article");
-    let got = json_ok(&run_cli(&["get", &article], &state));
+    let got = json_ok(&run_cli(&["auto", "--tier", "http", &article], &state));
     assert_eq!(got["status"], 200);
     let auto = json_ok(&run_cli(&["auto", &article], &state));
     assert_eq!(auto["status"], 200);
-    let markdown = json_ok(&run_cli(&["md", &article], &state));
+    let markdown = json_ok(&run_cli(&["auto", &article], &state));
     assert_eq!(markdown["status"], 200);
     assert!(daemon_requests(&state) >= before + 3);
 
     let echo = origin.url("/echo");
-    let posted = run_cli(&["post", &echo, "--data", "g02"], &state);
+    let posted = run_cli(
+        &["auto", "--method", "POST", &echo, "--data", "g02"],
+        &state,
+    );
     assert_eq!(json_ok(&posted)["status"], 200);
 
     // The browser tier through the daemon: without a per-request browser
     // option the daemon owns the browser (`RUSTSCRAPLING_OBSCURA_PATH` in CI,
     // or a system Chrome/Obscura binary if installed on the host).
     let page = origin.url("/daemon-browser-tier");
-    let fetched = run_cli(&["fetch", &page], &state);
+    let fetched = run_cli(&["auto", "--tier", "browser", &page], &state);
     if std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH").is_some() || fetched.status.success() {
         let fetched = json_ok(&fetched);
         assert_eq!(fetched["tier"], "browser", "{fetched}");
@@ -1190,7 +1249,7 @@ fn daemon_ipc_operations_and_restart_are_typed() {
         assert_eq!(kind, "unavailable");
     }
 
-    let search = run_cli(&["network", "search", "--limit", "5"], &state);
+    let search = run_cli(&["daemon", "network", "search", "--limit", "5"], &state);
     let search = json_ok(&search);
     assert_eq!(search["network"]["source"], "daemon_fetch");
     assert_eq!(search["network"]["in_memory"], true);
@@ -1198,24 +1257,24 @@ fn daemon_ipc_operations_and_restart_are_typed() {
     assert!(!records.is_empty(), "{search}");
 
     // A named HTTP session opened in one process, used from the others.
-    let open_named = ["session", "open", "--http", "--session-id", "g02"];
+    let open_named = ["daemon", "session", "open", "--http", "--session-id", "g02"];
     let opened = json_ok(&run_cli(&open_named, &state));
     assert_eq!(opened["tool"], "open_request_session");
     assert_eq!(opened["result"]["session_type"], "static");
     let duplicate = run_cli(&open_named, &state);
     assert_eq!(error_kind(&duplicate), "duplicate_session");
-    let fresh_list = json_ok(&run_cli(&["session", "list"], &state));
+    let fresh_list = json_ok(&run_cli(&["daemon", "session", "list"], &state));
     assert_eq!(list_of(&fresh_list["result"]["result"]).len(), 1);
 
     let request = origin.url("/session-request");
-    let sessioned = ["session", "request", "g02", request.as_str()];
+    let sessioned = ["daemon", "session", "request", "g02", request.as_str()];
     let sessioned = json_ok(&run_cli(&sessioned, &state));
     assert_eq!(sessioned["result"]["status"], 200);
     let content = &sessioned["result"]["content"][0];
     assert!(text_of(content).contains("marker /session-request"));
 
     let tool_args = json!({"url": &article, "extraction_type": "text"}).to_string();
-    let missing_url = run_cli(&["session", "tool", "make_request"], &state);
+    let missing_url = run_cli(&["daemon", "session", "tool", "make_request"], &state);
     assert_eq!(error_kind(&missing_url), "invalid_arguments");
     let made = json_ok(&run_tool(&state, "make_request", &tool_args));
     assert_eq!(made["result"]["status"], 200);
@@ -1226,17 +1285,20 @@ fn daemon_ipc_operations_and_restart_are_typed() {
     let via = json!({"session_id": "g02-http", "url": &request}).to_string();
     let via_session = run_tool(&state, "session_make_request", &via);
     assert_eq!(json_ok(&via_session)["result"]["status"], 200);
-    json_ok(&run_cli(&["session", "close", "g02-http"], &state));
-    let listed = json_ok(&run_cli(&["session", "list"], &state));
+    json_ok(&run_cli(
+        &["daemon", "session", "close", "g02-http"],
+        &state,
+    ));
+    let listed = json_ok(&run_cli(&["daemon", "session", "list"], &state));
     assert_eq!(list_of(&listed["result"]["result"]).len(), 1);
-    json_ok(&run_cli(&["session", "close", "g02"], &state));
-    let gone = run_cli(&["session", "close", "g02"], &state);
+    json_ok(&run_cli(&["daemon", "session", "close", "g02"], &state));
+    let gone = run_cli(&["daemon", "session", "close", "g02"], &state);
     assert_eq!(error_kind(&gone), "session_not_found");
 
     // Typed tool, argument and session errors over the same authenticated IPC.
-    let unknown = run_cli(&["session", "tool", "not_a_tool"], &state);
+    let unknown = run_cli(&["daemon", "session", "tool", "not_a_tool"], &state);
     assert_eq!(error_kind(&unknown), "invalid_request");
-    let not_object = run_cli(&["session", "tool", "list_sessions"], &state);
+    let not_object = run_cli(&["daemon", "session", "tool", "list_sessions"], &state);
     assert_eq!(json_ok(&not_object)["result"]["result"], json!([]));
     let bad_args = run_tool(&state, "list_sessions", "[1]");
     assert_eq!(error_kind(&bad_args), "invalid_arguments");
@@ -1248,9 +1310,9 @@ fn daemon_ipc_operations_and_restart_are_typed() {
     let token = text_of(&serde_json::from_str::<Value>(&private).unwrap()["token"]);
     let tampered = private.replace(&token, &"0".repeat(64));
     std::fs::write(&state, tampered).unwrap();
-    let denied = run_cli(&["session", "list"], &state);
+    let denied = run_cli(&["daemon", "session", "list"], &state);
     let denied_status = run_cli(&["daemon", "status"], &state);
-    let denied_get = run_cli(&["get", &article], &state);
+    let denied_get = run_cli(&["auto", "--tier", "http", &article], &state);
     std::fs::write(&state, &private).unwrap();
     assert_eq!(error_kind(&denied), "unauthorized");
     assert_eq!(error_kind(&denied_status), "unauthorized");
@@ -1266,7 +1328,7 @@ fn daemon_ipc_operations_and_restart_are_typed() {
     // `start` reclaims the file instead of needing a manual delete.
     let stale = private.clone();
     stop_daemon(&state);
-    let stopped = run_cli(&["session", "list"], &state);
+    let stopped = run_cli(&["daemon", "session", "list"], &state);
     assert_eq!(error_kind(&stopped), "not_running");
     let stopped = run_cli(&["daemon", "status"], &state);
     assert_eq!(error_kind(&stopped), "not_running");
@@ -1276,13 +1338,13 @@ fn daemon_ipc_operations_and_restart_are_typed() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let restarting = run_cli(&["session", "list"], &state);
+    let restarting = run_cli(&["daemon", "session", "list"], &state);
     assert_eq!(error_kind(&restarting), "not_running");
     wait_for_daemon_exit(&serde_json::from_str::<Value>(&stale).unwrap());
     let restarted = start_daemon(&state);
-    let fresh = json_ok(&run_cli(&["session", "list"], &state));
+    let fresh = json_ok(&run_cli(&["daemon", "session", "list"], &state));
     assert_eq!(list_of(&fresh["result"]["result"]).len(), 0);
-    let fetched = json_ok(&run_cli(&["get", &article], &state));
+    let fetched = json_ok(&run_cli(&["auto", "--tier", "http", &article], &state));
     assert_eq!(fetched["status"], 200);
 
     drop(restarted);
@@ -1307,6 +1369,7 @@ fn daemon_hosts_browser_session_tools() {
     let endpoint = browser.endpoint();
 
     let open = [
+        "daemon",
         "session",
         "open",
         "--session-id",
@@ -1318,13 +1381,13 @@ fn daemon_hosts_browser_session_tools() {
     assert_eq!(opened["result"]["session_type"], "stealthy");
 
     let page = origin.url("/daemon-browser");
-    let fetched = run_cli(&["session", "fetch", "tab", &page], &state);
+    let fetched = run_cli(&["daemon", "session", "fetch", "tab", &page], &state);
     let fetched = json_ok(&fetched);
     assert_eq!(fetched["result"]["status"], 200);
     let content = &fetched["result"]["content"][0];
     assert!(text_of(content).contains("rendered-by-js"), "{fetched}");
 
-    let missing_session = run_cli(&["session", "tool", "browser_extract"], &state);
+    let missing_session = run_cli(&["daemon", "session", "tool", "browser_extract"], &state);
     assert_eq!(error_kind(&missing_session), "invalid_arguments");
     let extract_args = "{\"session_id\":\"tab\"}";
     let extracted = json_ok(&run_tool(&state, "browser_extract", extract_args));
@@ -1363,7 +1426,7 @@ fn daemon_hosts_browser_session_tools() {
     // Obscura has no DOMStorage domain; the save falls back to
     // `Runtime.evaluate` for localStorage (D-022) and says so.
     let save = json_ok(&run_cli(
-        &["session", "save-state", "tab", "g02.json"],
+        &["daemon", "session", "save-state", "tab", "g02.json"],
         &state,
     ));
     assert_eq!(save["result"]["saved"], true, "{save}");
@@ -1372,8 +1435,8 @@ fn daemon_hosts_browser_session_tools() {
         "{save}"
     );
 
-    json_ok(&run_cli(&["session", "close", "tab"], &state));
-    let closed = json_ok(&run_cli(&["session", "list"], &state));
+    json_ok(&run_cli(&["daemon", "session", "close", "tab"], &state));
+    let closed = json_ok(&run_cli(&["daemon", "session", "list"], &state));
     assert_eq!(list_of(&closed["result"]["result"]).len(), 0);
 
     drop(daemon);
@@ -1449,10 +1512,10 @@ fn concurrent_clients_share_one_daemon_without_crosstalk() {
     let root = temp_root("concurrent");
     let state = root.join("private").join("daemon.json");
     let daemon = start_daemon(&state);
-    let opened = run_cli(&["session", "open", "--http"], &state);
+    let opened = run_cli(&["daemon", "session", "open", "--http"], &state);
     let opened = json_ok(&opened);
     assert_eq!(opened["result"]["session_type"], "static");
-    let listed = json_ok(&run_cli(&["session", "list"], &state));
+    let listed = json_ok(&run_cli(&["daemon", "session", "list"], &state));
     let sessions = list_of(&listed["result"]["result"]);
     let shared = text_of(&sessions[0]["session_id"]);
 
@@ -1470,14 +1533,14 @@ fn concurrent_clients_share_one_daemon_without_crosstalk() {
         threads.push(std::thread::spawn(move || {
             let marker = format!("/unique/plain-{index}");
             let url = format!("http://{addr}{marker}");
-            let fetched = json_ok(&run_cli(&["get", &url], &state));
+            let fetched = json_ok(&run_cli(&["auto", "--tier", "http", &url], &state));
             assert_eq!(fetched["status"], 200);
             let text = text_of(&fetched["content"]["text"]);
             assert!(text.contains(&marker), "plain {index}: {fetched}");
 
             let marker = format!("/unique/session-{index}");
             let url = format!("http://{addr}{marker}");
-            let sessioned = run_cli(&["session", "request", &shared, &url], &state);
+            let sessioned = run_cli(&["daemon", "session", "request", &shared, &url], &state);
             let sessioned = json_ok(&sessioned);
             assert_eq!(sessioned["result"]["status"], 200);
             let text = text_of(&sessioned["result"]["content"][0]);

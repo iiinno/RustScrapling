@@ -21,6 +21,7 @@ fn persona_check_observe_transport_passes_for_builtin_presets() {
     ] {
         let out = Command::new(bin())
             .args([
+                "doctor",
                 "persona",
                 "check",
                 preset,
@@ -70,6 +71,7 @@ fn persona_check_observe_transport_passes_for_builtin_presets() {
 fn persona_check_observe_transport_detects_mismatched_impersonate_and_fails_strict() {
     let out = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "check",
             "chrome_win_en",
@@ -99,6 +101,7 @@ fn persona_check_observe_transport_detects_mismatched_impersonate_and_fails_stri
 
     let strict_out = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "check",
             "chrome_win_en",
@@ -132,6 +135,7 @@ fn persona_check_with_custom_mismatched_profile_fails_strict() {
 
     let out = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "check",
             "chrome_win_en",
@@ -165,6 +169,7 @@ fn persona_capture_transport_roundtrips_json_and_toml_and_rechecks_cleanly() {
     // 1. Capture Chrome profile to JSON and re-verify against it with --profile --strict
     let cap_json = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "capture-transport",
             "chrome_mac_ja",
@@ -184,6 +189,7 @@ fn persona_capture_transport_roundtrips_json_and_toml_and_rechecks_cleanly() {
 
     let verify_json = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "check",
             "chrome_mac_ja",
@@ -208,6 +214,7 @@ fn persona_capture_transport_roundtrips_json_and_toml_and_rechecks_cleanly() {
     // 2. Capture Firefox profile to TOML and verify reload + recheck
     let cap_toml = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "capture-transport",
             "firefox_linux_en",
@@ -221,6 +228,7 @@ fn persona_capture_transport_roundtrips_json_and_toml_and_rechecks_cleanly() {
 
     let verify_toml = Command::new(bin())
         .args([
+            "doctor",
             "persona",
             "check",
             "firefox_linux_en",
@@ -244,7 +252,7 @@ fn persona_capture_transport_roundtrips_json_and_toml_and_rechecks_cleanly() {
 #[test]
 fn persona_check_without_observe_transport_remains_opt_in() {
     let out = Command::new(bin())
-        .args(["persona", "check", "chrome_win_en"])
+        .args(["doctor", "persona", "check", "chrome_win_en"])
         .output()
         .expect("run plain persona check");
     assert!(out.status.success());

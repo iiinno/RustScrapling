@@ -68,14 +68,22 @@ fn error_of(output: &Output) -> Value {
 #[test]
 fn the_http_tier_refuses_a_loopback_destination() {
     let url = format!("http://127.0.0.1:{}/", serve());
-    let allowed = run(&["get", &url, "--format", "json"], None, &[]);
+    let allowed = run(
+        &["auto", "--tier", "http", &url, "--format", "json"],
+        None,
+        &[],
+    );
     assert!(
         allowed.status.success(),
         "{}",
         String::from_utf8_lossy(&allowed.stderr)
     );
 
-    let refused = run(&["get", &url, "--format", "json"], Some("1"), &[]);
+    let refused = run(
+        &["auto", "--tier", "http", &url, "--format", "json"],
+        Some("1"),
+        &[],
+    );
     assert!(!refused.status.success());
     let error = error_of(&refused);
     let message = error["error"]["message"].as_str().unwrap_or_default();
@@ -92,7 +100,11 @@ fn the_http_tier_refuses_a_loopback_destination() {
 #[test]
 fn an_explicit_off_value_keeps_the_old_behaviour() {
     let url = format!("http://127.0.0.1:{}/", serve());
-    let output = run(&["get", &url, "--format", "json"], Some("0"), &[]);
+    let output = run(
+        &["auto", "--tier", "http", &url, "--format", "json"],
+        Some("0"),
+        &[],
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -114,7 +126,9 @@ fn the_browser_tier_refuses_a_loopback_destination() {
     let url = format!("http://127.0.0.1:{}/", serve());
     let allowed = run(
         &[
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             &url,
             "--format",
             "json",
@@ -132,7 +146,9 @@ fn the_browser_tier_refuses_a_loopback_destination() {
 
     let refused = run(
         &[
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             &url,
             "--format",
             "json",
@@ -158,7 +174,9 @@ fn an_attached_browser_is_refused() {
     let url = format!("http://127.0.0.1:{}/", serve());
     let output = run(
         &[
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             &url,
             "--format",
             "json",

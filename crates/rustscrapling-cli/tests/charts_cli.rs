@@ -206,7 +206,7 @@ fn cdp_embedded_multi_library_charts_local_file_and_flag_conflicts() {
     std::fs::write(&local_html, html).unwrap();
 
     let out = Command::new(bin)
-        .args(["md", local_html.to_str().unwrap(), "--charts", "--json"])
+        .args(["auto", local_html.to_str().unwrap(), "--charts", "--json"])
         .output()
         .expect("run md local --charts --json");
     assert!(
@@ -223,7 +223,7 @@ fn cdp_embedded_multi_library_charts_local_file_and_flag_conflicts() {
 
     // Flag conflict: `--charts` + `--tables` must fail.
     let conflict = Command::new(bin)
-        .args(["md", local_html.to_str().unwrap(), "--charts", "--tables"])
+        .args(["auto", local_html.to_str().unwrap(), "--charts", "--tables"])
         .output()
         .expect("run conflicting flags");
     assert!(!conflict.status.success());

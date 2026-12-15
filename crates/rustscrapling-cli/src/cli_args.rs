@@ -28,6 +28,45 @@ pub(crate) struct OutputOptions {
     pub(crate) max_chars: Option<usize>,
 }
 
+/// HTTP method for `rscr auto`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AutoMethod {
+    #[default]
+    #[value(alias = "GET")]
+    Get,
+    #[value(alias = "POST")]
+    Post,
+    #[value(alias = "PUT")]
+    Put,
+    #[value(alias = "DELETE")]
+    Delete,
+}
+
+impl AutoMethod {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// Execution tier for `rscr auto`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AutoTier {
+    /// Automatically choose HTTP or a configured CDP browser tier.
+    #[default]
+    Auto,
+    /// Plain HTTP only (no browser).
+    Http,
+    /// Render in the configured browser.
+    Browser,
+    /// Render using the browser's stealth path (no unconditional Runtime.enable).
+    Stealth,
+}
+
 /// Upstream `scrapling mcp` options.
 #[derive(Args)]
 pub(crate) struct McpArgs {
@@ -74,31 +113,34 @@ RustScrapling ({version}) — web fetcher & extractor (alias: rscr)
 Usage: rscr <COMMAND> [OPTIONS]
 
 Start here:
-  rscr auto <URL> --md                         # HTTP->browser fallback, clean Markdown
-  rscr auto <URL> --md -o page.md              # save large page/table + receipt (lines & preview)
-  rscr auto <URL> --outline --md               # compact heading TOC (id, ~tok)
-  rscr auto <URL> --section <id1,id2> --md     # fetch 1+ sections (comma-separated)
-  rscr auto <URL> --query \"<terms>\" --md       # matching passages + headings in 1 turn
-  rscr get <URL> --fields url,status,markdown  # compact JSON (no html/text dup)
-  printf '%s\\n' U1 U2 | rscr auto --stdin --md # compact batch NDJSON (dedup + error body_excerpt)
+  rscr auto <URL|FILE> --md                         # HTTP->browser fallback (or local HTML), clean Markdown
+  rscr auto <URL> --tier http --fields url,markdown # HTTP-only compact JSON (--tier auto|http|browser|stealth)
+  rscr auto <URL> --outline --md                    # compact heading TOC (id, ~tok)
+  rscr auto <URL> --section <id1,id2> --md          # fetch 1+ sections (comma-separated)
+  rscr auto <URL> --query \"<terms>\" --md            # matching passages + headings in 1 turn
+  printf '%s\\n' U1 U2 | rscr auto --stdin --md      # compact batch NDJSON (dedup + error body_excerpt)
 
-Fetch (recommended default: auto):
-  auto  get (HTTP)  fetch (browser)  stealth (browser)  post  put  delete
+Fetch & Research:
+  auto      Fetch URL(s) or local HTML (--tier auto|http|browser|stealth, --method GET|POST|PUT|DELETE)
+  research  Search the web (swarm/provider), fetch concurrently, deduplicate, and emit cited Markdown/JSONL
+  crawl     Crawl via TOML spec, map site URLs (`crawl map`), or replay WARC archives (`crawl replay`)
+  source    Login-free vertical sources (`source x|reddit|social|media|images|official`)
 
-Extract & Select:
-  md  extract  select  similar  relocate  selector-gen
+Extract, Select & Playbooks:
+  select    DOM selection, similarity (`select similar`), relocation (`select relocate`), selector-gen
+  extract   Scrapling-compatible fetch directly to HTML, Markdown, or text file
+  playbook  Auto-API distill, HAR-to-API adapter (`playbook adapter`), and plugins (`playbook list|run`)
 
-Crawl & Research:
-  research  map  crawl  replay  x  reddit  social  media  images  official
+Auth & Daemon:
+  auth      Dedicated login browser profiles, domain grants, and encrypted Auth Vault (`auth vault`)
+  daemon    Shared fetch daemon, sessions (`daemon session`), network log, and tier learning
 
-Auth, Daemon & Sessions:
-  auth  daemon  session  network  learning
-
-AI & Integration:
-  mcp  skills  shell  plugin  vault  distill  adapter
-
-Setup & Diagnostics:
-  install  doctor  persona  help
+AI, Setup & Diagnostics:
+  mcp       Scrapling-compatible MCP server (16 tools) over stdio or streamable HTTP
+  skills    Version-matched bundled SKILL.md guides (`skills get --compact`)
+  install   Install Obscura or Chrome for Testing with SHA-256 verification
+  doctor    Check browsers/sandbox health, run `--bench`, or inspect personas (`doctor persona`)
+  shell     Interactive scraping console
 
 Options:
 {options}
@@ -129,99 +171,111 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Start, stop, or inspect the local daemon (reuses warm sessions and learned tiers).
-    Daemon(crate::daemon::DaemonArgs),
-    /// Open, reuse, or persist named browser/HTTP sessions hosted by the daemon.
-    Session(crate::sessions::SessionArgs),
-    /// Run the Scrapling-compatible MCP server (16 tools) over stdio or streamable HTTP.
-    Mcp(McpArgs),
+    /// Fetch URL(s) or local HTML with automatic HTTP->browser escalation, tier pinning, or HTTP methods.
+    Auto {
+        /// Target URL(s) or local HTML file. Optional when --stdin is set; multiple URLs stream NDJSON.
+        #[arg(id = "url", value_name = "URL|FILE", required_unless_present = "stdin")]
+        urls: Vec<String>,
+        /// HTTP method (default: GET).
+        #[arg(long, value_enum, default_value_t = AutoMethod::Get)]
+        method: AutoMethod,
+        /// Execution tier: auto (default), http, browser, or stealth.
+        #[arg(long, value_enum, default_value_t = AutoTier::Auto)]
+        tier: AutoTier,
+        #[command(flatten)]
+        batch: crate::batch_explain::BatchArgs,
+        #[command(flatten)]
+        explain: crate::batch_explain::ExplainArgs,
+        #[command(flatten)]
+        options: crate::network::RequestOptions,
+    },
+    /// Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL.
+    Research(crate::research::ResearchArgs),
+    /// Crawl links via TOML spec, map site URLs (`crawl map`), or replay WARC archives (`crawl replay`).
+    Crawl(CrawlCommand),
+    /// Fetch login-free vertical sources (X, Reddit, social, media transcripts, images, official filings).
+    Source {
+        #[command(subcommand)]
+        action: SourceAction,
+    },
+    /// Extract DOM elements from HTML via CSS/XPath/text/regex, find similar, relocate, or generate selectors.
+    Select(SelectCommand),
     /// Fetch a page and write HTML, Markdown, or text directly to a file.
     Extract(crate::extract::ExtractArgs),
-    /// Install Obscura (default browser), Chrome for Testing (WAF tier), or both with SHA-256 verification.
-    Install(crate::install::InstallArgs),
-    /// Check installed browsers, shared libraries, and Chrome sandbox health (or run --bench).
-    Doctor(crate::doctor_bench::DoctorArgs),
-    /// Inspect built-in personas and run cross-layer consistency self-checks.
-    Persona(crate::persona_cmd::PersonaArgs),
-    /// Open the interactive scraping console.
-    Shell(crate::shell::ShellArgs),
-    /// Search recent upstream requests recorded by the daemon.
-    Network(crate::sessions::NetworkArgs),
-    /// Fetch a page via plain HTTP only and extract clean article content (no browser).
-    Get {
-        /// Target URL(s). Optional when --stdin is set; multiple URLs stream NDJSON.
-        #[arg(id = "url", value_name = "URL", required_unless_present = "stdin")]
-        urls: Vec<String>,
-        #[command(flatten)]
-        batch: crate::batch_explain::BatchArgs,
-        #[command(flatten)]
-        explain: crate::batch_explain::ExplainArgs,
-        #[command(flatten)]
-        options: crate::network::RequestOptions,
+    /// Manage Auto-API distilled playbooks, HAR-compiled site adapters, and external plugins.
+    Playbook {
+        #[command(subcommand)]
+        action: PlaybookAction,
     },
-    /// Automatically choose HTTP or a configured CDP browser tier.
-    Auto {
-        /// Target URL(s). Optional when --stdin is set; multiple URLs stream NDJSON.
-        #[arg(id = "url", value_name = "URL", required_unless_present = "stdin")]
-        urls: Vec<String>,
-        #[command(flatten)]
-        batch: crate::batch_explain::BatchArgs,
-        #[command(flatten)]
-        explain: crate::batch_explain::ExplainArgs,
-        #[command(flatten)]
-        options: crate::network::RequestOptions,
+    /// Manage dedicated login browser profiles, per-domain grants, and encrypted Auth Vault (`auth vault`).
+    Auth {
+        #[command(subcommand)]
+        action: crate::auth::AuthAction,
     },
-    /// Render a URL in the configured browser.
-    Fetch {
-        url: String,
-        #[command(flatten)]
-        explain: crate::batch_explain::ExplainArgs,
-        #[command(flatten)]
-        options: crate::network::RequestOptions,
-    },
-    /// Fetch using the browser's stealth path (no unconditional Runtime.enable).
-    Stealth {
-        url: String,
-        #[command(flatten)]
-        explain: crate::batch_explain::ExplainArgs,
-        #[command(flatten)]
-        options: crate::network::RequestOptions,
-    },
-    /// HTTP POST with an optional --data body.
-    Post {
-        url: String,
-        #[command(flatten)]
-        options: crate::network::RequestOptions,
-    },
-    /// HTTP PUT with an optional --data body.
-    Put {
-        url: String,
-        #[command(flatten)]
-        options: crate::network::RequestOptions,
-    },
-    /// HTTP DELETE.
-    Delete {
-        url: String,
-        #[command(flatten)]
-        options: crate::network::RequestOptions,
-    },
-    /// Convert a local HTML file or HTTP URL to a safe article representation.
-    Md {
-        target: String,
-        #[command(flatten)]
-        options: crate::network::RequestOptions,
-    },
-    /// Follow links according to a bounded TOML crawler specification.
-    Crawl(crate::crawler::CrawlArgs),
+    /// Manage the local daemon, hosted sessions (`daemon session`), network log, and tier learning.
+    Daemon(crate::daemon::DaemonArgs),
+    /// Run the Scrapling-compatible MCP server (16 tools) over stdio or streamable HTTP.
+    Mcp(McpArgs),
     /// Print the version-matched SKILL.md guide bundled for AI coding agents.
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL.
-    Research(crate::research::ResearchArgs),
+    /// Install Obscura (default browser), Chrome for Testing (WAF tier), or both with SHA-256 verification.
+    Install(crate::install::InstallArgs),
+    /// Check installed browsers, shared libraries, and Chrome sandbox health (or run `--bench` / `persona`).
+    Doctor(crate::doctor_bench::DoctorArgs),
+    /// Open the interactive scraping console.
+    Shell(crate::shell::ShellArgs),
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct CrawlCommand {
+    #[command(subcommand)]
+    pub(crate) action: Option<CrawlAction>,
+    /// TOML specification of seeds, bounds, robots policy and crawldir (direct shorthand for `crawl run`).
+    pub(crate) spec: Option<PathBuf>,
+    /// Write streamed NDJSON to this file instead of stdout.
+    #[arg(long)]
+    pub(crate) out: Option<PathBuf>,
+    /// Emit sanitized article Markdown rather than source HTML in the body field.
+    #[arg(long)]
+    pub(crate) markdown: bool,
+    /// Streaming output encoding. NDJSON is the default.
+    #[arg(long, value_enum, default_value_t = crate::crawler::CrawlFormat::Ndjson)]
+    pub(crate) format: crate::crawler::CrawlFormat,
+    /// Optional WARC/1.1 archive path (.warc or .warc.gz) for deterministic replay.
+    #[arg(long)]
+    pub(crate) warc: Option<PathBuf>,
+    /// Suppress Crawl-delay/Request-rate notices and per-page progress updates on stderr.
+    #[arg(short, long)]
+    pub(crate) quiet: bool,
+    #[command(flatten)]
+    pub(crate) limitbreak: crate::limitbreak::LimitBreakArgs,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum CrawlAction {
+    /// Follow links according to a bounded TOML crawler specification.
+    Run(crate::crawler::CrawlArgs),
     /// Map a site's URLs quickly via llms.txt, sitemaps, feeds, and top-page links (no TOML needed).
     Map(crate::map::MapArgs),
+    /// Deterministically re-extract content from a saved WARC/1.1 (.warc / .warc.gz) archive.
+    Replay {
+        /// Path to the WARC/1.1 archive file (.warc or .warc.gz).
+        warc: PathBuf,
+        /// Optional research query for BM25 paragraph ranking.
+        #[arg(long)]
+        query: Option<String>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = crate::research::ResearchFormat::Md)]
+        format: crate::research::ResearchFormat,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SourceAction {
     /// Fetch X (Twitter) posts, comments, profiles, and searches without login via mirror ladders.
     X(crate::sources_x::XArgs),
     /// Fetch Reddit subreddits, search results, and post comments via a login-free mirror ladder.
@@ -234,128 +288,84 @@ pub(crate) enum Command {
     Images(crate::media_download::ImagesArgs),
     /// Fetch official primary sources (SEC EDGAR, Japan e-Gov laws, World Bank, EDINET, e-Stat) as structured JSON/Markdown/CSV.
     Official(crate::sources_official::OfficialArgs),
-    /// Deterministically re-extract content from a saved WARC/1.1 (.warc / .warc.gz) archive.
-    Replay {
-        /// Path to the WARC/1.1 archive file (.warc or .warc.gz).
-        warc: std::path::PathBuf,
-        /// Optional research query for BM25 paragraph ranking.
-        #[arg(long)]
-        query: Option<String>,
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = crate::research::ResearchFormat::Md)]
-        format: crate::research::ResearchFormat,
-    },
-    /// Inspect, export, or import per-domain tier learning statistics (no URLs or bodies).
-    Learning {
-        #[command(subcommand)]
-        action: LearningAction,
-    },
-    /// Manage dedicated login browser profiles and explicit per-domain grants.
-    Auth {
-        #[command(subcommand)]
-        action: crate::auth::AuthAction,
-    },
-    /// Manage Read-Only Auth Vault profiles, encrypted local credentials, and audit logs.
-    Vault {
-        #[command(subcommand)]
-        action: crate::vault::VaultAction,
-    },
-    /// Auto-API Distiller: capture backing JSON APIs from SPAs and manage Ladder Rung 0 playbooks.
-    Distill(crate::distill::DistillArgs),
-    /// Compile HAR 1.2 traffic into reusable site API adapters with secret isolation and drift fallback.
-    Adapter(crate::adapter::AdapterArgs),
-    /// List, validate, or invoke external plugins and domain playbooks.
-    Plugin {
-        #[command(subcommand)]
-        action: PluginAction,
-    },
-    /// Generate stable CSS and XPath selectors for a matched element.
-    SelectorGen {
-        target: String,
-        /// Select the element used as the reference.
-        #[arg(long, conflicts_with = "xpath_expr")]
-        css: Option<String>,
-        #[arg(long = "xpath")]
-        xpath_expr: Option<String>,
-        /// Generate complete paths instead of short ID-rooted paths.
-        #[arg(long)]
-        full: bool,
-        /// Use the original libxml2-compatible HTML parser.
-        #[arg(long)]
-        compat: bool,
-        #[command(flatten)]
-        output: OutputOptions,
-    },
-    /// Extract elements from a local HTML file (or stdin '-') via CSS, XPath, text, or regex.
-    Select {
-        /// HTML file path, or "-" for stdin.
-        target: String,
-        /// CSS selector.
-        #[arg(long, conflicts_with_all = ["xpath_expr", "text", "regex"])]
-        css: Option<String>,
-        /// XPath expression.
-        #[arg(long = "xpath", conflicts_with_all = ["text", "regex"])]
-        xpath_expr: Option<String>,
-        /// Find elements by their own text.
-        #[arg(long, conflicts_with = "regex")]
-        text: Option<String>,
-        /// Find elements whose own text matches a regex.
-        #[arg(long)]
-        regex: Option<String>,
-        /// Partial text match (with --text).
-        #[arg(long)]
-        partial: bool,
-        /// Return all matches instead of the first (with --text/--regex).
-        #[arg(long)]
-        all: bool,
-        /// Case-sensitive text/regex match.
-        #[arg(long)]
-        case_sensitive: bool,
-        /// Do not clean whitespace before text/regex matching.
-        #[arg(long)]
-        no_clean: bool,
-        /// Parser: "html5" (default) or "compat" (libxml2).
-        #[arg(long, default_value = "html5")]
-        parser: String,
-        /// Use Scrapling-compatible libxml2 parsing.
-        #[arg(long, conflicts_with = "parser")]
-        compat: bool,
-        #[command(flatten)]
-        output: OutputOptions,
-        /// Adaptive identifier (with --auto-save / --adaptive).
-        #[arg(long)]
-        id: Option<String>,
-        /// Save matched elements under --id for later relocation.
-        #[arg(long)]
-        auto_save: bool,
-        /// If nothing matches, relocate the element saved under --id.
-        #[arg(long)]
-        adaptive: bool,
-        /// Minimum relocation score (percent).
-        #[arg(long, default_value_t = 40)]
-        percentage: i64,
-        /// Adaptive storage file.
-        #[arg(long, default_value = "rustscrapling_storage.db")]
-        storage_file: String,
-        /// Page URL (separates adaptive storage by domain).
-        #[arg(long)]
-        url: Option<String>,
-        /// Minimum calibrated confidence in [0.0, 1.0] when --adaptive relocates an element.
-        #[arg(long, default_value_t = 0.0)]
-        min_confidence: f64,
-        /// Optional JSONL audit log file path for recording adaptive relocation decisions.
-        #[arg(long)]
-        audit_log: Option<std::path::PathBuf>,
-        /// Omit outer HTML (`html` field) from matched elements in JSON/NDJSON output.
-        #[arg(long)]
-        no_html: bool,
-        /// Maximum characters kept for each matched element's `text` (0 = unlimited).
-        #[arg(long, default_value_t = DEFAULT_SELECT_TEXT_MAX_CHARS)]
-        text_max_chars: usize,
-        /// Maximum characters kept for each matched element's `html` (0 = unlimited).
-        #[arg(long, default_value_t = DEFAULT_SELECT_HTML_MAX_CHARS)]
-        html_max_chars: usize,
-    },
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct SelectCommand {
+    #[command(subcommand)]
+    pub(crate) action: Option<SelectAction>,
+    /// HTML file path, or "-" for stdin.
+    pub(crate) target: Option<String>,
+    /// CSS selector.
+    #[arg(long, conflicts_with_all = ["xpath_expr", "text", "regex"])]
+    pub(crate) css: Option<String>,
+    /// XPath expression.
+    #[arg(long = "xpath", conflicts_with_all = ["text", "regex"])]
+    pub(crate) xpath_expr: Option<String>,
+    /// Find elements by their own text.
+    #[arg(long, conflicts_with = "regex")]
+    pub(crate) text: Option<String>,
+    /// Find elements whose own text matches a regex.
+    #[arg(long)]
+    pub(crate) regex: Option<String>,
+    /// Partial text match (with --text).
+    #[arg(long)]
+    pub(crate) partial: bool,
+    /// Return all matches instead of the first (with --text/--regex).
+    #[arg(long)]
+    pub(crate) all: bool,
+    /// Case-sensitive text/regex match.
+    #[arg(long)]
+    pub(crate) case_sensitive: bool,
+    /// Do not clean whitespace before text/regex matching.
+    #[arg(long)]
+    pub(crate) no_clean: bool,
+    /// Parser: "html5" (default) or "compat" (libxml2).
+    #[arg(long, default_value = "html5")]
+    pub(crate) parser: String,
+    /// Use Scrapling-compatible libxml2 parsing.
+    #[arg(long, conflicts_with = "parser")]
+    pub(crate) compat: bool,
+    #[command(flatten)]
+    pub(crate) output: OutputOptions,
+    /// Adaptive identifier (with --auto-save / --adaptive).
+    #[arg(long)]
+    pub(crate) id: Option<String>,
+    /// Save matched elements under --id for later relocation.
+    #[arg(long)]
+    pub(crate) auto_save: bool,
+    /// If nothing matches, relocate the element saved under --id.
+    #[arg(long)]
+    pub(crate) adaptive: bool,
+    /// Minimum relocation score (percent).
+    #[arg(long, default_value_t = 40)]
+    pub(crate) percentage: i64,
+    /// Adaptive storage file.
+    #[arg(long, default_value = "rustscrapling_storage.db")]
+    pub(crate) storage_file: String,
+    /// Page URL (separates adaptive storage by domain).
+    #[arg(long)]
+    pub(crate) url: Option<String>,
+    /// Minimum calibrated confidence in [0.0, 1.0] when --adaptive relocates an element.
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) min_confidence: f64,
+    /// Optional JSONL audit log file path for recording adaptive relocation decisions.
+    #[arg(long)]
+    pub(crate) audit_log: Option<PathBuf>,
+    /// Omit outer HTML (`html` field) from matched elements in JSON/NDJSON output.
+    #[arg(long)]
+    pub(crate) no_html: bool,
+    /// Maximum characters kept for each matched element's `text` (0 = unlimited).
+    #[arg(long, default_value_t = DEFAULT_SELECT_TEXT_MAX_CHARS)]
+    pub(crate) text_max_chars: usize,
+    /// Maximum characters kept for each matched element's `html` (0 = unlimited).
+    #[arg(long, default_value_t = DEFAULT_SELECT_HTML_MAX_CHARS)]
+    pub(crate) html_max_chars: usize,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SelectAction {
     /// Find elements similar to the one matched by --css/--xpath.
     Similar {
         /// HTML file path, or "-" for stdin.
@@ -414,17 +424,40 @@ pub(crate) enum Command {
         min_confidence: f64,
         /// Optional JSONL audit log file path for recording relocate decisions.
         #[arg(long)]
-        audit_log: Option<std::path::PathBuf>,
+        audit_log: Option<PathBuf>,
         /// Output full calibrated report JSON (decision, abstain_reason, top_k, breakdown).
         #[arg(long)]
         report: bool,
         #[command(flatten)]
         output: OutputOptions,
     },
+    /// Generate stable CSS and XPath selectors for a matched element.
+    #[command(name = "selector-gen", alias = "gen-selector")]
+    SelectorGen {
+        target: String,
+        /// Select the element used as the reference.
+        #[arg(long, conflicts_with = "xpath_expr")]
+        css: Option<String>,
+        #[arg(long = "xpath")]
+        xpath_expr: Option<String>,
+        /// Generate complete paths instead of short ID-rooted paths.
+        #[arg(long)]
+        full: bool,
+        /// Use the original libxml2-compatible HTML parser.
+        #[arg(long)]
+        compat: bool,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
 }
 
 #[derive(Subcommand)]
-pub(crate) enum PluginAction {
+pub(crate) enum PlaybookAction {
+    /// Auto-API Distiller: capture backing JSON APIs from SPAs and manage Ladder Rung 0 playbooks.
+    Distill(crate::distill::DistillArgs),
+    /// Compile HAR 1.2 traffic into reusable site API adapters with secret isolation and drift fallback.
+    #[command(alias = "compile-har")]
+    Adapter(crate::adapter::AdapterArgs),
     /// List discovered plugins and playbooks.
     List {
         #[arg(long)]
@@ -487,7 +520,7 @@ pub(crate) enum SkillsAction {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 pub(crate) enum LearningAction {
     /// Export domain-only tier learning statistics as portable JSON (no URLs or bodies).
     Export {

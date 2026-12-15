@@ -264,7 +264,13 @@ fn cli_handles_pdf_and_non_text_binary_with_out_preservation() {
 
     // 1. EN PDF
     let en_out = run_cli(
-        &["get", &format!("{}/en.pdf", server.base), "--direct"],
+        &[
+            "auto",
+            "--tier",
+            "http",
+            &format!("{}/en.pdf", server.base),
+            "--direct",
+        ],
         &state,
     );
     assert!(
@@ -283,7 +289,13 @@ fn cli_handles_pdf_and_non_text_binary_with_out_preservation() {
 
     // 2. JP PDF
     let jp_out = run_cli(
-        &["get", &format!("{}/jp.pdf", server.base), "--direct"],
+        &[
+            "auto",
+            "--tier",
+            "http",
+            &format!("{}/jp.pdf", server.base),
+            "--direct",
+        ],
         &state,
     );
     assert!(
@@ -301,7 +313,13 @@ fn cli_handles_pdf_and_non_text_binary_with_out_preservation() {
 
     // 3. Encrypted PDF -> typed error
     let enc_out = run_cli(
-        &["get", &format!("{}/encrypted.pdf", server.base), "--direct"],
+        &[
+            "auto",
+            "--tier",
+            "http",
+            &format!("{}/encrypted.pdf", server.base),
+            "--direct",
+        ],
         &state,
     );
     assert!(!enc_out.status.success());
@@ -312,7 +330,9 @@ fn cli_handles_pdf_and_non_text_binary_with_out_preservation() {
     // 4. Image-only PDF -> typed error
     let img_pdf_out = run_cli(
         &[
-            "get",
+            "auto",
+            "--tier",
+            "http",
             &format!("{}/image-only.pdf", server.base),
             "--direct",
         ],
@@ -325,7 +345,13 @@ fn cli_handles_pdf_and_non_text_binary_with_out_preservation() {
 
     // 5. PNG without --out -> empty content + content_type & bytes metadata
     let png_out = run_cli(
-        &["get", &format!("{}/sample.png", server.base), "--direct"],
+        &[
+            "auto",
+            "--tier",
+            "http",
+            &format!("{}/sample.png", server.base),
+            "--direct",
+        ],
         &state,
     );
     assert!(
@@ -344,7 +370,9 @@ fn cli_handles_pdf_and_non_text_binary_with_out_preservation() {
     let saved_png = dir.join("saved.png");
     let png_saved_out = run_cli(
         &[
-            "get",
+            "auto",
+            "--tier",
+            "http",
             &format!("{}/sample.png", server.base),
             "--direct",
             "--out",
@@ -366,7 +394,9 @@ fn cli_handles_pdf_and_non_text_binary_with_out_preservation() {
     let saved_zip = dir.join("saved.zip");
     let zip_saved_out = run_cli(
         &[
-            "get",
+            "auto",
+            "--tier",
+            "http",
             &format!("{}/archive.zip", server.base),
             "--direct",
             "--out",

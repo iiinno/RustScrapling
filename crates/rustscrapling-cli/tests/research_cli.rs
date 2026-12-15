@@ -140,6 +140,7 @@ fn research_decodes_archives_and_replays_the_same_blocks() {
 
     // Both responses are archived; replay yields the same blocks.
     let replay = cli(&[
+        "crawl",
         "replay",
         warc.to_str().unwrap(),
         "--query",

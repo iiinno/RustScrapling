@@ -182,7 +182,7 @@ fn bluesky_search_profile_and_thread_with_untrusted_wrapping_and_md_output() {
 
     // 1. Search (JSON + untrusted wrapping + marker collision escape)
     let out = Command::new(rscr_bin())
-        .args(["social", "bluesky", "search", "rust", "--direct"])
+        .args(["source", "social", "bluesky", "search", "rust", "--direct"])
         .env("RUSTSCRAPLING_BLUESKY_BASE_URL", server.base_url())
         .output()
         .expect("run social bluesky search");
@@ -207,6 +207,7 @@ fn bluesky_search_profile_and_thread_with_untrusted_wrapping_and_md_output() {
     let out_file = std::env::temp_dir().join(format!("rscr-bsky-{}.md", std::process::id()));
     let out_md = Command::new(rscr_bin())
         .args([
+            "source",
             "social",
             "bsky",
             "profile",
@@ -236,6 +237,7 @@ fn bluesky_search_profile_and_thread_with_untrusted_wrapping_and_md_output() {
     // 3. Thread (parent + root + reply)
     let out_thread = Command::new(rscr_bin())
         .args([
+            "source",
             "social",
             "bluesky",
             "thread",
@@ -317,7 +319,7 @@ fn mastodon_tag_search_and_thread_work_deterministically() {
     });
 
     let out = Command::new(rscr_bin())
-        .args(["social", "mastodon", "tag", "#rust", "--direct"])
+        .args(["source", "social", "mastodon", "tag", "#rust", "--direct"])
         .env("RUSTSCRAPLING_MASTODON_BASE_URL", server.base_url())
         .output()
         .expect("run social mastodon tag");
@@ -337,6 +339,7 @@ fn mastodon_tag_search_and_thread_work_deterministically() {
 
     let out_thread = Command::new(rscr_bin())
         .args([
+            "source",
             "social",
             "mastodon",
             "thread",
@@ -393,6 +396,7 @@ fn telegram_public_channel_parses_html_and_respects_no_wrap_untrusted() {
 
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "social",
             "telegram",
             "@tech_news",
@@ -457,6 +461,7 @@ fn hatena_bookmark_returns_collective_comments_and_handles_null_entry() {
 
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "social",
             "hatena",
             "https://example.com/hot",
@@ -483,7 +488,13 @@ fn hatena_bookmark_returns_collective_comments_and_handles_null_entry() {
 
     // Literal `null` response -> typed "empty" error (exit 6) by default
     let out_empty_default = Command::new(rscr_bin())
-        .args(["social", "hatena", "https://example.com/empty", "--direct"])
+        .args([
+            "source",
+            "social",
+            "hatena",
+            "https://example.com/empty",
+            "--direct",
+        ])
         .env("RUSTSCRAPLING_HATENA_BASE_URL", server.base_url())
         .output()
         .expect("run social hatena null default");
@@ -495,6 +506,7 @@ fn hatena_bookmark_returns_collective_comments_and_handles_null_entry() {
     // With `--allow-empty`, literal `null` response succeeds with count=0
     let out_empty = Command::new(rscr_bin())
         .args([
+            "source",
             "social",
             "hatena",
             "https://example.com/empty",
@@ -601,7 +613,7 @@ fn zenn_note_qiita_and_substack_feeds_work_with_env_overrides() {
 
     // Zenn
     let out_zenn = Command::new(rscr_bin())
-        .args(["social", "zenn", "--topic", "rust", "--direct"])
+        .args(["source", "social", "zenn", "--topic", "rust", "--direct"])
         .env("RUSTSCRAPLING_ZENN_BASE_URL", server.base_url())
         .output()
         .expect("run social zenn");
@@ -616,7 +628,7 @@ fn zenn_note_qiita_and_substack_feeds_work_with_env_overrides() {
 
     // note
     let out_note = Command::new(rscr_bin())
-        .args(["social", "note", "--hashtag", "rust", "--direct"])
+        .args(["source", "social", "note", "--hashtag", "rust", "--direct"])
         .env("RUSTSCRAPLING_NOTE_BASE_URL", server.base_url())
         .output()
         .expect("run social note");
@@ -627,7 +639,7 @@ fn zenn_note_qiita_and_substack_feeds_work_with_env_overrides() {
 
     // Qiita
     let out_qiita = Command::new(rscr_bin())
-        .args(["social", "qiita", "rust", "--direct"])
+        .args(["source", "social", "qiita", "rust", "--direct"])
         .env("RUSTSCRAPLING_QIITA_BASE_URL", server.base_url())
         .output()
         .expect("run social qiita");
@@ -638,7 +650,7 @@ fn zenn_note_qiita_and_substack_feeds_work_with_env_overrides() {
 
     // Substack
     let out_sub = Command::new(rscr_bin())
-        .args(["social", "substack", "demo", "--direct"])
+        .args(["source", "social", "substack", "demo", "--direct"])
         .env("RUSTSCRAPLING_SUBSTACK_BASE_URL", server.base_url())
         .output()
         .expect("run social substack");
@@ -668,7 +680,7 @@ fn cross_host_redirect_and_rate_limit_emit_typed_errors_and_help_json_exposes_so
     });
 
     let blocked = Command::new(rscr_bin())
-        .args(["social", "telegram", "redirect_evil", "--direct"])
+        .args(["source", "social", "telegram", "redirect_evil", "--direct"])
         .env("RUSTSCRAPLING_TELEGRAM_BASE_URL", server.base_url())
         .output()
         .expect("run blocked redirect");
@@ -677,7 +689,7 @@ fn cross_host_redirect_and_rate_limit_emit_typed_errors_and_help_json_exposes_so
     assert_eq!(err_json["error"]["kind"], "blocked");
 
     let limited = Command::new(rscr_bin())
-        .args(["social", "telegram", "limited", "--direct"])
+        .args(["source", "social", "telegram", "limited", "--direct"])
         .env("RUSTSCRAPLING_TELEGRAM_BASE_URL", server.base_url())
         .output()
         .expect("run rate limited");
@@ -687,7 +699,7 @@ fn cross_host_redirect_and_rate_limit_emit_typed_errors_and_help_json_exposes_so
 
     // `social --help-json`
     let help = Command::new(rscr_bin())
-        .args(["social", "--help-json"])
+        .args(["source", "social", "--help-json"])
         .output()
         .expect("run social --help-json");
     assert!(help.status.success());

@@ -10,30 +10,35 @@ use serde_json::Value;
 fn unfold_flag_is_advertised_in_help_json_and_refused_on_http_only_get() {
     let bin = env!("CARGO_BIN_EXE_rustscrapling");
 
-    for subcmd in ["auto", "fetch", "stealth"] {
-        let out = Command::new(bin)
-            .args([subcmd, "--help-json"])
-            .output()
-            .expect("run --help-json");
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let doc: Value = serde_json::from_slice(&out.stdout).expect("valid help JSON");
-        assert!(
-            doc["command"]["args"]
-                .as_array()
-                .expect("args array")
-                .iter()
-                .any(|a| a["long"] == "unfold"),
-            "{subcmd} --help-json missing --unfold"
-        );
-    }
+    let subcmd = "auto";
+    let out = Command::new(bin)
+        .args([subcmd, "--help-json"])
+        .output()
+        .expect("run --help-json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid help JSON");
+    assert!(
+        doc["command"]["args"]
+            .as_array()
+            .expect("args array")
+            .iter()
+            .any(|a| a["long"] == "unfold"),
+        "{subcmd} --help-json missing --unfold"
+    );
 
     // HTTP-only `get --unfold` must be refused with typed invalid_arguments.
     let refused = Command::new(bin)
-        .args(["get", "https://example.test/faq", "--unfold"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            "https://example.test/faq",
+            "--unfold",
+        ])
         .output()
         .expect("run get --unfold");
     assert!(!refused.status.success());

@@ -70,7 +70,11 @@ fn the_daemon_relaunches_a_browser_that_was_killed() {
     let started: Value = serde_json::from_slice(&started.stdout).unwrap();
     let daemon_pid = started["daemon"]["status"]["pid"].to_string();
 
-    let first = cli(&["fetch", &page, "--format", "json"], &state, &obscura);
+    let first = cli(
+        &["auto", "--tier", "browser", &page, "--format", "json"],
+        &state,
+        &obscura,
+    );
     assert!(
         first.status.success(),
         "{}",
@@ -87,7 +91,11 @@ fn the_daemon_relaunches_a_browser_that_was_killed() {
     // not stay broken after it.
     let mut recovered = None;
     for _ in 0..2 {
-        let again = cli(&["fetch", &page, "--format", "json"], &state, &obscura);
+        let again = cli(
+            &["auto", "--tier", "browser", &page, "--format", "json"],
+            &state,
+            &obscura,
+        );
         if again.status.success() {
             recovered = Some(again);
             break;

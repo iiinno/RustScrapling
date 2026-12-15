@@ -166,6 +166,7 @@ fn subreddit_rss_primary_wraps_untrusted_and_uses_short_ttl_cache() {
     // First call: live fetch via reddit_rss
     let out1 = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "r/rust",
@@ -203,6 +204,7 @@ fn subreddit_rss_primary_wraps_untrusted_and_uses_short_ttl_cache() {
     // Second call: served from short-TTL feed cache (no extra HTTP hit!)
     let out2 = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "rust",
@@ -289,6 +291,7 @@ fn subreddit_fallback_classifies_gandalf_bot_wall_and_rotates_to_healthy_redlib(
 
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "rust",
@@ -389,6 +392,7 @@ fn search_429_demotes_without_retry_through_cloudflare_to_arctic_shift() {
     let cache_dir = temp_cache_dir("search-arctic");
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "search",
             "tokio runtime",
@@ -478,6 +482,7 @@ fn global_search_skips_arctic_shift_and_falls_back_to_site_search_provider() {
     let cache_dir = temp_cache_dir("search-site");
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "search",
             "rustls",
@@ -561,6 +566,7 @@ fn post_comments_ladder_falls_back_from_rss_to_redlib_tree_and_arctic_shift() {
     let cache_dir = temp_cache_dir("post-redlib");
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "post",
             "https://www.reddit.com/r/rust/comments/post99/tree_post/",
@@ -624,6 +630,7 @@ fn post_comments_ladder_falls_back_from_rss_to_redlib_tree_and_arctic_shift() {
 
     let out2 = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "post",
             "https://www.reddit.com/r/rust/comments/post99/tree_post/",
@@ -671,6 +678,7 @@ fn all_channels_failed_returns_structured_error_with_reasons_and_blocks_cross_ho
     let cache_dir = temp_cache_dir("all-failed");
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "rust",
@@ -706,7 +714,7 @@ fn all_channels_failed_returns_structured_error_with_reasons_and_blocks_cross_ho
 
     // Verify `--help-json` works for `reddit` subcommand too.
     let help = Command::new(rscr_bin())
-        .args(["reddit", "--help-json"])
+        .args(["source", "reddit", "--help-json"])
         .output()
         .expect("run reddit --help-json");
     assert!(help.status.success());
@@ -760,6 +768,7 @@ fn markdown_output_and_file_receipt_and_max_body_bytes_guard() {
 
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "rust",
@@ -838,6 +847,7 @@ fn subreddit_succeeds_via_old_reddit_json_when_rss_returns_429() {
     let cache_dir = temp_cache_dir("sub-old-json");
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "rust",
@@ -926,6 +936,7 @@ fn subreddit_succeeds_via_arctic_shift_when_direct_legs_return_429() {
     let cache_dir = temp_cache_dir("sub-arctic");
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "rust",
@@ -970,6 +981,7 @@ fn total_ladder_deadline_enforces_budget_across_stalled_mirrors() {
     let started = std::time::Instant::now();
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "rust",
@@ -1025,6 +1037,7 @@ fn all_channels_blocked_exits_4_with_actionable_suggested_action() {
     let cache_dir = temp_cache_dir("all-blocked");
     let out = Command::new(rscr_bin())
         .args([
+            "source",
             "reddit",
             "subreddit",
             "rust",

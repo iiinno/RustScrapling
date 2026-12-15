@@ -188,6 +188,7 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
     let learn = Command::new(bin)
         .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "test-passphrase-309")
         .args([
+            "playbook",
             "adapter",
             "learn",
             "--har",
@@ -238,7 +239,13 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
 
     // 2. List & show work.
     let list = Command::new(bin)
-        .args(["adapter", "list", "--store", store_dir.to_str().unwrap()])
+        .args([
+            "playbook",
+            "adapter",
+            "list",
+            "--store",
+            store_dir.to_str().unwrap(),
+        ])
         .output()
         .expect("run adapter list");
     assert!(list.status.success());
@@ -248,6 +255,7 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
 
     let show = Command::new(bin)
         .args([
+            "playbook",
             "adapter",
             "show",
             "local-posts",
@@ -265,6 +273,7 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
     let check = Command::new(bin)
         .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "test-passphrase-309")
         .args([
+            "playbook",
             "adapter",
             "check",
             "local-posts",
@@ -289,6 +298,7 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
     let run_json_out = Command::new(bin)
         .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "test-passphrase-309")
         .args([
+            "playbook",
             "adapter",
             "run",
             "local-posts",
@@ -323,6 +333,7 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
     let run_md = Command::new(bin)
         .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "test-passphrase-309")
         .args([
+            "playbook",
             "adapter",
             "run",
             "local-posts",
@@ -347,6 +358,7 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
     let drift_fail = Command::new(bin)
         .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "test-passphrase-309")
         .args([
+            "playbook",
             "adapter",
             "run",
             &drifted_url,
@@ -373,6 +385,7 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
     let drift_fb = Command::new(bin)
         .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "test-passphrase-309")
         .args([
+            "playbook",
             "adapter",
             "run",
             &drifted_url,
@@ -407,6 +420,7 @@ fn adapter_learn_isolates_secrets_paginates_live_api_and_falls_back_on_drift() {
     // 8. Remove adapter.
     let rm = Command::new(bin)
         .args([
+            "playbook",
             "adapter",
             "remove",
             "local-posts",
@@ -426,7 +440,7 @@ fn adapter_help_json_and_compact_skills_budget_pass() {
     let bin = env!("CARGO_BIN_EXE_rustscrapling");
 
     let sub = Command::new(bin)
-        .args(["adapter", "--help-json"])
+        .args(["playbook", "adapter", "--help-json"])
         .output()
         .expect("run adapter --help-json");
     assert!(sub.status.success());
@@ -553,6 +567,7 @@ fn auto_prioritizes_learned_adapter_respects_no_adapter_and_falls_back_on_drift(
 
     let learn = Command::new(bin)
         .args([
+            "playbook",
             "adapter",
             "learn",
             "--har",

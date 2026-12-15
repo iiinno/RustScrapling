@@ -260,7 +260,7 @@ fn pdf_tables_multipage_repeating_header_via_local_file_and_http() {
     std::fs::write(&pdf_path, &pdf_bytes).unwrap();
 
     let out_local = Command::new(bin)
-        .args(["md", pdf_path.to_str().unwrap(), "--tables", "--json"])
+        .args(["auto", pdf_path.to_str().unwrap(), "--tables", "--json"])
         .output()
         .expect("run md pdf --tables --json");
     assert!(
@@ -315,7 +315,7 @@ fn tables_flag_validation_and_wrap_untrusted() {
 
     // 1. `--format csv` without `--tables` fails with typed `invalid_arguments`
     let err_csv = Command::new(bin)
-        .args(["md", html_path.to_str().unwrap(), "--format", "csv"])
+        .args(["auto", html_path.to_str().unwrap(), "--format", "csv"])
         .output()
         .expect("run csv without tables");
     assert!(!err_csv.status.success());
@@ -325,7 +325,7 @@ fn tables_flag_validation_and_wrap_untrusted() {
     // 2. `--tables` + `--wrap-untrusted` + `--md` wraps output safely
     let wrapped = Command::new(bin)
         .args([
-            "md",
+            "auto",
             html_path.to_str().unwrap(),
             "--tables",
             "--md",

@@ -23,7 +23,7 @@ fn max_chars_trims_paragraphs_and_keeps_metadata() {
     let limit = 60_000usize;
     let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args([
-            "md",
+            "auto",
             page.to_str().unwrap(),
             "--format",
             "json",
@@ -79,7 +79,7 @@ fn md_decodes_non_utf8_local_html_files() {
     let path = std::env::temp_dir().join(format!("rs_sjis_{}.html", std::process::id()));
     std::fs::write(&path, &sjis).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
-        .args(["md", path.to_str().unwrap(), "--format", "text"])
+        .args(["auto", path.to_str().unwrap(), "--format", "text"])
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&path);
@@ -95,7 +95,7 @@ fn md_decodes_non_utf8_local_html_files() {
     let bad_path = std::env::temp_dir().join(format!("rs_badutf8_{}.html", std::process::id()));
     std::fs::write(&bad_path, bad).unwrap();
     let bad_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
-        .args(["md", bad_path.to_str().unwrap(), "--format", "text"])
+        .args(["auto", bad_path.to_str().unwrap(), "--format", "text"])
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&bad_path);
@@ -128,7 +128,7 @@ trailer << /Root 1 0 R /Encrypt 4 0 R >>\n%%EOF\n";
     let path = std::env::temp_dir().join(format!("rs_enc_{}.pdf", std::process::id()));
     std::fs::write(&path, pdf).unwrap();
     let file_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
-        .args(["md", path.to_str().unwrap()])
+        .args(["auto", path.to_str().unwrap()])
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&path);
@@ -138,7 +138,7 @@ trailer << /Root 1 0 R /Encrypt 4 0 R >>\n%%EOF\n";
     assert_eq!(file_err["error"]["kind"], "pdf_encrypted");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
-        .args(["md", "-"])
+        .args(["auto", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

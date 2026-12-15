@@ -169,7 +169,15 @@ fn trust_warmup_multi_hop_unlocks_gated_target_and_enforces_3_hop_cap() {
 
     // 1. Without `--warmup`, direct `get` fails because single-hop reactive warmup cannot collect hop2+hop3.
     let without = Command::new(bin)
-        .args(["get", &target, "--direct", "--retries", "0"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            &target,
+            "--direct",
+            "--retries",
+            "0",
+        ])
         .output()
         .expect("run get without warmup");
     assert!(
@@ -302,7 +310,16 @@ fn trust_warmup_excludes_dangerous_auth_logout_mutating_and_external_links() {
 
     let target = format!("{base}/articles/safe");
     let out = Command::new(bin)
-        .args(["get", &target, "--warmup", "--direct", "--retries", "0"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            &target,
+            "--warmup",
+            "--direct",
+            "--retries",
+            "0",
+        ])
         .output()
         .expect("run get --warmup");
     assert!(
@@ -340,7 +357,15 @@ fn trust_warmup_default_off_and_ssrf_guard_blocks_loopback_under_public_only() {
 
     // 1. Default OFF: no warmup hops, no `warmup` key in JSON.
     let normal = Command::new(bin)
-        .args(["get", &target, "--direct", "--retries", "0"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            &target,
+            "--direct",
+            "--retries",
+            "0",
+        ])
         .output()
         .expect("run get without warmup");
     assert!(
@@ -359,7 +384,16 @@ fn trust_warmup_default_off_and_ssrf_guard_blocks_loopback_under_public_only() {
     recorded.lock().unwrap().clear();
     let blocked = Command::new(bin)
         .env("RUSTSCRAPLING_PUBLIC_ONLY", "1")
-        .args(["get", &target, "--warmup", "--direct", "--retries", "0"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            &target,
+            "--warmup",
+            "--direct",
+            "--retries",
+            "0",
+        ])
         .output()
         .expect("run get --warmup under public_only");
     assert!(!blocked.status.success());

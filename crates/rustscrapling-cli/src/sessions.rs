@@ -9,9 +9,6 @@ use crate::daemon;
 
 #[derive(Debug, Args)]
 pub(crate) struct SessionArgs {
-    /// Override the daemon discovery state file.
-    #[arg(long, global = true)]
-    state_file: Option<PathBuf>,
     #[command(subcommand)]
     action: SessionAction,
 }
@@ -191,8 +188,8 @@ fn tool_call(
     Ok((name.to_owned(), args))
 }
 
-pub(crate) fn run_session(args: SessionArgs) -> Result<(), String> {
-    let path = args.state_file.clone().unwrap_or_else(daemon::state_file);
+pub(crate) fn run_session(args: SessionArgs, state_file: Option<PathBuf>) -> Result<(), String> {
+    let path = state_file.unwrap_or_else(daemon::state_file);
     let (name, arguments) = tool_call(args.action)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -268,18 +265,14 @@ enum NetworkAction {
         /// Maximum number of newest matches to return (1..100).
         #[arg(long, default_value_t = 20)]
         limit: usize,
-        /// Override the daemon discovery state file.
-        #[arg(long)]
-        state_file: Option<PathBuf>,
     },
 }
 
-pub(crate) fn run_network(args: NetworkArgs) -> Result<(), String> {
+pub(crate) fn run_network(args: NetworkArgs, state_file: Option<PathBuf>) -> Result<(), String> {
     match args.action {
         NetworkAction::Search {
             url_contains,
             limit,
-            state_file,
         } => {
             if !(1..=100).contains(&limit) || url_contains.len() > 1024 {
                 return Err(json!({

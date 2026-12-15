@@ -198,6 +198,7 @@ fn read_ladder_fxembed_v2_to_v1_to_syndication_and_untrusted_wrapping() {
     // 1. Direct FxEmbed v2 success
     let out1 = Command::new(bin)
         .args([
+            "source",
             "x",
             "read",
             "https://x.com/alice/status/1001",
@@ -227,6 +228,7 @@ fn read_ladder_fxembed_v2_to_v1_to_syndication_and_untrusted_wrapping() {
     // 2. FxEmbed v2 (503) -> FxEmbed v1 (200)
     let out2 = Command::new(bin)
         .args([
+            "source",
             "x",
             "read",
             "https://x.com/bob/status/1002",
@@ -254,6 +256,7 @@ fn read_ladder_fxembed_v2_to_v1_to_syndication_and_untrusted_wrapping() {
     // 3. FxEmbed v2 (503) -> FxEmbed v1 (404) -> Syndication (200) + marker spoofing escape
     let out3 = Command::new(bin)
         .args([
+            "source",
             "x",
             "read",
             "1003",
@@ -319,6 +322,7 @@ fn comments_paginates_fxembed_v2_conversation_cursor() {
 
     let out = Command::new(bin)
         .args([
+            "source",
             "x",
             "comments",
             "https://x.com/op/status/2001",
@@ -378,6 +382,7 @@ fn profile_retries_fxembed_once_and_falls_back_to_nitter() {
 
     let out_retry = Command::new(bin)
         .args([
+            "source",
             "x",
             "profile",
             "@flaky",
@@ -428,6 +433,7 @@ fn profile_retries_fxembed_once_and_falls_back_to_nitter() {
     let cache = temp_cache_path("profile");
     let out_fb = Command::new(bin)
         .args([
+            "source",
             "x",
             "profile",
             "alice",
@@ -539,6 +545,7 @@ fn search_rotates_demotes_bot_wall_and_decomposes_japanese_query() {
 
     let out = Command::new(bin)
         .args([
+            "source",
             "x",
             "search",
             "沼津 ラーメン lang:ja",
@@ -658,6 +665,7 @@ fn search_parallel_local_site_x_and_fxembed_fallback_and_total_failure() {
     let cache_a = temp_cache_path("local_rescue");
     let out_a = Command::new(bin)
         .args([
+            "source",
             "x",
             "search",
             "沼津",
@@ -685,6 +693,7 @@ fn search_parallel_local_site_x_and_fxembed_fallback_and_total_failure() {
     let cache_b = temp_cache_path("fx_search_fb");
     let out_b = Command::new(bin)
         .args([
+            "source",
             "x",
             "search",
             "沼津",
@@ -712,6 +721,7 @@ fn search_parallel_local_site_x_and_fxembed_fallback_and_total_failure() {
     let cache_c = temp_cache_path("total_wipeout");
     let out_c = Command::new(bin)
         .args([
+            "source",
             "x",
             "search",
             "沼津",
@@ -757,6 +767,7 @@ fn security_blocks_cross_host_redirect_and_enforces_body_cap_and_formats() {
 
     let out_redir = Command::new(bin)
         .args([
+            "source",
             "x",
             "read",
             "7001",
@@ -788,6 +799,7 @@ fn security_blocks_cross_host_redirect_and_enforces_body_cap_and_formats() {
     let out_big = Command::new(bin)
         .env("RUSTSCRAPLING_X_MAX_BODY_BYTES", "512")
         .args([
+            "source",
             "x",
             "read",
             "7002",
@@ -812,6 +824,7 @@ fn security_blocks_cross_host_redirect_and_enforces_body_cap_and_formats() {
     });
     let out_md = Command::new(bin)
         .args([
+            "source",
             "x",
             "read",
             "7003",
@@ -835,6 +848,7 @@ fn security_blocks_cross_host_redirect_and_enforces_body_cap_and_formats() {
     let out_file = temp_cache_path("receipt_out");
     let out_rec = Command::new(bin)
         .args([
+            "source",
             "x",
             "read",
             "7003",
@@ -853,7 +867,7 @@ fn security_blocks_cross_host_redirect_and_enforces_body_cap_and_formats() {
     let _ = std::fs::remove_file(&out_file);
 
     let help_json = Command::new(bin)
-        .args(["x", "--help-json"])
+        .args(["source", "x", "--help-json"])
         .output()
         .expect("run x --help-json");
     assert!(help_json.status.success());

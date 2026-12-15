@@ -145,7 +145,14 @@ fn accept_negotiation_and_native_markdown_json_metadata() {
 
     // 2. `get <url> --md` negotiates Accept: text/markdown and streams native Markdown directly
     let out_md = Command::new(bin)
-        .args(["get", &format!("{base}/docs"), "--md", "--direct"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            &format!("{base}/docs"),
+            "--md",
+            "--direct",
+        ])
         .output()
         .expect("run get --md");
     assert!(
@@ -242,7 +249,16 @@ fn native_markdown_works_with_outline_section_query_max_chars_and_fields() {
 
     // 4. --max-chars bounds native Markdown output
     let bounded_out = Command::new(bin)
-        .args(["get", &url, "--md", "--max-chars", "40", "--direct"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            &url,
+            "--md",
+            "--max-chars",
+            "40",
+            "--direct",
+        ])
         .output()
         .expect("run --max-chars");
     assert!(
@@ -346,7 +362,14 @@ fn llms_txt_discovery_and_llms_full_txt_fallback() {
         },
     });
     let out_b = Command::new(bin)
-        .args(["get", &format!("{base_b}/guide"), "--llms-txt", "--direct"])
+        .args([
+            "auto",
+            "--tier",
+            "http",
+            &format!("{base_b}/guide"),
+            "--llms-txt",
+            "--direct",
+        ])
         .output()
         .expect("run --llms-txt case B");
     assert!(

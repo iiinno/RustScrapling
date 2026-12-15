@@ -254,6 +254,8 @@ struct InvocationContext<'a> {
     nested_subcommand: Option<&'a str>,
     target_url: Option<&'a str>,
     timeout_secs: Option<u64>,
+    auto_method: Option<&'a str>,
+    auto_tier: Option<&'a str>,
 }
 
 impl<'a> InvocationContext<'a> {
@@ -340,6 +342,30 @@ impl<'a> InvocationContext<'a> {
                     i += 1;
                     continue;
                 }
+                if arg == "--method" {
+                    if let Some(val) = raw_args.get(i + 1).and_then(|s| s.to_str()) {
+                        ctx.auto_method = Some(val);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = arg.strip_prefix("--method=") {
+                    ctx.auto_method = Some(val);
+                    i += 1;
+                    continue;
+                }
+                if arg == "--tier" {
+                    if let Some(val) = raw_args.get(i + 1).and_then(|s| s.to_str()) {
+                        ctx.auto_tier = Some(val);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = arg.strip_prefix("--tier=") {
+                    ctx.auto_tier = Some(val);
+                    i += 1;
+                    continue;
+                }
                 if VALUE_TAKING_FLAGS.binary_search(&arg).is_ok() {
                     i += 2;
                     continue;
@@ -376,6 +402,14 @@ impl<'a> InvocationContext<'a> {
     }
 
     fn is_mutating_command(&self) -> bool {
+        if let Some(m) = self.auto_method {
+            if m.eq_ignore_ascii_case("post")
+                || m.eq_ignore_ascii_case("put")
+                || m.eq_ignore_ascii_case("delete")
+            {
+                return true;
+            }
+        }
         match self.subcommand {
             Some("post" | "put" | "delete") => true,
             Some("extract") => matches!(self.nested_subcommand, Some("post" | "put" | "delete")),
@@ -1940,18 +1974,18 @@ mod tests {
             "schema_version": 1,
             "error": {
                 "kind": "invalid_arguments",
-                "message": "unrecognized subcommand 'fethc'",
+                "message": "unrecognized subcommand 'auot'",
                 "hint": "See --help"
             }
         });
-        let (out, code) = enrich(err, &["rscr", "fethc", "https://example.com/page"]);
+        let (out, code) = enrich(err, &["rscr", "auot", "https://example.com/page"]);
         assert_eq!(code, ExitCode::from(2));
         assert_eq!(
             out["error"]["recovery_command"],
-            "rscr fetch https://example.com/page"
+            "rscr auto https://example.com/page"
         );
         let hint = out["error"]["human_hint"].as_str().unwrap();
-        assert!(hint.contains("did you mean `fetch`"), "hint={hint}");
+        assert!(hint.contains("did you mean `auto`"), "hint={hint}");
     }
 
     #[test]

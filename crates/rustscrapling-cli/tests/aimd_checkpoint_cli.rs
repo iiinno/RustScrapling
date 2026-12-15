@@ -146,7 +146,9 @@ fn batch_aimd_respects_429_retry_after_and_recovers_on_consecutive_successes() {
         .env("RUSTSCRAPLING_AUTH_DIR", &auth_dir)
         .env_remove("RUSTSCRAPLING_PUBLIC_ONLY")
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "--stdin",
             "--direct",
             "--timeout",
@@ -342,7 +344,9 @@ fn batch_checkpoint_skips_completed_urls_with_zero_duplicates_after_partial_fail
             .env("RUSTSCRAPLING_AUTH_DIR", &auth_dir)
             .env_remove("RUSTSCRAPLING_PUBLIC_ONLY")
             .args([
-                "get",
+                "auto",
+                "--tier",
+                "http",
                 "--stdin",
                 "--direct",
                 "--retries",
@@ -470,7 +474,9 @@ fn batch_checkpoint_resumes_cleanly_with_zero_duplicates_after_mid_run_kill() {
         .env("RUSTSCRAPLING_AUTH_DIR", &auth_dir)
         .env_remove("RUSTSCRAPLING_PUBLIC_ONLY")
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "--stdin",
             "--direct",
             "--retries",
@@ -525,7 +531,9 @@ fn batch_checkpoint_resumes_cleanly_with_zero_duplicates_after_mid_run_kill() {
         .env("RUSTSCRAPLING_AUTH_DIR", &auth_dir)
         .env_remove("RUSTSCRAPLING_PUBLIC_ONLY")
         .args([
-            "get",
+            "auto",
+            "--tier",
+            "http",
             "--stdin",
             "--direct",
             "--retries",

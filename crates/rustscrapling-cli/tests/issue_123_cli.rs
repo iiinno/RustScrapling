@@ -84,9 +84,25 @@ fn run_cli(args: &[&str]) -> std::process::Output {
 fn cli_get_and_auto_enforce_issue_123_guards_with_final_url_and_status() {
     let base = spawn_server();
 
-    for cmd in ["get", "auto"] {
+    for (label, prefix) in [
+        ("auto --tier http", &["auto", "--tier", "http"][..]),
+        ("auto", &["auto"][..]),
+    ] {
+        let with_url = |path: &str| -> Vec<String> {
+            let mut v: Vec<String> = prefix.iter().map(|s| (*s).to_string()).collect();
+            v.push(format!("{base}{path}"));
+            v.push("--direct".to_string());
+            v
+        };
+        let run_path = |path: &str| {
+            let owned = with_url(path);
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+            run_cli(&refs)
+        };
+        let cmd = label;
+
         // 1. 0 extracted chars -> empty
-        let out = run_cli(&[cmd, &format!("{base}/empty"), "--direct"]);
+        let out = run_path("/empty");
         assert!(
             !out.status.success(),
             "{cmd} /empty must fail, stdout={}",
@@ -102,7 +118,7 @@ fn cli_get_and_auto_enforce_issue_123_guards_with_final_url_and_status() {
         );
 
         // 2. redirect to /login -> login_required
-        let out = run_cli(&[cmd, &format!("{base}/trend"), "--direct"]);
+        let out = run_path("/trend");
         assert!(!out.status.success(), "{cmd} /trend must fail");
         let err: Value = serde_json::from_slice(&out.stderr).expect("error JSON");
         assert_eq!(err["error"]["kind"], "login_required", "{cmd}: {err}");
@@ -114,7 +130,7 @@ fn cli_get_and_auto_enforce_issue_123_guards_with_final_url_and_status() {
         );
 
         // 3. password-only -> login_required
-        let out = run_cli(&[cmd, &format!("{base}/password"), "--direct"]);
+        let out = run_path("/password");
         assert!(!out.status.success(), "{cmd} /password must fail");
         let err: Value = serde_json::from_slice(&out.stderr).expect("error JSON");
         assert_eq!(err["error"]["kind"], "login_required", "{cmd}: {err}");
@@ -126,7 +142,7 @@ fn cli_get_and_auto_enforce_issue_123_guards_with_final_url_and_status() {
         );
 
         // 4. Google unusual traffic -> source_refused
-        let out = run_cli(&[cmd, &format!("{base}/google-sorry"), "--direct"]);
+        let out = run_path("/google-sorry");
         assert!(!out.status.success(), "{cmd} /google-sorry must fail");
         let err: Value = serde_json::from_slice(&out.stderr).expect("error JSON");
         assert_eq!(err["error"]["kind"], "source_refused", "{cmd}: {err}");
@@ -138,7 +154,7 @@ fn cli_get_and_auto_enforce_issue_123_guards_with_final_url_and_status() {
         );
 
         // 5. Normal article with sidebar login form -> success
-        let out = run_cli(&[cmd, &format!("{base}/article-with-sidebar"), "--direct"]);
+        let out = run_path("/article-with-sidebar");
         assert!(
             out.status.success(),
             "{cmd} /article-with-sidebar must succeed, stderr={}",

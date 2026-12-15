@@ -82,13 +82,13 @@ fn url_direct_shorthand_and_md_and_short_out_flag_work() {
     .unwrap();
     let out = Command::new(bin)
         .args([
-            "md",
+            "auto",
             local_html.to_str().unwrap(),
             "--md",
             &format!("-o={}", local_md.display()),
         ])
         .output()
-        .expect("run md -o=");
+        .expect("run auto local -o=");
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -101,7 +101,7 @@ fn url_direct_shorthand_and_md_and_short_out_flag_work() {
     // 4. `--md` combined with `--format json` returns typed invalid_arguments error
     let conflict = Command::new(bin)
         .args([
-            "md",
+            "auto",
             local_html.to_str().unwrap(),
             "--md",
             "--format",
@@ -146,14 +146,15 @@ fn help_json_outputs_valid_schema_for_root_and_subcommand() {
         .iter()
         .any(|v| v == "rscr"));
     let cmds = doc["commands"].as_array().expect("commands array");
-    assert!(
-        cmds.len() >= 25,
-        "expected >=25 commands, got {}",
+    assert_eq!(
+        cmds.len(),
+        14,
+        "expected exactly 14 top-level commands, got {}",
         cmds.len()
     );
     for required in [
-        "auto", "get", "fetch", "md", "select", "relocate", "research", "crawl", "auth", "mcp",
-        "skills",
+        "auto", "research", "crawl", "source", "select", "extract", "playbook", "auth", "daemon",
+        "mcp", "skills", "install", "doctor", "shell",
     ] {
         assert!(
             cmds.iter().any(|c| c["name"] == required),

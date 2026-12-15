@@ -1,6 +1,4 @@
-//! The `rustscrapling` command line tool (Plan section 7.1).
-//! Stage 2 adds the local selection commands: select, similar, relocate.
-//! Fetching commands arrive with the fetch crates in later stages.
+//! The `rustscrapling` command line tool (14-command acquisition surface).
 
 mod adapter;
 mod admin_cmds;
@@ -51,7 +49,103 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
 
-use cli_args::{Cli, Command};
+use cli_args::{
+    AutoMethod, AutoTier, Cli, Command, CrawlAction, CrawlCommand, PlaybookAction, SourceAction,
+};
+
+fn dispatch_auto(
+    urls: Vec<String>,
+    method: AutoMethod,
+    tier: AutoTier,
+    batch: batch_explain::BatchArgs,
+    explain: batch_explain::ExplainArgs,
+    options: network::RequestOptions,
+    no_input: bool,
+) -> Result<(), String> {
+    if method != AutoMethod::Get {
+        if batch.stdin || urls.len() != 1 {
+            return Err(format!(
+                "--method {} requires exactly one URL target",
+                method.as_str()
+            ));
+        }
+        return network::run_request(method.as_str(), &urls[0], &options);
+    }
+    if tier == AutoTier::Auto
+        && !batch.stdin
+        && !explain.explain
+        && urls.len() == 1
+        && !urls[0].contains("://")
+    {
+        return network::run_markdown(&urls[0], &options);
+    }
+    match tier {
+        AutoTier::Auto => batch_explain::dispatch_get_or_auto(
+            batch_explain::BatchMode::Auto,
+            urls,
+            batch,
+            explain,
+            &options,
+            no_input,
+        ),
+        AutoTier::Http => batch_explain::dispatch_get_or_auto(
+            batch_explain::BatchMode::Get,
+            urls,
+            batch,
+            explain,
+            &options,
+            no_input,
+        ),
+        AutoTier::Browser => {
+            if batch.stdin || urls.len() != 1 {
+                return Err("--tier browser requires exactly one URL target".into());
+            }
+            batch_explain::dispatch_browser_command(
+                batch_explain::ExplainCommand::Fetch,
+                &urls[0],
+                explain,
+                &options,
+            )
+        }
+        AutoTier::Stealth => {
+            if batch.stdin || urls.len() != 1 {
+                return Err("--tier stealth requires exactly one URL target".into());
+            }
+            batch_explain::dispatch_browser_command(
+                batch_explain::ExplainCommand::Stealth,
+                &urls[0],
+                explain,
+                &options,
+            )
+        }
+    }
+}
+
+fn dispatch_crawl(cmd: CrawlCommand) -> Result<(), String> {
+    match cmd.action {
+        Some(CrawlAction::Run(args)) => crawler::run(args),
+        Some(CrawlAction::Map(args)) => map::run(args),
+        Some(CrawlAction::Replay {
+            warc,
+            query,
+            format,
+        }) => admin_cmds::run_replay(warc, query, format),
+        None => {
+            let spec = cmd.spec.ok_or_else(|| {
+                "crawl requires a TOML spec path or subcommand (`run`, `map`, `replay`)".to_string()
+            })?;
+            crawler::run(crawler::CrawlArgs {
+                spec,
+                out: cmd.out,
+                markdown: cmd.markdown,
+                format: cmd.format,
+                warc: cmd.warc,
+                quiet: cmd.quiet,
+                limitbreak: cmd.limitbreak,
+            })
+        }
+    }
+}
 
 fn run() -> Result<(), String> {
     let args = ai_ergonomics::preprocess_args(std::env::args_os().collect())?;
@@ -76,93 +170,47 @@ fn run() -> Result<(), String> {
         install::maybe_run_startup_auto_update(cli.no_input, cli.no_auto_update);
     }
     match cli.command {
+        Command::Auto {
+            urls,
+            method,
+            tier,
+            batch,
+            explain,
+            options,
+        } => dispatch_auto(urls, method, tier, batch, explain, options, cli.no_input),
+        Command::Research(args) => research::run(args),
+        Command::Crawl(cmd) => dispatch_crawl(cmd),
+        Command::Source { action } => match action {
+            SourceAction::X(args) => sources_x::run(args),
+            SourceAction::Reddit(args) => sources_reddit::run(args),
+            SourceAction::Social(args) => sources_social::run(args),
+            SourceAction::Media(args) => sources_media::run(args),
+            SourceAction::Images(args) => media_download::run(args),
+            SourceAction::Official(args) => sources_official::run(args),
+        },
+        Command::Select(cmd) => select_cmd::run_dom_command(cmd),
+        Command::Extract(args) => extract::run(args),
+        Command::Playbook { action } => match action {
+            PlaybookAction::Distill(args) => distill::run(args),
+            PlaybookAction::Adapter(args) => adapter::run(args, cli.no_input),
+            PlaybookAction::List { dir } => admin_cmds::run_plugin_list(dir),
+            PlaybookAction::Run {
+                dir,
+                plugin_id,
+                action,
+                payload,
+            } => admin_cmds::run_plugin_invoke(dir, plugin_id, action, payload),
+        },
+        Command::Auth { action } => auth::run(action, cli.no_input),
         Command::Daemon(args) => daemon::run(args),
-        Command::Session(args) => sessions::run_session(args),
         Command::Mcp(args) => mcp_cmd::run_mcp(args),
-        Command::Network(args) => sessions::run_network(args),
+        Command::Skills { action } => admin_cmds::run_skills(action),
+        Command::Install(args) => install::run(args),
+        Command::Doctor(args) => doctor_bench::run_doctor_command(args),
         Command::Shell(args) => {
             batch_explain::guard_no_input_shell(cli.no_input, args.code.is_some())?;
             shell::run(args)
         }
-        Command::Install(args) => install::run(args),
-        Command::Doctor(args) => doctor_bench::run_doctor_command(args),
-        Command::Persona(args) => persona_cmd::run(args),
-        Command::Extract(args) => extract::run(args),
-        Command::Get {
-            urls,
-            batch,
-            explain,
-            options,
-        } => batch_explain::dispatch_get_or_auto(
-            batch_explain::BatchMode::Get,
-            urls,
-            batch,
-            explain,
-            &options,
-            cli.no_input,
-        ),
-        Command::Auto {
-            urls,
-            batch,
-            explain,
-            options,
-        } => batch_explain::dispatch_get_or_auto(
-            batch_explain::BatchMode::Auto,
-            urls,
-            batch,
-            explain,
-            &options,
-            cli.no_input,
-        ),
-        Command::Fetch {
-            url,
-            explain,
-            options,
-        } => batch_explain::dispatch_browser_command(
-            batch_explain::ExplainCommand::Fetch,
-            &url,
-            explain,
-            &options,
-        ),
-        Command::Stealth {
-            url,
-            explain,
-            options,
-        } => batch_explain::dispatch_browser_command(
-            batch_explain::ExplainCommand::Stealth,
-            &url,
-            explain,
-            &options,
-        ),
-        Command::Post { url, options } => network::run_request("POST", &url, &options),
-        Command::Put { url, options } => network::run_request("PUT", &url, &options),
-        Command::Delete { url, options } => network::run_request("DELETE", &url, &options),
-        Command::Md { target, options } => network::run_markdown(&target, &options),
-        Command::Crawl(args) => crawler::run(args),
-        Command::Skills { action } => admin_cmds::run_skills(action),
-        Command::Research(args) => research::run(args),
-        Command::Map(args) => map::run(args),
-        Command::X(args) => sources_x::run(args),
-        Command::Reddit(args) => sources_reddit::run(args),
-        Command::Social(args) => sources_social::run(args),
-        Command::Media(args) => sources_media::run(args),
-        Command::Images(args) => media_download::run(args),
-        Command::Official(args) => sources_official::run(args),
-        Command::Replay {
-            warc,
-            query,
-            format,
-        } => admin_cmds::run_replay(warc, query, format),
-        Command::Vault { action } => vault::run(action, cli.no_input),
-        Command::Distill(args) => distill::run(args),
-        Command::Adapter(args) => adapter::run(args, cli.no_input),
-        Command::Plugin { action } => admin_cmds::run_plugin(action),
-        Command::Auth { action } => auth::run(action, cli.no_input),
-        Command::Learning { action } => admin_cmds::run_learning(action),
-        cmd @ (Command::SelectorGen { .. }
-        | Command::Select { .. }
-        | Command::Similar { .. }
-        | Command::Relocate { .. }) => select_cmd::run_dom_command(cmd),
     }
 }
 

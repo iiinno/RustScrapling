@@ -72,7 +72,9 @@ fn fake_chrome_sandbox_stderr_maps_to_browser_sandbox_unavailable() {
 
     let output = bin()
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             "http://127.0.0.1:9/",
             "--chrome-path",
             fake_chrome.to_str().unwrap(),

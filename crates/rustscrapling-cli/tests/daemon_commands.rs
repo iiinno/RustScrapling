@@ -214,7 +214,7 @@ fn daemon_process_lifecycle_auto_ipc_and_fallback() {
         .unwrap()
         .to_owned();
     std::fs::write(&state, private.replace(&token, &"0".repeat(64))).unwrap();
-    let refused = command(&["get", &url], &state);
+    let refused = command(&["auto", "--tier", "http", &url], &state);
     // Restore authentication before any assertion can panic so the guard can
     // always shut down the child process.
     std::fs::write(&state, private).unwrap();
@@ -225,13 +225,13 @@ fn daemon_process_lifecycle_auto_ipc_and_fallback() {
     );
     assert!(!String::from_utf8_lossy(&refused.stderr).contains(&token));
     assert_eq!(fixture.total.load(Ordering::SeqCst), 0);
-    let first = json_ok(&command(&["get", &url], &state));
+    let first = json_ok(&command(&["auto", "--tier", "http", &url], &state));
     assert_eq!(first["status"], 200);
     assert!(first["content"]["text"]
         .as_str()
         .unwrap()
         .contains("daemon origin fixture"));
-    let second = json_ok(&command(&["get", &url], &state));
+    let second = json_ok(&command(&["auto", "--tier", "http", &url], &state));
     assert_eq!(second["status"], 200);
     assert_eq!(second["content"], first["content"]);
     assert!(
@@ -245,7 +245,10 @@ fn daemon_process_lifecycle_auto_ipc_and_fallback() {
     assert!(status["daemon"]["status"]["requests"].as_u64().unwrap() >= 3);
     // An explicit request override must not be ignored by the daemon.
     let before = status["daemon"]["status"]["requests"].as_u64().unwrap();
-    let override_get = json_ok(&command(&["get", &url, "--direct"], &state));
+    let override_get = json_ok(&command(
+        &["auto", "--tier", "http", &url, "--direct"],
+        &state,
+    ));
     assert_eq!(override_get["status"], 200);
     let after = json_ok(&command(&["daemon", "status"], &state));
     assert_eq!(after["daemon"]["status"]["requests"], before);
@@ -265,7 +268,7 @@ fn daemon_process_lifecycle_auto_ipc_and_fallback() {
     assert!(!stopped.status.success());
     let err: Value = serde_json::from_slice(&stopped.stderr).unwrap();
     assert_eq!(err["error"]["kind"], "not_running");
-    let fallback = json_ok(&command(&["get", &url], &state));
+    let fallback = json_ok(&command(&["auto", "--tier", "http", &url], &state));
     assert_eq!(fallback["status"], 200);
     assert!(fixture.total.load(Ordering::SeqCst) >= 4);
     std::fs::remove_dir_all(root).unwrap();
@@ -330,7 +333,10 @@ fn daemon_cli_restart_restores_disk_cache_and_learned_tier() {
     let started = json_ok(&command(&["daemon", "start", "--direct"], &state));
     let first_pid = started["daemon"]["status"]["pid"].as_u64().unwrap();
     assert_eq!(started["daemon"]["started"], true);
-    assert_eq!(json_ok(&command(&["get", &url], &state))["status"], 200);
+    assert_eq!(
+        json_ok(&command(&["auto", "--tier", "http", &url], &state))["status"],
+        200
+    );
     assert_eq!(json_ok(&command(&["auto", &url], &state))["status"], 200);
     let before = json_ok(&command(&["daemon", "status"], &state));
     assert!(
@@ -395,7 +401,7 @@ fn daemon_cli_restart_restores_disk_cache_and_learned_tier() {
             .unwrap()
             >= 1
     );
-    let second = json_ok(&command(&["get", &url], &state));
+    let second = json_ok(&command(&["auto", "--tier", "http", &url], &state));
     assert_eq!(second["status"], 200);
     assert!(second["content"]["text"]
         .as_str()
@@ -484,14 +490,18 @@ fn network_search_cli_queries_daemon_across_processes() {
     let state = root.join("private").join("daemon.json");
     let _cleanup = Cleanup(state.clone());
     assert_eq!(
-        error_kind(&command(&["network", "search"], &state)),
+        error_kind(&command(&["daemon", "network", "search"], &state)),
         "not_running"
     );
     json_ok(&command(&["daemon", "start", "--direct"], &state));
     let url = format!("http://{}/trace?key=not-shared", fixture.addr);
-    assert_eq!(json_ok(&command(&["get", &url], &state))["status"], 200);
+    assert_eq!(
+        json_ok(&command(&["auto", "--tier", "http", &url], &state))["status"],
+        200
+    );
     let found = json_ok(&command(
         &[
+            "daemon",
             "network",
             "search",
             "--url-contains",
@@ -511,12 +521,15 @@ fn network_search_cli_queries_daemon_across_processes() {
     assert_eq!(records[0]["status"], 200);
     assert!(!found.to_string().contains("not-shared"));
     let absent = json_ok(&command(
-        &["network", "search", "--url-contains", "/no-match"],
+        &["daemon", "network", "search", "--url-contains", "/no-match"],
         &state,
     ));
     assert!(absent["network"]["records"].as_array().unwrap().is_empty());
     assert_eq!(
-        error_kind(&command(&["network", "search", "--limit", "0"], &state)),
+        error_kind(&command(
+            &["daemon", "network", "search", "--limit", "0"],
+            &state
+        )),
         "invalid_request"
     );
     let private_state = std::fs::read_to_string(&state).unwrap();
@@ -525,7 +538,7 @@ fn network_search_cli_queries_daemon_across_processes() {
         .unwrap()
         .to_owned();
     std::fs::write(&state, private_state.replace(&token, &"0".repeat(64))).unwrap();
-    let denied = command(&["network", "search"], &state);
+    let denied = command(&["daemon", "network", "search"], &state);
     std::fs::write(&state, private_state).unwrap();
     assert_eq!(error_kind(&denied), "unauthorized");
     assert!(!String::from_utf8_lossy(&denied.stderr).contains(&token));
@@ -548,11 +561,11 @@ fn session_cli_without_daemon_fails_instead_of_inventing_sessions() {
         std::process::id()
     ));
     for args in [
-        vec!["session", "open"],
-        vec!["session", "close", "demo"],
-        vec!["session", "list"],
-        vec!["session", "save-state", "demo", "snapshot.json"],
-        vec!["session", "load-state", "demo", "snapshot.json"],
+        vec!["daemon", "session", "open"],
+        vec!["daemon", "session", "close", "demo"],
+        vec!["daemon", "session", "list"],
+        vec!["daemon", "session", "save-state", "demo", "snapshot.json"],
+        vec!["daemon", "session", "load-state", "demo", "snapshot.json"],
     ] {
         let result = command(&args, &state);
         assert_eq!(error_kind(&result), "not_running", "{args:?}");
@@ -598,12 +611,14 @@ fn daemon_hosted_sessions_survive_between_cli_processes() {
 
     // HTTP session: open in one process, use and close in others.
     let opened = json_ok(&command(
-        &["session", "open", "--http", "--session-id", "web"],
+        &["daemon", "session", "open", "--http", "--session-id", "web"],
         &state,
     ));
     assert_eq!(opened["result"]["session_type"], "static");
     let fetched = json_ok(&command(
-        &["session", "request", "web", &url, "--format", "text"],
+        &[
+            "daemon", "session", "request", "web", &url, "--format", "text",
+        ],
         &state,
     ));
     assert_eq!(fetched["result"]["status"], 200);
@@ -611,10 +626,10 @@ fn daemon_hosted_sessions_survive_between_cli_processes() {
         .as_str()
         .unwrap()
         .contains("daemon origin fixture"));
-    let listed = json_ok(&command(&["session", "list"], &state));
+    let listed = json_ok(&command(&["daemon", "session", "list"], &state));
     assert_eq!(listed["result"]["result"][0]["session_id"], "web");
     let duplicate = command(
-        &["session", "open", "--http", "--session-id", "web"],
+        &["daemon", "session", "open", "--http", "--session-id", "web"],
         &state,
     );
     assert_eq!(error_kind(&duplicate), "duplicate_session");
@@ -622,6 +637,7 @@ fn daemon_hosted_sessions_survive_between_cli_processes() {
     if let Some(chrome) = chrome() {
         let opened = json_ok(&command(
             &[
+                "daemon",
                 "session",
                 "open",
                 "--session-id",
@@ -633,7 +649,9 @@ fn daemon_hosted_sessions_survive_between_cli_processes() {
         ));
         assert_eq!(opened["result"]["session_type"], "stealthy");
         let page = json_ok(&command(
-            &["session", "fetch", "tab", &url, "--format", "snapshot"],
+            &[
+                "daemon", "session", "fetch", "tab", &url, "--format", "snapshot",
+            ],
             &state,
         ));
         assert!(page["result"]["content"][0]
@@ -642,6 +660,7 @@ fn daemon_hosted_sessions_survive_between_cli_processes() {
             .contains("heading \"daemon origin fixture\""));
         let evaluated = json_ok(&command(
             &[
+                "daemon",
                 "session",
                 "tool",
                 "browser_evaluate",
@@ -652,21 +671,28 @@ fn daemon_hosted_sessions_survive_between_cli_processes() {
         ));
         assert_eq!(evaluated["result"][0]["text"], "true");
         json_ok(&command(
-            &["session", "save-state", "tab", "tab.json"],
+            &["daemon", "session", "save-state", "tab", "tab.json"],
             &state,
         ));
         assert!(root.join("states").join("tab.json").exists());
         json_ok(&command(
-            &["session", "load-state", "tab", "tab.json"],
+            &["daemon", "session", "load-state", "tab", "tab.json"],
             &state,
         ));
-        json_ok(&command(&["session", "close", "tab"], &state));
+        json_ok(&command(&["daemon", "session", "close", "tab"], &state));
     }
-    json_ok(&command(&["session", "close", "web"], &state));
-    let missing = command(&["session", "request", "web", &url], &state);
+    json_ok(&command(&["daemon", "session", "close", "web"], &state));
+    let missing = command(&["daemon", "session", "request", "web", &url], &state);
     assert_eq!(error_kind(&missing), "session_not_found");
     let bad = command(
-        &["session", "tool", "list_sessions", "--args", "[1]"],
+        &[
+            "daemon",
+            "session",
+            "tool",
+            "list_sessions",
+            "--args",
+            "[1]",
+        ],
         &state,
     );
     assert_eq!(error_kind(&bad), "invalid_arguments");

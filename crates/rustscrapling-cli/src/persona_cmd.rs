@@ -15,13 +15,13 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-#[derive(Args)]
+#[derive(Args, Debug, Clone)]
 pub struct PersonaArgs {
     #[command(subcommand)]
     pub action: PersonaAction,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug, Clone)]
 pub enum PersonaAction {
     /// List all built-in persona presets.
     List,
