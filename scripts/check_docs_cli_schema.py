@@ -70,15 +70,23 @@ class Checker:
     def commands(help_text):
         names = set()
         inside = False
+        ignored_headers = {
+            "Usage:",
+            "Start here:",
+            "Options:",
+            "Arguments:",
+            "AI agent defaults:",
+        }
         for line in help_text.splitlines():
-            if line.strip() == "Commands:":
-                inside = True
+            stripped = line.strip()
+            if not line.startswith(" ") and stripped.endswith(":"):
+                inside = stripped not in ignored_headers
                 continue
             if inside:
-                if not line.startswith(" ") or not line.strip():
+                if not line.startswith(" ") or not stripped:
                     inside = False
                     continue
-                names.add(line.split()[0])
+                names.add(stripped.split()[0])
         return names
 
     @staticmethod
@@ -86,14 +94,17 @@ class Checker:
         names = set()
         inside = False
         for line in help_text.splitlines():
-            if line.strip() == "Options:":
-                inside = True
+            stripped = line.strip()
+            if not line.startswith(" ") and stripped.endswith(":"):
+                inside = "Options" in stripped or stripped == "Options:"
                 continue
             if inside:
-                if not line.startswith(" ") or not line.strip():
+                if not stripped:
+                    continue
+                if not line.startswith(" "):
                     inside = False
                     continue
-                for token in line.split():
+                for token in stripped.split():
                     if token.startswith("--"):
                         names.add(token.split("=")[0].rstrip(","))
         return names
@@ -153,12 +164,18 @@ class Checker:
             path = [name]
             if name not in help_cache:
                 help_cache[name] = self.run_help([name])
-            subcommands = self.commands(help_cache[name])
-            if subcommands and len(words) > 2 and words[2] in subcommands:
-                path.append(words[2])
-                key = " ".join(path)
-                if key not in help_cache:
-                    help_cache[key] = self.run_help(path)
+            idx = 2
+            while idx < len(words):
+                cur_key = " ".join(path)
+                subcommands = self.commands(help_cache[cur_key])
+                if subcommands and words[idx] in subcommands:
+                    path.append(words[idx])
+                    next_key = " ".join(path)
+                    if next_key not in help_cache:
+                        help_cache[next_key] = self.run_help(path)
+                    idx += 1
+                else:
+                    break
             options = global_options | self.options(help_cache[" ".join(path)])
             for token in tokens:
                 token = token.split("=")[0]

@@ -1,10 +1,10 @@
-# RustScrapling の現在地（2026-12-09）
+# RustScrapling の現在地（2026-12-15）
 
 この文書は、リポジトリと配備の今の状態を 1 か所にまとめたものです。方針は `docs/PRINCIPLES.md`、決定の経緯は `docs/DECISIONS.md` にあります。`docs/archive/HANDOFF.md`（2026-11-03）と `docs/archive/IMPLEMENTATION_STATUS.md`（2026-11-03）は当時の記録で、内容は古くなっています。
 
 ## リポジトリ・リリース
 
-- 最新リリースは **[v0.2.0](https://github.com/iiinno/RustScrapling/releases/tag/v0.2.0)**（2026-12-12、ログイン不要 X 本格リサーチエンジン・AI Agent Tool-Use Mastery 10ループ最適化 `62.1 → 76.4/100`・所要時間 `-46.8%`・fat-LTO Peak RSS `26.9 MB`・Auto-API Distiller / HAR-to-API・TLS/H2 輸送層整合・Persona 一貫性・Read-Only Auth Vault・実プロファイル継承・アプリクライアント層・Semantic Web-Git・Local Research Brain・Cross-Document Dossier・`rscr verify`・公的統計/新興SNS/字幕/Canvas抽出・`tear-pbt` 12不変条件テスト・`#350` 全面リファクタを統合。詳細は [`docs/TECHNICAL_REPORT_v0.2.0.md`](TECHNICAL_REPORT_v0.2.0.md)）です。
+- 最新リリースは **[v0.3.0](https://github.com/iiinno/RustScrapling/releases/tag/v0.3.0)**（2026-12-15、`v0.2.0` 以降 **87 PR / `#376`–`#474`** を統合。38→**14 コマンド統合 CLI**・`--version` 最小 **`3.31 ms`**・Tier 0.5 API ルータ / Markdown for Agents / RFC 9421 Web Bot Auth・Tier 1.5 ゼロ DOM SSR ハイドレーション・WCXB 7種適応抽出＋2パス `fit_markdown`・CDP ネイティブ AXTree＋Lightpanda 1.0 外部 CDP 対応・MCP 2026-07-28・TMM+MMR 融合＆Loop 8 実戦検証 PR #474。詳細は [`docs/TECHNICAL_REPORT_v0.3.0.md`](TECHNICAL_REPORT_v0.3.0.md)）です。
 - 開発は `main` だけで行います。変更は作業ごとのブランチとワークツリーで作り、PR を `main` へマージします。マージ済みのブランチは消します。
 - 公式サイト（概要 `/` と技術レポート `/report/`）は `site/` と `.github/workflows/pages.yml` にあります（#116）。
 - バージョン・edition・ライセンスはルート `Cargo.toml` の `[workspace.package]` で一元管理し、リリースワークフローでは `scripts/build_static_libxml2.sh` で `libxml2` 2.14.6 を静的リンクします。

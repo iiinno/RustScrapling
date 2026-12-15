@@ -13,6 +13,45 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-15
+
+Full technical analysis and measured benchmarks: [`docs/TECHNICAL_REPORT_v0.3.0.md`](docs/TECHNICAL_REPORT_v0.3.0.md).
+
+### Added
+- **Tier 0.5 API Router, Markdown for Agents & Web Standards (PRs #466, #472, #438)**:
+  - Added Tier 0.5 API router, Markdown for Agents negotiation, Content Signals / AIPREF support, RFC 9421 Web Bot Auth signing, and `llms.txt` v2 discovery.
+  - Added zero-browser Auto-API learning & CDP-to-HTTP playbook synthesizer (`#438`).
+- **Tier 1.5 Zero-DOM SSR Hydration (PRs #418, #430, #446, #458)**:
+  - Direct zero-DOM structured extraction for Next.js RSC, Nuxt 3, SvelteKit, Remix, Docusaurus, Astro, VitePress/VuePress, and JSON-LD, plus a zero-DOM client redirect fast-path.
+- **WCXB 7-Type Adaptive Extraction & 2-Pass `fit_markdown` (PRs #465, #472)**:
+  - 7-type document classification with table/code/math fidelity, 2-pass `fit_markdown`, dedicated WCXB & AXTree arenas, and zero-alloc Markdown diffing.
+- **Next-Gen Browser Tier: AXTree, Lightpanda 1.0 & RSS-Weighted Daemon (PRs #467, #468, #431, #433, #447, #457)**:
+  - CDP-native scoped AXTree snapshots with stable element refs, diff mode, and WebMCP probing (`#467`).
+  - Lightpanda 1.0 external CDP backend slot, Obscura Phase B, Chrome isolated-world stealth CDP (`#419`), warm browser context pool with speculative pre-warm (`#431`), and immediate RSS memory-ceiling watchdog eviction (`#447`, `#457`, `#468`).
+- **Query-Adaptive TMM+MMR Research Fusion & Conflict Detection (PRs #470, #474, #460, #451, #437, #392)**:
+  - Query-adaptive TMM fusion + MMR ranking, adaptive stopping, numeric/date conflict detector, canonical mirror dedup, quorum early-exit search fanout, and inline citation preservation.
+  - Relevance-gated authority prior, off-topic metasearch outlier suppression, and zero-alloc English stopword filtering (`#474`).
+- **MCP 2026-07-28 Compliance (PRs #471, #410)**:
+  - Stateless `discover`, deterministic `tools/list` JSON caching, pre-compiled schemas, zero-copy framing, and complete `ToolAnnotations` (preserving 100% upstream 16-tool parity).
+- **Agent Ergonomics, Vertical Sources & Diagnostics (PRs #382, #384, #390, #391, #395, #400, #455, #469)**:
+  - HITL auth handoff (`rscr auth handoff`), domain+path `RenderingTypePredictor`, `--token-budget`, structured `ChallengeDiagnostic`, and persistent `0600` `SessionHandoffJar`.
+  - Version-locked bundled skills (`rscr skills get --compact`, `960 B`, `#390`), 7-axis Exa/Firecrawl comparison scorecard (`rscr doctor --bench --compare`, `#395`), Yahoo! Realtime Search leg for Japanese X (`#382`), and magic-byte verified image downloads (`rscr source images`, `#391`).
+
+### Changed
+- **14-Command Consolidated Acquisition CLI (PRs #441, #442, #462)**:
+  - Consolidated 38 top-level commands into 14 focused acquisition commands (`auto`, `research`, `crawl`, `source`, `select`, `extract`, `playbook`, `auth`, `daemon`, `mcp`, `skills`, `install`, `doctor`, `shell`) with a sub-4 ms `--version` startup fast path.
+- **Zero-Alloc Hot-Path Overhaul Across All Crates (PRs #398–#409, #414–#417, #420–#428, #444–#450, #456, #459, #461)**:
+  - Direct `libxml2` HTML SAX2 streaming, zero-`RefCell` html5ever arena sink, SWAR/LUT HTML escaping, single-pass DOM-to-Markdown, zero-alloc BM25 & WAF scanning, zero-alloc `Retry-After` + sharded AIMD host pacer, and O(1) NetGuard ad-blocking.
+  - Eliminated duplicate `aws-lc-sys`/`webpki-roots` dependencies (`#417`) and dropped unused `htmd` (`#409`), keeping `Cargo.lock` at **399 packages**.
+
+### Fixed
+- **Loop 8 Real-World Operational Fixes (PR #474)**:
+  - Fixed HTTP 200 `Checking your browser - reCAPTCHA` interstitial leaks (NCBI/PMC) in `rustscrapling-fetch::waf` and `research/fetch.rs`.
+  - Fixed GitHub Releases HTTP 302 redirect failures in `install.rs::fetch_to_file`, cached failed Obscura auto-installs, and disabled blocking browser auto-installs inside `rscr research`.
+  - Stripped `<script>`/`<style>`/`<noscript>`/`<svg>`/`<!-- ... -->` from 4xx/5xx `body_excerpt` and replaced full `conflicts` JSON dumps on `--md` stderr with `conflicts_count` (`-43.1%` R01 T1 output).
+- **Exact `libxml2` `HTML_PARSE_NOBLANKS` Table & HTTP/2 `Accept-Encoding` Parity (PRs #416, #426)**:
+  - Matched upstream `libxml2` blank-dropping tag table and restored `wreq-util` `emulation-compression` feature.
+
 ## [0.2.0] - 2026-12-12
 
 Full technical analysis and measured benchmarks: [`docs/TECHNICAL_REPORT_v0.2.0.md`](docs/TECHNICAL_REPORT_v0.2.0.md).
