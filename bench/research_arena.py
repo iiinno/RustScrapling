@@ -21,6 +21,7 @@ emitting both JSON and a crisp Markdown scorecard.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -35,7 +36,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -47,11 +48,13 @@ if str(HERE) not in sys.path:
 from obscura_arena import (  # noqa: E402
     DEFAULT_MIN_MEANINGFUL_CHARS,
     DEFAULT_TARGETS_PATH,
+    FAILURE_TAXONOMY,
+    classify_failure_category,
     discover_binary,
     evaluate_effective_yield,
 )
 
-SCHEMA_VERSION = "rustscrapling-research-arena/1"
+SCHEMA_VERSION = "rustscrapling-research-arena/2"
 DEFAULT_RUSTXNG_URL = "http://127.0.0.1:19104"
 
 PRIMARY_DOMAIN_SUFFIXES: tuple[str, ...] = (
@@ -142,6 +145,7 @@ class ResearchSourceRecord:
     citation_count: int
     info_density_per_1k_tokens: float
     failure_reason: str | None = None
+    failure_category: str | None = None
 
 
 @dataclass
@@ -165,12 +169,14 @@ class ResearchTaskResult:
     total_est_tokens: int
     meets_primary_target: bool
     sources: list[dict[str, Any]]
+    failure_taxonomy: dict[str, int] = field(default_factory=lambda: {k: 0 for k in FAILURE_TAXONOMY})
     error: str | None = None
 
 
 def load_research_queries(
     path: Path = DEFAULT_TARGETS_PATH,
     *,
+    categories: list[str] | None = None,
     ids: list[str] | None = None,
     limit: int | None = None,
 ) -> list[ResearchQuerySpec]:
@@ -193,6 +199,15 @@ def load_research_queries(
                 seed_urls=tuple(item.get("seed_urls", ())),
             )
         )
+    if categories:
+        cat_set = {c.strip().lower() for c in categories if c.strip()}
+        filtered: list[ResearchQuerySpec] = []
+        for q in queries:
+            q_cats = {c.strip().lower() for c in q.categories.split(",") if c.strip()}
+            q_tags = q_cats | {q.language.lower(), q.style.lower()}
+            if q_tags & cat_set:
+                filtered.append(q)
+        queries = filtered
     if ids:
         id_set = {i.strip() for i in ids if i.strip()}
         queries = [q for q in queries if q.id in id_set]
@@ -305,7 +320,26 @@ def evaluate_source_record(
         citation_count=citations,
         info_density_per_1k_tokens=density,
         failure_reason=ev["failure_reason"],
+        failure_category=ev["failure_category"],
     )
+
+
+def count_source_failure_taxonomy(records: list[ResearchSourceRecord]) -> dict[str, int]:
+    counts: dict[str, int] = {k: 0 for k in FAILURE_TAXONOMY}
+    for r in records:
+        if r.effective_yield:
+            continue
+        cat = r.failure_category or classify_failure_category(
+            effective_yield=r.effective_yield,
+            available=True,
+            is_bot_wall=r.is_bot_wall,
+            failure_reason=r.failure_reason,
+        )
+        if cat in counts:
+            counts[cat] += 1
+        elif cat is not None:
+            counts["http_error"] += 1
+    return counts
 
 
 def score_research_task(
@@ -339,6 +373,7 @@ def score_research_task(
         info_density = 0.0
 
     yield_rate = round(len(eff_primary) / fetched, 4) if fetched > 0 else 0.0
+    taxonomy = count_source_failure_taxonomy(records)
 
     return ResearchTaskResult(
         query_id=spec.id,
@@ -360,6 +395,7 @@ def score_research_task(
         total_est_tokens=total_tokens,
         meets_primary_target=len(eff_primary) >= spec.min_primary_sources,
         sources=[asdict(r) for r in records],
+        failure_taxonomy=taxonomy,
         error=error,
     )
 
@@ -429,6 +465,49 @@ def parse_research_jsonl(
     return records
 
 
+def build_seed_auto_command(
+    *,
+    binary: str,
+    url: str,
+    timeout_s: int,
+    tier: str = "auto",
+) -> list[str]:
+    cmd = [binary, "auto", url]
+    if tier != "auto":
+        cmd.extend(["--tier", tier])
+    cmd.extend(["--direct", "--no-input", "--timeout", str(timeout_s)])
+    return cmd
+
+
+def build_research_command(
+    spec: ResearchQuerySpec,
+    *,
+    binary: str,
+    timeout_s: int,
+    rustxng_url: str | None = None,
+    rustxng_available: bool = False,
+) -> list[str]:
+    cmd = [
+        binary,
+        "research",
+        spec.query,
+        "--format",
+        "jsonl",
+        "--max-urls",
+        str(spec.max_urls),
+        "--timeout",
+        str(timeout_s),
+        "--follow-primary",
+        "--direct",
+        "--no-input",
+    ]
+    if rustxng_available and rustxng_url:
+        cmd.extend(["--provider-url", rustxng_url])
+        if spec.categories:
+            cmd.extend(["--categories", spec.categories])
+    return cmd
+
+
 def _run_seed_auto_fallback(
     spec: ResearchQuerySpec,
     *,
@@ -446,10 +525,30 @@ def _run_seed_auto_fallback(
     for url in spec.seed_urls[: spec.max_urls]:
         with tempfile.TemporaryDirectory(prefix="rs-research-auto-") as tmp:
             env["TMPDIR"] = tmp
-            cmd = [binary, "auto", url, "--direct", "--no-input", "--timeout", str(timeout_s)]
+            cmd = build_seed_auto_command(binary=binary, url=url, timeout_s=timeout_s)
             try:
                 proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s + 5)
                 payload = json.loads((proc.stdout or "").strip() or "{}")
+            except subprocess.TimeoutExpired:
+                domain = normalize_domain(url)
+                records.append(
+                    ResearchSourceRecord(
+                        url=url,
+                        domain=domain,
+                        http_status=None,
+                        is_primary_domain=is_primary_source_domain(domain, spec.expected_primary_domains),
+                        is_bot_wall=False,
+                        meaningful_chars=0,
+                        effective_yield=False,
+                        effective_primary_yield=False,
+                        est_tokens=0,
+                        citation_count=0,
+                        info_density_per_1k_tokens=0.0,
+                        failure_reason="timeout",
+                        failure_category="timeout",
+                    )
+                )
+                continue
             except (subprocess.SubprocessError, json.JSONDecodeError):
                 records.append(
                     evaluate_source_record(
@@ -493,24 +592,13 @@ def run_live_research_task(
         "LANG": "C.UTF-8",
     }
     route = "rscr_research_rustxng" if (rustxng_available and rustxng_url) else "rscr_research_builtin"
-    cmd = [
-        binary,
-        "research",
-        spec.query,
-        "--format",
-        "jsonl",
-        "--max-urls",
-        str(spec.max_urls),
-        "--timeout",
-        str(timeout_s),
-        "--follow-primary",
-        "--direct",
-        "--no-input",
-    ]
-    if rustxng_available and rustxng_url:
-        cmd.extend(["--provider-url", rustxng_url])
-        if spec.categories:
-            cmd.extend(["--categories", spec.categories])
+    cmd = build_research_command(
+        spec,
+        binary=binary,
+        timeout_s=timeout_s,
+        rustxng_url=rustxng_url,
+        rustxng_available=rustxng_available,
+    )
 
     t0 = time.perf_counter()
     error: str | None = None
@@ -716,12 +804,17 @@ def summarize_research_arena(
     binary: str | None = None,
     rustxng_url: str | None = None,
     rustxng_reachable: bool = False,
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     yields = [r.effective_primary_yield_rate for r in results]
     domains = [r.unique_primary_domains for r in results]
     cites = [r.citation_density_per_1k_chars for r in results]
     densities = [r.info_density_per_1k_tokens for r in results]
     latencies = [r.e2e_latency_s for r in results]
+    taxonomy: dict[str, int] = {k: 0 for k in FAILURE_TAXONOMY}
+    for r in results:
+        for k in FAILURE_TAXONOMY:
+            taxonomy[k] += int((r.failure_taxonomy or {}).get(k, 0))
 
     agg = {
         "queries_count": len(results),
@@ -741,8 +834,10 @@ def summarize_research_arena(
         "binary": binary,
         "rustxng_url": rustxng_url,
         "rustxng_reachable": rustxng_reachable,
+        "concurrency": concurrency,
         "platform": platform.platform(),
         "aggregate": agg,
+        "failure_taxonomy": taxonomy,
         "reference_benchmarks": REFERENCE_BENCHMARKS,
         "tasks": [asdict(r) for r in results],
     }
@@ -751,10 +846,14 @@ def summarize_research_arena(
 def render_markdown_scorecard(report: dict[str, Any]) -> str:
     agg = report["aggregate"]
     refs = report["reference_benchmarks"]
+    concurrency = report.get("concurrency", 1)
     lines: list[str] = [
-        "# End-to-End Research Arena Scorecard (L4-01)",
+        "# End-to-End Research Arena Scorecard (L5-01)",
         "",
-        f"- **Mode**: `{report['mode']}` | **Measured**: `{report['measured_at']}` | **Queries**: {agg['queries_count']}",
+        (
+            f"- **Mode**: `{report['mode']}` | **Measured**: `{report['measured_at']}` | "
+            f"**Queries**: {agg['queries_count']} | **Concurrency**: {concurrency}"
+        ),
         f"- **RustXNG**: `{report.get('rustxng_url') or 'none'}` (reachable: `{report.get('rustxng_reachable')}`)",
         "",
         "## Exa / Firecrawl Parity Scorecard",
@@ -793,21 +892,48 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
             f"{t['info_density_per_1k_tokens']:.1f} | {t['e2e_latency_s']:.2f} | {status} |"
         )
 
+    tax = report.get("failure_taxonomy") or {k: 0 for k in FAILURE_TAXONOMY}
+    total_fail = sum(int(tax.get(k, 0)) for k in FAILURE_TAXONOMY)
+    lines.extend(
+        [
+            "",
+            "## Failure Taxonomy",
+            "",
+            "| Scope | " + " | ".join(f"`{k}`" for k in FAILURE_TAXONOMY) + " | Total Failures |",
+            "|---|" + "|".join(["---:"] * (len(FAILURE_TAXONOMY) + 1)) + "|",
+            "| `all_queries` | "
+            + " | ".join(str(int(tax.get(k, 0))) for k in FAILURE_TAXONOMY)
+            + f" | {total_fail} |",
+        ]
+    )
+
     lines.append("")
     return "\n".join(lines)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Loop 4 End-to-End Research Arena")
+    p = argparse.ArgumentParser(description="Loop 5 End-to-End Research Arena")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--offline-mock", action="store_true", help="Run deterministic offline mock simulation")
     mode.add_argument("--live", action="store_true", help="Run live end-to-end research queries")
     p.add_argument("--targets", type=Path, default=DEFAULT_TARGETS_PATH, help="Path to loop4_targets.toml")
     p.add_argument("--bin", dest="binary", default=None, help="Path to rscr / rustscrapling binary")
     p.add_argument("--rustxng-url", default=DEFAULT_RUSTXNG_URL, help="Local RustXNG endpoint URL")
+    p.add_argument(
+        "--category",
+        action="append",
+        default=[],
+        help="Filter research queries by category/language/style (repeatable or comma-separated)",
+    )
     p.add_argument("--ids", default="", help="Optional comma-separated research query IDs")
     p.add_argument("--limit", type=int, default=None, help="Limit number of research queries")
     p.add_argument("--timeout", type=int, default=None, help="Override per-query timeout (seconds)")
+    p.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Concurrent research query workers (default: 1)",
+    )
     p.add_argument(
         "--min-chars",
         type=int,
@@ -821,9 +947,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.concurrency < 1:
+        print(f"--concurrency must be >= 1 (got {args.concurrency})", file=sys.stderr)
+        return 2
     live_mode = bool(args.live)
+    categories: list[str] = []
+    for raw in args.category:
+        for part in raw.split(","):
+            val = part.strip()
+            if val and val not in categories:
+                categories.append(val)
     ids = [i.strip() for i in args.ids.split(",") if i.strip()] or None
-    queries = load_research_queries(args.targets, ids=ids, limit=args.limit)
+    queries = load_research_queries(
+        args.targets,
+        categories=categories or None,
+        ids=ids,
+        limit=args.limit,
+    )
 
     results: list[ResearchTaskResult] = []
     binary_used: str | None = None
@@ -832,20 +972,31 @@ def main(argv: list[str] | None = None) -> int:
     if live_mode:
         binary_used = discover_binary(args.binary)
         rustxng_reachable = probe_rustxng(args.rustxng_url) if args.rustxng_url else False
-        for spec in queries:
-            results.append(
-                run_live_research_task(
-                    spec,
-                    binary=binary_used,
-                    rustxng_url=args.rustxng_url,
-                    rustxng_available=rustxng_reachable,
-                    timeout_override=args.timeout,
-                    min_meaningful_chars=args.min_chars,
-                )
+
+        def _exec_live(spec: ResearchQuerySpec) -> ResearchTaskResult:
+            return run_live_research_task(
+                spec,
+                binary=binary_used or "rscr",
+                rustxng_url=args.rustxng_url,
+                rustxng_available=rustxng_reachable,
+                timeout_override=args.timeout,
+                min_meaningful_chars=args.min_chars,
             )
+
+        if args.concurrency > 1 and len(queries) > 1:
+            with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+                results = list(pool.map(_exec_live, queries))
+        else:
+            results = [_exec_live(spec) for spec in queries]
     else:
-        for spec in queries:
-            results.append(run_mock_research_task(spec, min_meaningful_chars=args.min_chars))
+        def _exec_mock(spec: ResearchQuerySpec) -> ResearchTaskResult:
+            return run_mock_research_task(spec, min_meaningful_chars=args.min_chars)
+
+        if args.concurrency > 1 and len(queries) > 1:
+            with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+                results = list(pool.map(_exec_mock, queries))
+        else:
+            results = [_exec_mock(spec) for spec in queries]
 
     report = summarize_research_arena(
         results,
@@ -853,6 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
         binary=binary_used,
         rustxng_url=args.rustxng_url,
         rustxng_reachable=rustxng_reachable,
+        concurrency=args.concurrency,
     )
     md = render_markdown_scorecard(report)
 
