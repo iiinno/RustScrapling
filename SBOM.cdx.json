@@ -148,8 +148,8 @@
   {
    "type": "library",
    "name": "anstream",
-   "version": "1.0.0",
-   "purl": "pkg:cargo/anstream@1.0.0",
+   "version": "1.0.1",
+   "purl": "pkg:cargo/anstream@1.0.1",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -165,8 +165,8 @@
   {
    "type": "library",
    "name": "anstyle",
-   "version": "1.0.14",
-   "purl": "pkg:cargo/anstyle@1.0.14",
+   "version": "1.0.15",
+   "purl": "pkg:cargo/anstyle@1.0.15",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -182,8 +182,8 @@
   {
    "type": "library",
    "name": "anstyle-parse",
-   "version": "1.0.0",
-   "purl": "pkg:cargo/anstyle-parse@1.0.0",
+   "version": "1.0.1",
+   "purl": "pkg:cargo/anstyle-parse@1.0.1",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -199,8 +199,8 @@
   {
    "type": "library",
    "name": "anstyle-query",
-   "version": "1.1.5",
-   "purl": "pkg:cargo/anstyle-query@1.1.5",
+   "version": "1.1.6",
+   "purl": "pkg:cargo/anstyle-query@1.1.6",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -233,8 +233,8 @@
   {
    "type": "library",
    "name": "arrayvec",
-   "version": "0.7.8",
-   "purl": "pkg:cargo/arrayvec@0.7.8",
+   "version": "0.7.9",
+   "purl": "pkg:cargo/arrayvec@0.7.9",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -306,40 +306,6 @@
    "licenses": [
     {
      "expression": "Apache-2.0 OR MIT"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "aws-lc-rs",
-   "version": "1.19.0",
-   "purl": "pkg:cargo/aws-lc-rs@1.19.0",
-   "licenses": [
-    {
-     "expression": "ISC AND (Apache-2.0 OR ISC)"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "aws-lc-sys",
-   "version": "0.47.0",
-   "purl": "pkg:cargo/aws-lc-sys@0.47.0",
-   "licenses": [
-    {
-     "expression": "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
     }
    ],
    "properties": [
@@ -607,8 +573,8 @@
   {
    "type": "library",
    "name": "bytes",
-   "version": "1.12.1",
-   "purl": "pkg:cargo/bytes@1.12.1",
+   "version": "1.12.2",
+   "purl": "pkg:cargo/bytes@1.12.2",
    "licenses": [
     {
      "expression": "MIT"
@@ -641,8 +607,8 @@
   {
    "type": "library",
    "name": "cc",
-   "version": "1.11.0",
-   "purl": "pkg:cargo/cc@1.11.0",
+   "version": "1.13.0",
+   "purl": "pkg:cargo/cc@1.13.0",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -879,8 +845,8 @@
   {
    "type": "library",
    "name": "clap",
-   "version": "4.6.7",
-   "purl": "pkg:cargo/clap@4.6.7",
+   "version": "4.6.10",
+   "purl": "pkg:cargo/clap@4.6.10",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -896,8 +862,8 @@
   {
    "type": "library",
    "name": "clap_builder",
-   "version": "4.6.7",
-   "purl": "pkg:cargo/clap_builder@4.6.7",
+   "version": "4.6.10",
+   "purl": "pkg:cargo/clap_builder@4.6.10",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -913,8 +879,8 @@
   {
    "type": "library",
    "name": "clap_derive",
-   "version": "4.6.7",
-   "purl": "pkg:cargo/clap_derive@4.6.7",
+   "version": "4.6.9",
+   "purl": "pkg:cargo/clap_derive@4.6.9",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -930,8 +896,8 @@
   {
    "type": "library",
    "name": "clap_lex",
-   "version": "1.1.1",
-   "purl": "pkg:cargo/clap_lex@1.1.1",
+   "version": "1.1.2",
+   "purl": "pkg:cargo/clap_lex@1.1.2",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -964,8 +930,8 @@
   {
    "type": "library",
    "name": "colorchoice",
-   "version": "1.0.5",
-   "purl": "pkg:cargo/colorchoice@1.0.5",
+   "version": "1.0.6",
+   "purl": "pkg:cargo/colorchoice@1.0.6",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -1185,8 +1151,8 @@
   {
    "type": "library",
    "name": "crc32fast",
-   "version": "1.5.4",
-   "purl": "pkg:cargo/crc32fast@1.5.4",
+   "version": "1.5.6",
+   "purl": "pkg:cargo/crc32fast@1.5.6",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -1456,23 +1422,6 @@
   },
   {
    "type": "library",
-   "name": "dunce",
-   "version": "1.0.5",
-   "purl": "pkg:cargo/dunce@1.0.5",
-   "licenses": [
-    {
-     "expression": "CC0-1.0 OR MIT-0 OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
    "name": "dyn-clone",
    "version": "1.0.20",
    "purl": "pkg:cargo/dyn-clone@1.0.20",
@@ -1542,8 +1491,8 @@
   {
    "type": "library",
    "name": "errno",
-   "version": "0.3.14",
-   "purl": "pkg:cargo/errno@0.3.14",
+   "version": "0.3.15",
+   "purl": "pkg:cargo/errno@0.3.15",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -1644,8 +1593,8 @@
   {
    "type": "library",
    "name": "find-msvc-tools",
-   "version": "0.1.15",
-   "purl": "pkg:cargo/find-msvc-tools@0.1.15",
+   "version": "0.1.17",
+   "purl": "pkg:cargo/find-msvc-tools@0.1.17",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -1661,8 +1610,8 @@
   {
    "type": "library",
    "name": "flate2",
-   "version": "1.1.10",
-   "purl": "pkg:cargo/flate2@1.1.10",
+   "version": "1.1.11",
+   "purl": "pkg:cargo/flate2@1.1.11",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -2001,25 +1950,8 @@
   {
    "type": "library",
    "name": "getrandom",
-   "version": "0.3.4",
-   "purl": "pkg:cargo/getrandom@0.3.4",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "getrandom",
-   "version": "0.4.3",
-   "purl": "pkg:cargo/getrandom@0.4.3",
+   "version": "0.4.4",
+   "purl": "pkg:cargo/getrandom@0.4.4",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -2103,8 +2035,8 @@
   {
    "type": "library",
    "name": "hashbrown",
-   "version": "0.17.1",
-   "purl": "pkg:cargo/hashbrown@0.17.1",
+   "version": "0.17.2",
+   "purl": "pkg:cargo/hashbrown@0.17.2",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -2153,40 +2085,6 @@
   },
   {
    "type": "library",
-   "name": "htmd",
-   "version": "0.5.6",
-   "purl": "pkg:cargo/htmd@0.5.6",
-   "licenses": [
-    {
-     "expression": "Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "html5ever",
-   "version": "0.38.0",
-   "purl": "pkg:cargo/html5ever@0.38.0",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
    "name": "html5ever",
    "version": "0.39.0",
    "purl": "pkg:cargo/html5ever@0.39.0",
@@ -2205,8 +2103,8 @@
   {
    "type": "library",
    "name": "http",
-   "version": "1.5.0",
-   "purl": "pkg:cargo/http@1.5.0",
+   "version": "1.6.0",
+   "purl": "pkg:cargo/http@1.6.0",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -2324,8 +2222,8 @@
   {
    "type": "library",
    "name": "hyper",
-   "version": "1.12.0",
-   "purl": "pkg:cargo/hyper@1.12.0",
+   "version": "1.13.0",
+   "purl": "pkg:cargo/hyper@1.13.0",
    "licenses": [
     {
      "expression": "MIT"
@@ -2596,8 +2494,8 @@
   {
    "type": "library",
    "name": "itoa",
-   "version": "1.0.18",
-   "purl": "pkg:cargo/itoa@1.0.18",
+   "version": "1.0.19",
+   "purl": "pkg:cargo/itoa@1.0.19",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -2953,42 +2851,8 @@
   {
    "type": "library",
    "name": "markup5ever",
-   "version": "0.38.0",
-   "purl": "pkg:cargo/markup5ever@0.38.0",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "markup5ever",
    "version": "0.39.0",
    "purl": "pkg:cargo/markup5ever@0.39.0",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "markup5ever_rcdom",
-   "version": "0.38.0+unofficial",
-   "purl": "pkg:cargo/markup5ever_rcdom@0.38.0+unofficial",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -3038,8 +2902,8 @@
   {
    "type": "library",
    "name": "memchr",
-   "version": "2.8.3",
-   "purl": "pkg:cargo/memchr@2.8.3",
+   "version": "2.8.4",
+   "purl": "pkg:cargo/memchr@2.8.4",
    "licenses": [
     {
      "expression": "Unlicense OR MIT"
@@ -3089,8 +2953,8 @@
   {
    "type": "library",
    "name": "mio",
-   "version": "1.2.4",
-   "purl": "pkg:cargo/mio@1.2.4",
+   "version": "1.2.5",
+   "purl": "pkg:cargo/mio@1.2.5",
    "licenses": [
     {
      "expression": "MIT"
@@ -3428,23 +3292,6 @@
   },
   {
    "type": "library",
-   "name": "phf_macros",
-   "version": "0.13.1",
-   "purl": "pkg:cargo/phf_macros@0.13.1",
-   "licenses": [
-    {
-     "expression": "MIT"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
    "name": "phf_shared",
    "version": "0.13.1",
    "purl": "pkg:cargo/phf_shared@0.13.1",
@@ -3615,23 +3462,6 @@
   },
   {
    "type": "library",
-   "name": "ppv-lite86",
-   "version": "0.2.21",
-   "purl": "pkg:cargo/ppv-lite86@0.2.21",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
    "name": "precomputed-hash",
    "version": "0.1.1",
    "purl": "pkg:cargo/precomputed-hash@0.1.1",
@@ -3769,25 +3599,8 @@
   {
    "type": "library",
    "name": "r-efi",
-   "version": "5.3.0",
-   "purl": "pkg:cargo/r-efi@5.3.0",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "r-efi",
-   "version": "6.0.0",
-   "purl": "pkg:cargo/r-efi@6.0.0",
+   "version": "7.2.0",
+   "purl": "pkg:cargo/r-efi@7.2.0",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
@@ -3819,60 +3632,9 @@
   },
   {
    "type": "library",
-   "name": "rand",
-   "version": "0.9.5",
-   "purl": "pkg:cargo/rand@0.9.5",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "rand_chacha",
-   "version": "0.9.0",
-   "purl": "pkg:cargo/rand_chacha@0.9.0",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
    "name": "rand_core",
    "version": "0.10.1",
    "purl": "pkg:cargo/rand_core@0.10.1",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "rand_core",
-   "version": "0.9.5",
-   "purl": "pkg:cargo/rand_core@0.9.5",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -4007,8 +3769,8 @@
   {
    "type": "library",
    "name": "regex",
-   "version": "1.13.1",
-   "purl": "pkg:cargo/regex@1.13.1",
+   "version": "1.13.2",
+   "purl": "pkg:cargo/regex@1.13.2",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -4024,8 +3786,8 @@
   {
    "type": "library",
    "name": "regex-automata",
-   "version": "0.4.18",
-   "purl": "pkg:cargo/regex-automata@0.4.18",
+   "version": "0.4.19",
+   "purl": "pkg:cargo/regex-automata@0.4.19",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -4041,8 +3803,8 @@
   {
    "type": "library",
    "name": "regex-syntax",
-   "version": "0.8.11",
-   "purl": "pkg:cargo/regex-syntax@0.8.11",
+   "version": "0.8.12",
+   "purl": "pkg:cargo/regex-syntax@0.8.12",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -4296,8 +4058,8 @@
   {
    "type": "library",
    "name": "rustscrapling-adaptive",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-adaptive@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-adaptive@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4313,8 +4075,8 @@
   {
    "type": "library",
    "name": "rustscrapling-browser",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-browser@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-browser@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4330,8 +4092,8 @@
   {
    "type": "application",
    "name": "rustscrapling-cli",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-cli@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-cli@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4347,8 +4109,8 @@
   {
    "type": "library",
    "name": "rustscrapling-daemon",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-daemon@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-daemon@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4364,8 +4126,8 @@
   {
    "type": "library",
    "name": "rustscrapling-dom",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-dom@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-dom@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4381,8 +4143,8 @@
   {
    "type": "library",
    "name": "rustscrapling-extract",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-extract@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-extract@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4398,8 +4160,8 @@
   {
    "type": "library",
    "name": "rustscrapling-fetch",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-fetch@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-fetch@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4415,8 +4177,8 @@
   {
    "type": "library",
    "name": "rustscrapling-http",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-http@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-http@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4432,8 +4194,8 @@
   {
    "type": "library",
    "name": "rustscrapling-mcp",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-mcp@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-mcp@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4449,8 +4211,8 @@
   {
    "type": "library",
    "name": "rustscrapling-select",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-select@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-select@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4466,8 +4228,8 @@
   {
    "type": "library",
    "name": "rustscrapling-spider",
-   "version": "0.2.0",
-   "purl": "pkg:cargo/rustscrapling-spider@0.2.0",
+   "version": "0.3.0",
+   "purl": "pkg:cargo/rustscrapling-spider@0.3.0",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4755,8 +4517,8 @@
   {
    "type": "library",
    "name": "sha1",
-   "version": "0.10.7",
-   "purl": "pkg:cargo/sha1@0.10.7",
+   "version": "0.11.0",
+   "purl": "pkg:cargo/sha1@0.11.0",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -4823,8 +4585,8 @@
   {
    "type": "library",
    "name": "signal-hook-registry",
-   "version": "1.4.8",
-   "purl": "pkg:cargo/signal-hook-registry@1.4.8",
+   "version": "1.4.9",
+   "purl": "pkg:cargo/signal-hook-registry@1.4.9",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -4925,8 +4687,8 @@
   {
    "type": "library",
    "name": "smallvec",
-   "version": "1.16.4",
-   "purl": "pkg:cargo/smallvec@1.16.4",
+   "version": "1.16.6",
+   "purl": "pkg:cargo/smallvec@1.16.6",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -5095,8 +4857,8 @@
   {
    "type": "library",
    "name": "syn",
-   "version": "3.0.9",
-   "purl": "pkg:cargo/syn@3.0.9",
+   "version": "3.0.10",
+   "purl": "pkg:cargo/syn@3.0.10",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -5554,8 +5316,8 @@
   {
    "type": "library",
    "name": "tokio-tungstenite",
-   "version": "0.27.0",
-   "purl": "pkg:cargo/tokio-tungstenite@0.27.0",
+   "version": "0.30.0",
+   "purl": "pkg:cargo/tokio-tungstenite@0.30.0",
    "licenses": [
     {
      "expression": "MIT"
@@ -5792,8 +5554,8 @@
   {
    "type": "library",
    "name": "tungstenite",
-   "version": "0.27.0",
-   "purl": "pkg:cargo/tungstenite@0.27.0",
+   "version": "0.30.0",
+   "purl": "pkg:cargo/tungstenite@0.30.0",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -5961,23 +5723,6 @@
   },
   {
    "type": "library",
-   "name": "utf-8",
-   "version": "0.7.6",
-   "purl": "pkg:cargo/utf-8@0.7.6",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
    "name": "utf8_iter",
    "version": "1.1.0",
    "purl": "pkg:cargo/utf8_iter@1.1.0",
@@ -6030,8 +5775,8 @@
   {
    "type": "library",
    "name": "uuid",
-   "version": "1.29.0",
-   "purl": "pkg:cargo/uuid@1.29.0",
+   "version": "1.29.3",
+   "purl": "pkg:cargo/uuid@1.29.3",
    "licenses": [
     {
      "expression": "Apache-2.0 OR MIT"
@@ -6081,8 +5826,8 @@
   {
    "type": "library",
    "name": "walkdir",
-   "version": "2.5.0",
-   "purl": "pkg:cargo/walkdir@2.5.0",
+   "version": "2.5.1",
+   "purl": "pkg:cargo/walkdir@2.5.1",
    "licenses": [
     {
      "expression": "Unlicense/MIT"
@@ -6117,23 +5862,6 @@
    "name": "wasi",
    "version": "0.11.1+wasi-snapshot-preview1",
    "purl": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1",
-   "licenses": [
-    {
-     "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "wasip2",
-   "version": "1.0.4+wasi-0.2.12",
-   "purl": "pkg:cargo/wasip2@1.0.4+wasi-0.2.12",
    "licenses": [
     {
      "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
@@ -6270,40 +5998,6 @@
    "name": "webpki-root-certs",
    "version": "1.0.11",
    "purl": "pkg:cargo/webpki-root-certs@1.0.11",
-   "licenses": [
-    {
-     "expression": "CDLA-Permissive-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "webpki-roots",
-   "version": "0.26.11",
-   "purl": "pkg:cargo/webpki-roots@0.26.11",
-   "licenses": [
-    {
-     "expression": "CDLA-Permissive-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "webpki-roots",
-   "version": "1.0.11",
-   "purl": "pkg:cargo/webpki-roots@1.0.11",
    "licenses": [
     {
      "expression": "CDLA-Permissive-2.0"
@@ -6658,23 +6352,6 @@
   },
   {
    "type": "library",
-   "name": "wit-bindgen",
-   "version": "0.57.1",
-   "purl": "pkg:cargo/wit-bindgen@0.57.1",
-   "licenses": [
-    {
-     "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
    "name": "wreq",
    "version": "0.16.3",
    "purl": "pkg:cargo/wreq@0.16.3",
@@ -6761,23 +6438,6 @@
   {
    "type": "library",
    "name": "xml5ever",
-   "version": "0.38.0",
-   "purl": "pkg:cargo/xml5ever@0.38.0",
-   "licenses": [
-    {
-     "expression": "MIT OR Apache-2.0"
-    }
-   ],
-   "properties": [
-    {
-     "name": "source",
-     "value": "registry+https://github.com/rust-lang/crates.io-index"
-    }
-   ]
-  },
-  {
-   "type": "library",
-   "name": "xml5ever",
    "version": "0.39.0",
    "purl": "pkg:cargo/xml5ever@0.39.0",
    "licenses": [
@@ -6846,8 +6506,8 @@
   {
    "type": "library",
    "name": "zerocopy",
-   "version": "0.8.63",
-   "purl": "pkg:cargo/zerocopy@0.8.63",
+   "version": "0.8.66",
+   "purl": "pkg:cargo/zerocopy@0.8.66",
    "licenses": [
     {
      "expression": "BSD-2-Clause OR Apache-2.0 OR MIT"
@@ -6863,8 +6523,8 @@
   {
    "type": "library",
    "name": "zerocopy-derive",
-   "version": "0.8.63",
-   "purl": "pkg:cargo/zerocopy-derive@0.8.63",
+   "version": "0.8.66",
+   "purl": "pkg:cargo/zerocopy-derive@0.8.66",
    "licenses": [
     {
      "expression": "BSD-2-Clause OR Apache-2.0 OR MIT"
@@ -6999,8 +6659,8 @@
   {
    "type": "library",
    "name": "zlib-rs",
-   "version": "0.6.8",
-   "purl": "pkg:cargo/zlib-rs@0.6.8",
+   "version": "0.6.9",
+   "purl": "pkg:cargo/zlib-rs@0.6.9",
    "licenses": [
     {
      "expression": "Zlib"

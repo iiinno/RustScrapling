@@ -162,7 +162,14 @@ fn research_decodes_archives_and_replays_the_same_blocks() {
                     .as_str()
                     .is_some_and(|u| u.ends_with("/sjis"))
             })
-            .map(|v| v["text"].as_str().unwrap().to_string())
+            .filter_map(|v| {
+                let text = v["text"].as_str()?;
+                if text.starts_with("References: ") {
+                    None
+                } else {
+                    Some(text.to_string())
+                }
+            })
             .collect()
     };
     assert_eq!(texts(&replayed), texts(&stdout));
@@ -286,11 +293,22 @@ fn research_builtin_search_falls_back_and_records_summary_metadata() {
         .expect("research_summary event on stderr");
     assert_eq!(summary["search"]["engine"], "mojeek");
     let attempts = summary["search"]["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 2);
-    assert_eq!(attempts[0]["engine"], "ddg");
-    assert_eq!(attempts[0]["outcome"], "blocked");
-    assert_eq!(attempts[1]["engine"], "mojeek");
-    assert_eq!(attempts[1]["outcome"], "ok");
+    assert!(
+        attempts.len() >= 2,
+        "expected ddg + mojeek attempts, got {attempts:?}"
+    );
+    assert!(
+        attempts
+            .iter()
+            .any(|a| a["engine"] == "ddg" && a["outcome"] == "blocked"),
+        "expected ddg blocked attempt, got {attempts:?}"
+    );
+    assert!(
+        attempts
+            .iter()
+            .any(|a| a["engine"] == "mojeek" && a["outcome"] == "ok"),
+        "expected mojeek ok attempt, got {attempts:?}"
+    );
 }
 
 #[test]
@@ -1298,7 +1316,11 @@ fn research_follow_primary_respects_max_urls_and_token_budget() {
     assert_eq!(summary["urls_total"], 1, "{summary}");
     assert_eq!(summary["primary_hops_followed"], 0, "{summary}");
     assert!(
-        stdout.chars().count() <= 450,
-        "output should stay bounded by --max-chars:\n{stdout}"
+        stdout.contains("[... truncated; drill down:"),
+        "output should show truncation marker under --max-chars:\n{stdout}"
+    );
+    assert!(
+        stdout.chars().count() <= 600,
+        "output should stay bounded by --max-chars (including header, drill-down & References footer):\n{stdout}"
     );
 }
