@@ -7,14 +7,20 @@ use std::time::{Duration, Instant};
 use rustscrapling_extract::WarcWriter;
 use rustscrapling_fetch::{FetchOptions, FetchTier, Fetcher};
 use rustscrapling_http::{HttpClient, HttpOptions};
+use rustscrapling_spider::AdaptiveStoppingTracker;
 use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use super::conflict::{
+    conflicts_to_json, detect_numeric_conflicts, format_conflicts_markdown, ConflictDetectorConfig,
+    ConflictSourceInput,
+};
 use super::fetch::{
     discover_research_fetch_handlers, fetch_one_timed, format_provider_http_error,
     format_provider_status_error, skipped, Fetched, ResearchBackend, Skipped,
 };
+use super::fusion::{select_query_adaptive_mmr_urls, FusionMmrConfig};
 
 use super::search_builtin::{
     build_search_endpoint_url, parse_provider_json, search_builtin_engines_with_policy,
@@ -23,9 +29,8 @@ use super::search_builtin::{
     SearchQuorumPolicy, SwarmPolicy,
 };
 use super::url_select::{
-    canonicalize_url, deduplicate_urls, host_of_url, select_authority_diverse_urls,
-    select_primary_hop_urls, text_token_hashes, token_hash_jaccard, AuthorityRankConfig,
-    AuthorityUrlInput,
+    canonicalize_url, deduplicate_urls, host_of_url, select_primary_hop_urls, text_token_hashes,
+    token_hash_jaccard, AuthorityUrlInput,
 };
 use super::{
     apply_research_preset, daemon_compatible, research_http_tier_budget, ResearchArgs,
@@ -742,12 +747,12 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     }
                 })
                 .collect();
-            let cfg = AuthorityRankConfig {
+            let cfg = FusionMmrConfig {
                 limit: args.max_urls,
                 max_per_host: MAX_PER_HOST,
-                ..AuthorityRankConfig::default()
+                ..FusionMmrConfig::default()
             };
-            select_authority_diverse_urls(inputs, &cfg)
+            select_query_adaptive_mmr_urls(&args.query, inputs, &cfg)
                 .into_iter()
                 .map(|sel| (sel.url, None))
                 .collect()
@@ -992,8 +997,21 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         // Preserve the search ranking despite concurrent completion.
         fetched.sort_by_key(|f| f.order);
 
+        let mut adaptive_stopper = AdaptiveStoppingTracker::from_query(&args.query);
+        for item in &fetched {
+            let cap: usize = item.doc.blocks.iter().map(|b| b.text.len() + 1).sum();
+            let mut body = String::with_capacity(cap);
+            for b in &item.doc.blocks {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&b.text);
+            }
+            let _ = adaptive_stopper.observe_document(&body);
+        }
+
         let mut primary_hops_followed = 0usize;
-        if args.follow_primary {
+        if args.follow_primary && !adaptive_stopper.should_stop() {
             for item in &fetched {
                 fetched_url_set.insert(canonicalize_url(&item.doc.source_url));
             }
@@ -1082,6 +1100,15 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                                 item.timings.fetch_ms,
                                 false,
                             );
+                            let cap: usize = item.doc.blocks.iter().map(|b| b.text.len() + 1).sum();
+                            let mut body = String::with_capacity(cap);
+                            for b in &item.doc.blocks {
+                                if !body.is_empty() {
+                                    body.push('\n');
+                                }
+                                body.push_str(&b.text);
+                            }
+                            let _ = adaptive_stopper.observe_document(&body);
                             fetched.push(item);
                         }
                         Ok(Err(skip)) => {
@@ -1098,9 +1125,10 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             }
 
             // Backfill unused reserve slots with remaining search hits when fewer
-            // 1-hop primary candidates were available than reserved.
+            // 1-hop primary candidates were available than reserved, unless
+            // adaptive stopping already detected evidence saturation.
             let leftover = args.max_urls.saturating_sub(total_urls);
-            if leftover > 0 && !reserve_search_urls.is_empty() {
+            if leftover > 0 && !reserve_search_urls.is_empty() && !adaptive_stopper.should_stop() {
                 let mut backfill_set = JoinSet::new();
                 let base_order = total_urls;
                 let mut queued = 0usize;
@@ -1244,6 +1272,8 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         let mut seen_digests = HashSet::with_capacity(fetched.len());
         let mut seen_text_fingerprints = HashSet::with_capacity(fetched.len());
         let mut seen_body_tokens: Vec<Vec<u64>> = Vec::with_capacity(fetched.len());
+        let mut conflict_sources: Vec<(String, Option<String>, String)> =
+            Vec::with_capacity(fetched.len());
         let mut emitted = 0usize;
         let mut total_emitted_chars = 0usize;
         let mut stdout = std::io::stdout().lock();
@@ -1299,6 +1329,13 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         payload = crate::research_filters::annotate_jsonl_lang(&payload, lang)?;
                     }
                     emitted += 1;
+                    if !text_fingerprint.is_empty() {
+                        conflict_sources.push((
+                            item.doc.source_url.clone(),
+                            item.doc.title.clone(),
+                            text_fingerprint,
+                        ));
+                    }
                     if let Err(err) = write!(stdout, "{payload}") {
                         if err.kind() == std::io::ErrorKind::BrokenPipe {
                             break;
@@ -1323,12 +1360,41 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     }
                     emitted += 1;
                     total_emitted_chars += rendered.chars().count();
+                    if !text_fingerprint.is_empty() {
+                        conflict_sources.push((
+                            item.doc.source_url.clone(),
+                            item.doc.title.clone(),
+                            text_fingerprint,
+                        ));
+                    }
                     if let Err(err) = writeln!(stdout, "{rendered}") {
                         if err.kind() == std::io::ErrorKind::BrokenPipe {
                             break;
                         }
                         return Err(format!("writing stdout: {err}"));
                     }
+                }
+            }
+        }
+        let conflict_inputs: Vec<ConflictSourceInput<'_>> = conflict_sources
+            .iter()
+            .map(|(url, title, text)| ConflictSourceInput {
+                url: url.as_str(),
+                title: title.as_deref(),
+                text: text.as_str(),
+            })
+            .collect();
+        let detected_conflicts =
+            detect_numeric_conflicts(&conflict_inputs, &ConflictDetectorConfig::default());
+        if args.format == ResearchFormat::Md && emitted > 0 {
+            if let Some(conflict_md) = format_conflicts_markdown(&detected_conflicts) {
+                let within_cap = args
+                    .max_chars
+                    .map(|cap| total_emitted_chars + 160 < cap)
+                    .unwrap_or(true);
+                if within_cap {
+                    let _ = write!(stdout, "\n{conflict_md}");
+                    total_emitted_chars += conflict_md.chars().count();
                 }
             }
         }
@@ -1374,6 +1440,16 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             primary_hops_followed,
             &stages_ms,
         );
+        summary["adaptive_stopping"] = json!({
+            "docs_observed": adaptive_stopper.docs_observed(),
+            "coverage": (adaptive_stopper.coverage() * 1000.0).round() / 1000.0,
+            "saturation": (adaptive_stopper.saturation() * 1000.0).round() / 1000.0,
+            "stopped_early": adaptive_stopper.should_stop(),
+            "gap_items": adaptive_stopper.gap_items(),
+        });
+        if !detected_conflicts.is_empty() {
+            summary["conflicts"] = conflicts_to_json(&detected_conflicts);
+        }
         if args.expand {
             summary["expanded_queries"] = json!(expanded_queries
                 .iter()

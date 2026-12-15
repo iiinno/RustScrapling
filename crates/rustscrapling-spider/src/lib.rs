@@ -31,9 +31,9 @@ pub use logging::{
     SpiderLogger, DEFAULT_DATE_FORMAT, DEFAULT_LOGGING_FORMAT,
 };
 pub use scheduler::{
-    CrawlStrategy, FingerprintOptions, InformationGainConfig, InformationGainScore,
-    InformationGainScorer, QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig,
-    SchedulerSnapshot,
+    AdaptiveStoppingConfig, AdaptiveStoppingDecision, AdaptiveStoppingTracker, CrawlStrategy,
+    FingerprintOptions, InformationGainConfig, InformationGainScore, InformationGainScorer,
+    QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig, SchedulerSnapshot,
 };
 pub use sessions::{
     configured_sessions, AddOptions, SessionConfigError, SessionError, SessionKind, SessionManager,
@@ -272,6 +272,10 @@ pub struct CrawlSpec {
     /// Omitted/None is not serialized, preserving legacy checkpoint hashes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub information_gain: Option<InformationGainConfig>,
+    /// Optional information-theoretic adaptive stopping configuration.
+    /// Omitted/None is not serialized, preserving legacy checkpoint hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_stopping: Option<AdaptiveStoppingConfig>,
     /// How often a blocked response may be retried (upstream
     /// `max_blocked_retries`, whose default is 3). 0 keeps the previous
     /// behaviour of never retrying, so existing specifications are unchanged.
@@ -324,6 +328,7 @@ impl Default for CrawlSpec {
             fp_keep_fragments: false,
             crawl_strategy: CrawlStrategy::Bfs,
             information_gain: None,
+            adaptive_stopping: None,
             max_blocked_retries: 0,
             checkpoint_interval_secs: default_checkpoint_interval_secs(),
             logging_level: SpiderLogLevel::default(),
@@ -2698,6 +2703,9 @@ where
     if let Some(ig) = &spec.information_gain {
         scheduler.set_information_gain(Some(ig.clone()));
     }
+    if let Some(stopping) = &spec.adaptive_stopping {
+        scheduler.set_adaptive_stopping(Some(stopping.clone()));
+    }
     // Completed requests only. A request joins this set when it finishes, so a
     // checkpoint that still holds an in-flight request makes the next run
     // fetch it again instead of losing it (D-019).
@@ -2827,6 +2835,7 @@ where
             && !scheduler.is_empty()
             && scheduled_count(&visited, &inflight) < spec.max_pages
             && !control.pause_requested()
+            && !scheduler.should_stop_early()
         {
             let Some(scheduled) = scheduler.dequeue() else {
                 break;
@@ -3077,6 +3086,9 @@ where
                         .and_then(|url| url.host_str().map(str::to_string));
                     if (200..300).contains(&response.status) {
                         stats.update(|summary| summary.successful += 1);
+                        if !blocked {
+                            let _ = scheduler.record_fetched_document(&response.body);
+                        }
                     } else {
                         stats.update(|summary| summary.failed += 1);
                     }

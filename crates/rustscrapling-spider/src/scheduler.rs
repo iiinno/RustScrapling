@@ -7,6 +7,7 @@
 //! stay tracked until [`Scheduler::complete`], so a checkpoint never loses an
 //! in-flight request.
 
+use super::cache::{compute_simhash, hamming_distance};
 use super::SpiderRequest;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -759,6 +760,393 @@ impl InformationGainScorer {
     }
 }
 
+fn default_coverage_threshold() -> f64 {
+    0.80
+}
+
+fn default_min_marginal_novelty() -> f64 {
+    0.15
+}
+
+fn default_consecutive_saturated_steps() -> usize {
+    2
+}
+
+fn default_min_docs_before_stop() -> usize {
+    2
+}
+
+/// Configuration for information-theoretic adaptive stopping during research
+/// crawling and primary-hop expansion.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AdaptiveStoppingConfig {
+    /// Query terms tracked for coverage and unresolved `gap_items`.
+    pub query_terms: Vec<String>,
+    /// Critical query terms that MUST be covered before adaptive stopping may
+    /// trigger, even if overall `coverage >= coverage_threshold`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub critical_terms: Vec<String>,
+    /// Minimum fraction of tracked query terms that must be covered (`0.0..=1.0`).
+    #[serde(default = "default_coverage_threshold")]
+    pub coverage_threshold: f64,
+    /// Minimum normalized 64-bit SimHash Hamming distance (`min_hamming / 64.0`)
+    /// required to consider a newly fetched document novel.
+    #[serde(default = "default_min_marginal_novelty")]
+    pub min_marginal_novelty: f64,
+    /// Number of consecutive low-novelty steps required once coverage is met.
+    #[serde(default = "default_consecutive_saturated_steps")]
+    pub consecutive_saturated_steps: usize,
+    /// Minimum documents observed before early stopping can trigger.
+    #[serde(default = "default_min_docs_before_stop")]
+    pub min_docs: usize,
+}
+
+impl Default for AdaptiveStoppingConfig {
+    fn default() -> Self {
+        Self {
+            query_terms: Vec::new(),
+            critical_terms: Vec::new(),
+            coverage_threshold: default_coverage_threshold(),
+            min_marginal_novelty: default_min_marginal_novelty(),
+            consecutive_saturated_steps: default_consecutive_saturated_steps(),
+            min_docs: default_min_docs_before_stop(),
+        }
+    }
+}
+
+#[inline]
+fn is_stopping_stopword(term_lower: &str) -> bool {
+    matches!(
+        term_lower,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "of"
+            | "to"
+            | "in"
+            | "on"
+            | "for"
+            | "with"
+            | "by"
+            | "at"
+            | "from"
+            | "as"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "what"
+            | "how"
+            | "why"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "vs"
+            | "versus"
+            | "about"
+            | "into"
+            | "over"
+            | "after"
+            | "の"
+            | "に"
+            | "は"
+            | "を"
+            | "が"
+            | "と"
+            | "で"
+            | "て"
+            | "た"
+            | "も"
+            | "や"
+            | "から"
+            | "まで"
+            | "について"
+            | "とは"
+    )
+}
+
+impl AdaptiveStoppingConfig {
+    /// Build a default adaptive stopping configuration from a free-text query.
+    pub fn from_query(query: &str) -> Self {
+        let mut raw_terms = Vec::new();
+        for part in query.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            let trimmed = part.trim_matches(|c| c == '_' || c == '-');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.is_ascii() && trimmed.len() < 2 {
+                continue;
+            }
+            raw_terms.push(trimmed.to_owned());
+        }
+        let filtered: Vec<String> = raw_terms
+            .iter()
+            .filter(|t| !is_stopping_stopword(&t.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        let query_terms = if filtered.is_empty() {
+            raw_terms
+        } else {
+            filtered
+        };
+        Self {
+            query_terms,
+            ..Self::default()
+        }
+    }
+}
+
+/// Decision and telemetry returned after observing a fetched document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdaptiveStoppingDecision {
+    pub docs_observed: usize,
+    pub coverage: f64,
+    pub saturation: f64,
+    pub marginal_novelty: f64,
+    pub min_hamming_distance: u32,
+    pub newly_covered_terms: usize,
+    pub consecutive_saturated: usize,
+    pub should_stop: bool,
+    pub gap_items: Vec<String>,
+    pub critical_gap_items: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedQueryTerm {
+    display: String,
+    hashes: Vec<u64>,
+    covered: bool,
+    critical: bool,
+}
+
+/// Information-theoretic adaptive stopping tracker.
+///
+/// Tracks query-term `Coverage`, 64-bit SimHash `Saturation` (via minimum
+/// Hamming distance against the existing evidence pool), and unresolved
+/// `gap_items`. Recommends stopping once `coverage >= threshold` and
+/// `marginal_novelty < min_marginal_novelty` for `consecutive_saturated_steps`
+/// consecutive steps, while never stopping prematurely while critical
+/// `gap_items` remain uncovered.
+#[derive(Clone, Debug)]
+pub struct AdaptiveStoppingTracker {
+    config: AdaptiveStoppingConfig,
+    terms: Vec<TrackedQueryTerm>,
+    simhashes: Vec<u64>,
+    docs_observed: usize,
+    consecutive_saturated: usize,
+    last_marginal_novelty: f64,
+    stopped: bool,
+}
+
+impl AdaptiveStoppingTracker {
+    pub fn new(config: AdaptiveStoppingConfig) -> Self {
+        let mut critical_set: HashSet<String> = HashSet::new();
+        for term in &config.critical_terms {
+            let trimmed = term.trim();
+            if !trimmed.is_empty() {
+                critical_set.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+
+        let mut seen_display: HashSet<String> = HashSet::new();
+        let mut terms: Vec<TrackedQueryTerm> = Vec::new();
+
+        let mut push_term = |raw: &str, force_critical: bool| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            let is_crit = force_critical || critical_set.contains(&key);
+            if let Some(existing) = terms
+                .iter_mut()
+                .find(|t| t.display.eq_ignore_ascii_case(trimmed))
+            {
+                existing.critical |= is_crit;
+                return;
+            }
+            if !seen_display.insert(key) {
+                return;
+            }
+            let mut hashes = Vec::new();
+            for_each_token_hash(trimmed, |h, _| {
+                if !hashes.contains(&h) {
+                    hashes.push(h);
+                }
+            });
+            if !hashes.is_empty() {
+                terms.push(TrackedQueryTerm {
+                    display: trimmed.to_owned(),
+                    hashes,
+                    covered: false,
+                    critical: is_crit,
+                });
+            }
+        };
+
+        for t in &config.query_terms {
+            push_term(t, false);
+        }
+        for t in &config.critical_terms {
+            push_term(t, true);
+        }
+
+        Self {
+            config,
+            terms,
+            simhashes: Vec::with_capacity(16),
+            docs_observed: 0,
+            consecutive_saturated: 0,
+            last_marginal_novelty: 1.0,
+            stopped: false,
+        }
+    }
+
+    pub fn from_query(query: &str) -> Self {
+        Self::new(AdaptiveStoppingConfig::from_query(query))
+    }
+
+    pub fn config(&self) -> &AdaptiveStoppingConfig {
+        &self.config
+    }
+
+    pub fn docs_observed(&self) -> usize {
+        self.docs_observed
+    }
+
+    pub fn consecutive_saturated(&self) -> usize {
+        self.consecutive_saturated
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.stopped
+    }
+
+    pub fn coverage(&self) -> f64 {
+        if self.terms.is_empty() {
+            return 1.0;
+        }
+        let covered = self.terms.iter().filter(|t| t.covered).count();
+        covered as f64 / self.terms.len() as f64
+    }
+
+    pub fn saturation(&self) -> f64 {
+        (1.0 - self.last_marginal_novelty).clamp(0.0, 1.0)
+    }
+
+    pub fn gap_items(&self) -> Vec<String> {
+        self.terms
+            .iter()
+            .filter(|t| !t.covered)
+            .map(|t| t.display.clone())
+            .collect()
+    }
+
+    pub fn critical_gap_items(&self) -> Vec<String> {
+        self.terms
+            .iter()
+            .filter(|t| t.critical && !t.covered)
+            .map(|t| t.display.clone())
+            .collect()
+    }
+
+    /// Observe a newly fetched document (HTML or plain text), updating query
+    /// term coverage, 64-bit SimHash saturation, and unresolved `gap_items`.
+    pub fn observe_document(&mut self, text: &str) -> AdaptiveStoppingDecision {
+        self.docs_observed += 1;
+
+        let fp = compute_simhash(text);
+        let (min_hamming, marginal_novelty) = if self.simhashes.is_empty() {
+            (64u32, if fp == 0 { 0.0 } else { 1.0 })
+        } else if fp == 0 {
+            (0u32, 0.0)
+        } else {
+            let min_d = self
+                .simhashes
+                .iter()
+                .map(|&prev| hamming_distance(fp, prev))
+                .min()
+                .unwrap_or(64);
+            (min_d, (min_d as f64) / 64.0)
+        };
+        if fp != 0 {
+            self.simhashes.push(fp);
+        }
+        self.last_marginal_novelty = marginal_novelty;
+
+        let mut newly_covered = 0usize;
+        if self.terms.iter().any(|t| !t.covered) {
+            let mut matched_bits: Vec<u64> = vec![0u64; self.terms.len()];
+            for_each_token_hash(text, |h, _| {
+                for (t_idx, term) in self.terms.iter().enumerate() {
+                    if term.covered {
+                        continue;
+                    }
+                    for (h_idx, &qh) in term.hashes.iter().enumerate() {
+                        if qh == h && h_idx < 64 {
+                            matched_bits[t_idx] |= 1u64 << h_idx;
+                        }
+                    }
+                }
+            });
+            for (t_idx, term) in self.terms.iter_mut().enumerate() {
+                if term.covered {
+                    continue;
+                }
+                let total_h = term.hashes.len().min(64);
+                let hits = matched_bits[t_idx].count_ones() as usize;
+                // Single-token ASCII terms require exact hit; multi-bigram CJK
+                // or compound terms require at least half of their constituent hashes.
+                let required = if total_h <= 2 {
+                    total_h
+                } else {
+                    total_h.div_ceil(2)
+                };
+                if hits >= required {
+                    term.covered = true;
+                    newly_covered += 1;
+                }
+            }
+        }
+
+        let coverage = self.coverage();
+        let has_critical_gaps = self.terms.iter().any(|t| t.critical && !t.covered);
+        let required_steps = self.config.consecutive_saturated_steps.max(1);
+        let step_saturated = self.docs_observed >= self.config.min_docs
+            && coverage >= self.config.coverage_threshold
+            && !has_critical_gaps
+            && newly_covered == 0
+            && marginal_novelty < self.config.min_marginal_novelty;
+
+        if step_saturated {
+            self.consecutive_saturated += 1;
+        } else {
+            self.consecutive_saturated = 0;
+        }
+
+        if self.consecutive_saturated >= required_steps {
+            self.stopped = true;
+        }
+
+        AdaptiveStoppingDecision {
+            docs_observed: self.docs_observed,
+            coverage,
+            saturation: self.saturation(),
+            marginal_novelty,
+            min_hamming_distance: min_hamming,
+            newly_covered_terms: newly_covered,
+            consecutive_saturated: self.consecutive_saturated,
+            should_stop: self.stopped,
+            gap_items: self.gap_items(),
+            critical_gap_items: self.critical_gap_items(),
+        }
+    }
+}
+
 /// A request waiting to be dispatched, with the crawl depth Rust tracks in
 /// addition to the upstream request identity.
 #[derive(Clone, Debug)]
@@ -833,6 +1221,8 @@ pub struct Scheduler {
     config: SchedulerConfig,
     /// Optional pre-fetch information-gain scorer for research frontier ordering.
     information_gain: Option<InformationGainScorer>,
+    /// Optional information-theoretic adaptive stopping tracker.
+    adaptive_stopping: Option<AdaptiveStoppingTracker>,
     /// Compact 32-byte Blake3 fingerprints (zero heap allocation per URL).
     seen: HashSet<[u8; 32], BuildHasherDefault<Blake3PrefixHasher>>,
     /// Fallback set for any non-64-hex legacy fingerprints loaded via `restore`.
@@ -875,6 +1265,32 @@ impl Scheduler {
     /// Inspect the active information-gain scorer, if configured.
     pub fn information_gain(&self) -> Option<&InformationGainScorer> {
         self.information_gain.as_ref()
+    }
+
+    /// Enable, replace, or disable information-theoretic adaptive stopping.
+    pub fn set_adaptive_stopping(&mut self, cfg: Option<AdaptiveStoppingConfig>) {
+        self.adaptive_stopping = cfg.map(AdaptiveStoppingTracker::new);
+    }
+
+    /// Inspect the active adaptive stopping tracker, if configured.
+    pub fn adaptive_stopping(&self) -> Option<&AdaptiveStoppingTracker> {
+        self.adaptive_stopping.as_ref()
+    }
+
+    /// Feed a newly fetched document body into the adaptive stopping tracker
+    /// (when configured) and return the updated stopping decision.
+    pub fn record_fetched_document(&mut self, text: &str) -> Option<AdaptiveStoppingDecision> {
+        self.adaptive_stopping
+            .as_mut()
+            .map(|tracker| tracker.observe_document(text))
+    }
+
+    /// Returns `true` when adaptive stopping is enabled and has determined that
+    /// the evidence pool is saturated with all critical `gap_items` covered.
+    pub fn should_stop_early(&self) -> bool {
+        self.adaptive_stopping
+            .as_ref()
+            .is_some_and(AdaptiveStoppingTracker::should_stop)
     }
 
     pub fn config(&self) -> SchedulerConfig {
