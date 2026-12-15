@@ -30,7 +30,7 @@ pub(crate) fn platform_roots() -> CertStoreBuilder {
 
 /// The store a client without a CA bundle needs, when BoringSSL's own default
 /// would trust nothing; `None` where the default works.
-pub(crate) fn default_store() -> Result<Option<CertStore>, HttpError> {
+pub fn default_store() -> Result<Option<CertStore>, HttpError> {
     if !cfg!(windows) {
         return Ok(None);
     }

@@ -85,6 +85,7 @@ pub use retry_after::{
     parse_retry_after_from_headers, parse_retry_after_from_pairs, parse_retry_after_value,
     RetryAfterValue, RetryBackoffPolicy,
 };
+pub use trust::default_store as default_tls_cert_store;
 pub use web_bot_auth::{
     encode_base64_standard, format_signature_agent, validate_signature_agent,
     validate_signature_agent_url, SignedWebBotAuthHeaders, WebBotAuthError, WebBotAuthParams,

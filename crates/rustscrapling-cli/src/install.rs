@@ -217,18 +217,26 @@ async fn fetch_to_file(
     timeout: Duration,
     max_body: usize,
 ) -> Result<(String, u64), Failure> {
-    let client = wreq::Client::builder()
+    let mut builder = wreq::Client::builder()
         .redirect(wreq::redirect::Policy::limited(10))
         .timeout(timeout)
-        .read_timeout(timeout)
-        .build()
-        .map_err(|e| {
-            fail(
-                "transport",
-                e.to_string(),
-                "Check network access and proxy settings",
-            )
-        })?;
+        .read_timeout(timeout);
+    if let Some(store) = rustscrapling_http::default_tls_cert_store().map_err(|e| {
+        fail(
+            e.kind.as_str(),
+            e.message,
+            "Check system trusted root certificates",
+        )
+    })? {
+        builder = builder.tls_cert_store(store);
+    }
+    let client = builder.build().map_err(|e| {
+        fail(
+            "transport",
+            e.to_string(),
+            "Check network access and proxy settings",
+        )
+    })?;
 
     let mut attempt = 0u32;
     let response = loop {
