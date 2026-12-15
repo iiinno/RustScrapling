@@ -12,6 +12,11 @@ pub(crate) fn is_tracking_param(key: &str) -> bool {
     (b.len() >= 4 && b[..4].eq_ignore_ascii_case(b"utm_"))
         || key.eq_ignore_ascii_case("fbclid")
         || key.eq_ignore_ascii_case("gclid")
+        || key.eq_ignore_ascii_case("gbraid")
+        || key.eq_ignore_ascii_case("wbraid")
+        || key.eq_ignore_ascii_case("msclkid")
+        || key.eq_ignore_ascii_case("mc_cid")
+        || key.eq_ignore_ascii_case("mc_eid")
 }
 
 /// Fast zero-allocation host extractor for clean ASCII HTTP(S) URLs.
@@ -577,6 +582,16 @@ pub struct RankedUrlSelection {
     pub signals: Vec<&'static str>,
 }
 
+#[inline]
+fn host_matches_any(bare: &str, domains: &[&str]) -> bool {
+    domains.iter().any(|&d| {
+        bare == d
+            || (bare.len() > d.len()
+                && bare.ends_with(d)
+                && bare.as_bytes()[bare.len() - d.len() - 1] == b'.')
+    })
+}
+
 fn is_seo_farm_host(bare: &str) -> bool {
     const FARMS: &[&str] = &[
         "pinterest.com",
@@ -595,12 +610,204 @@ fn is_seo_farm_host(bare: &str) -> bool {
         "simplilearn.com",
         "upgrad.com",
     ];
-    FARMS.iter().any(|&d| {
-        bare == d
-            || (bare.len() > d.len()
-                && bare.ends_with(d)
-                && bare.as_bytes()[bare.len() - d.len() - 1] == b'.')
-    })
+    host_matches_any(bare, FARMS)
+}
+
+/// Returns `true` for low-signal scraper mirrors, Q&A clones, and thin syndication
+/// aggregators that duplicate canonical primary sources.
+pub(crate) fn is_mirror_or_aggregator_host(bare: &str) -> bool {
+    const MIRRORS: &[&str] = &[
+        // Academic & repository scraper mirrors
+        "arxiv-vanity.com",
+        "ar5iv.labs.arxiv.org",
+        "alphaxiv.org",
+        "gitmemory.com",
+        "githubmemory.com",
+        "awesomeopensource.com",
+        "libhunt.com",
+        "openbase.com",
+        // Q&A / documentation scraper clones
+        "stackoom.com",
+        "code-examples.net",
+        "codenong.com",
+        "programmerall.com",
+        "programmersought.com",
+        "developpaper.com",
+        "copyprogramming.com",
+        "itranslater.com",
+        "fixexception.com",
+        "titanwolf.org",
+        "w3cub.com",
+        "docs4dev.com",
+        // Thin bookmark/news aggregators & proxy mirrors
+        "b.hatena.ne.jp",
+        "news.google.com",
+        "flipboard.com",
+        "smartnews.com",
+        "msn.com",
+        "cdn.ampproject.org",
+        "translate.goog",
+        "webcache.googleusercontent.com",
+    ];
+    host_matches_any(bare, MIRRORS)
+}
+
+/// Additional authority bonus for canonical primary-source domains (academic
+/// publishers/preprint archives, official documentation/specs, and code repos).
+fn canonical_authority_boost(bare: &str) -> (f64, Option<&'static str>) {
+    const CANONICAL_ACADEMIC: &[&str] = &[
+        "arxiv.org",
+        "doi.org",
+        "dx.doi.org",
+        "openreview.net",
+        "aclanthology.org",
+        "pubmed.ncbi.nlm.nih.gov",
+        "europepmc.org",
+        "dl.acm.org",
+        "ieeexplore.ieee.org",
+        "nature.com",
+        "science.org",
+        "semanticscholar.org",
+        "openalex.org",
+    ];
+    const CANONICAL_DOCS: &[&str] = &[
+        "datatracker.ietf.org",
+        "rfc-editor.org",
+        "w3.org",
+        "docs.rs",
+        "doc.rust-lang.org",
+        "doc.rust-jp.rs",
+        "developer.mozilla.org",
+        "learn.microsoft.com",
+        "man7.org",
+        "kernel.org",
+        "docs.python.org",
+        "go.dev",
+        "pkg.go.dev",
+        "tokio.rs",
+        "react.dev",
+        "nextjs.org",
+        "nuxt.com",
+        "kubernetes.io",
+    ];
+    const CANONICAL_REPOS: &[&str] = &[
+        "github.com",
+        "gitlab.com",
+        "codeberg.org",
+        "git.kernel.org",
+        "crates.io",
+    ];
+
+    if is_mirror_or_aggregator_host(bare) {
+        return (0.0, None);
+    }
+    if host_matches_any(bare, CANONICAL_ACADEMIC) {
+        return (10.0, Some("canonical_academic"));
+    }
+    if bare.starts_with("docs.")
+        || bare.starts_with("doc.")
+        || host_matches_any(bare, CANONICAL_DOCS)
+    {
+        return (8.0, Some("canonical_docs"));
+    }
+    if host_matches_any(bare, CANONICAL_REPOS) {
+        return (6.0, Some("canonical_repo"));
+    }
+    (0.0, None)
+}
+
+/// Extract a canonical work identity (`arxiv:<id>`, `rfc:<num>`, `doi:<id>`) from
+/// a URL so mirrors and format variants (e.g., `arxiv.org/abs/2401.12345v2`,
+/// `arxiv.org/pdf/2401.12345.pdf`, `ar5iv.labs.arxiv.org/html/2401.12345`,
+/// `arxiv-vanity.com/papers/2401.12345`) collapse to the highest-authority canonical URL.
+pub(crate) fn extract_canonical_work_key(url: &str, bare_host: &str) -> Option<String> {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let after_scheme = without_query
+        .strip_prefix("https://")
+        .or_else(|| without_query.strip_prefix("http://"))
+        .unwrap_or(without_query);
+    let path_start = after_scheme.find('/')?;
+    let path = &after_scheme[path_start..];
+
+    // 1. arXiv canonical ID (e.g. 2401.12345) across arxiv.org and mirrors
+    let is_arxiv_like = bare_host == "arxiv.org"
+        || bare_host.ends_with(".arxiv.org")
+        || bare_host == "arxiv-vanity.com"
+        || bare_host == "alphaxiv.org"
+        || bare_host == "huggingface.co";
+    if is_arxiv_like {
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let cleaned = seg
+                .strip_suffix(".pdf")
+                .or_else(|| seg.strip_suffix(".html"))
+                .unwrap_or(seg);
+            // Strip optional version suffix `v<digits>`
+            let base = match cleaned.rfind('v') {
+                Some(idx)
+                    if idx >= 9
+                        && cleaned[idx + 1..].bytes().all(|b| b.is_ascii_digit())
+                        && !cleaned[idx + 1..].is_empty() =>
+                {
+                    &cleaned[..idx]
+                }
+                _ => cleaned,
+            };
+            if let Some(dot) = base.find('.') {
+                let left = &base[..dot];
+                let right = &base[dot + 1..];
+                if left.len() == 4
+                    && (4..=5).contains(&right.len())
+                    && left.bytes().all(|b| b.is_ascii_digit())
+                    && right.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Some(format!("arxiv:{base}"));
+                }
+            }
+        }
+    }
+
+    // 2. IETF RFC canonical ID (`rfc:<digits>`)
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        let cleaned = seg
+            .strip_suffix(".txt")
+            .or_else(|| seg.strip_suffix(".html"))
+            .or_else(|| seg.strip_suffix(".pdf"))
+            .unwrap_or(seg);
+        if cleaned.len() >= 6 && cleaned.as_bytes()[..3].eq_ignore_ascii_case(b"rfc") {
+            let digits = &cleaned[3..];
+            if (3..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(format!("rfc:{digits}"));
+            }
+        }
+    }
+
+    // 3. DOI canonical ID (`doi:10.<registrant>/<suffix>`)
+    if bare_host == "doi.org"
+        || bare_host == "dx.doi.org"
+        || path.contains("/doi/")
+        || bare_host == "api.crossref.org"
+    {
+        if let Some(idx) = path.find("10.") {
+            let rest = path[idx..].trim_end_matches('/');
+            if let Some(slash) = rest.find('/') {
+                let registrant = &rest[3..slash];
+                let suffix = &rest[slash + 1..];
+                if (4..=9).contains(&registrant.len())
+                    && registrant.bytes().all(|b| b.is_ascii_digit())
+                    && !suffix.is_empty()
+                {
+                    let mut normalized = String::with_capacity(4 + rest.len());
+                    normalized.push_str("doi:");
+                    for b in rest.bytes() {
+                        normalized.push(b.to_ascii_lowercase() as char);
+                    }
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[inline]
@@ -722,8 +929,48 @@ fn title_or_slug_token_hashes(url: &str, title: &str) -> Vec<u64> {
     hashes
 }
 
+/// Compute sorted deduplicated FNV-1a token hashes from body text (capped at
+/// `max_tokens` sampled tokens) for fast post-fetch mirror near-duplicate detection.
+pub(crate) fn text_token_hashes(text: &str, max_tokens: usize) -> Vec<u64> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    if max_tokens == 0 {
+        return Vec::new();
+    }
+    let mut hashes: Vec<u64> = Vec::with_capacity(max_tokens.min(256));
+    let mut h = FNV_OFFSET;
+    let mut token_bytes = 0usize;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            if ch.is_ascii() {
+                h = fnv1a_push_byte(h, (ch as u8).to_ascii_lowercase());
+                token_bytes += 1;
+            } else {
+                for lower in ch.to_lowercase() {
+                    h = fnv1a_push_char(h, lower);
+                    token_bytes += lower.len_utf8();
+                }
+            }
+        } else if token_bytes > 0 {
+            if token_bytes >= 3 {
+                hashes.push(h);
+                if hashes.len() >= max_tokens {
+                    break;
+                }
+            }
+            h = FNV_OFFSET;
+            token_bytes = 0;
+        }
+    }
+    if token_bytes >= 3 && hashes.len() < max_tokens {
+        hashes.push(h);
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
 #[inline]
-fn token_hash_jaccard(a: &[u64], b: &[u64]) -> f64 {
+pub(crate) fn token_hash_jaccard(a: &[u64], b: &[u64]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
@@ -776,6 +1023,8 @@ pub fn select_authority_diverse_urls(
         host: String,
         host_id: usize,
         tier: PrimarySourceTier,
+        is_mirror: bool,
+        work_key: Option<String>,
         base_score: f64,
         original_rank: usize,
         signals: Vec<&'static str>,
@@ -800,6 +1049,7 @@ pub fn select_authority_diverse_urls(
             .map(str::to_owned)
             .unwrap_or_else(|| host_of_url(trimmed));
         let bare = host.strip_prefix("www.").unwrap_or(&host);
+        let is_mirror = is_mirror_or_aggregator_host(bare);
 
         let host_id = if let Some(&id) = host_ids.get(&host) {
             id
@@ -821,7 +1071,7 @@ pub fn select_authority_diverse_urls(
             PrimarySourceTier::Other => 0.0,
         };
 
-        let mut signals: Vec<&'static str> = Vec::with_capacity(6);
+        let mut signals: Vec<&'static str> = Vec::with_capacity(8);
         signals.push(match tier {
             PrimarySourceTier::Academic => "tier:academic",
             PrimarySourceTier::OfficialDocs => "tier:official_docs",
@@ -830,6 +1080,12 @@ pub fn select_authority_diverse_urls(
             PrimarySourceTier::Community => "tier:community",
             PrimarySourceTier::Other => "tier:other",
         });
+
+        let (canon_boost, canon_sig) = canonical_authority_boost(bare);
+        if let Some(sig) = canon_sig {
+            score += canon_boost;
+            signals.push(sig);
+        }
 
         for sig in &url_signals {
             match sig.as_str() {
@@ -861,6 +1117,10 @@ pub fn select_authority_diverse_urls(
         score += 18.0 / (1.0 + 0.15 * cand.original_rank as f64);
 
         if config.enable_seo_penalty {
+            if is_mirror {
+                score -= 24.0;
+                signals.push("mirror_aggregator_penalty");
+            }
             if is_seo_farm_host(bare) {
                 score -= 18.0;
                 signals.push("seo_farm_penalty");
@@ -871,6 +1131,7 @@ pub fn select_authority_diverse_urls(
             }
         }
 
+        let work_key = extract_canonical_work_key(trimmed, bare);
         let tokens = title_or_slug_token_hashes(trimmed, &cand.title);
         scored.push(ScoredCand {
             url: trimmed.to_owned(),
@@ -878,6 +1139,8 @@ pub fn select_authority_diverse_urls(
             host,
             host_id,
             tier,
+            is_mirror,
+            work_key,
             base_score: score,
             original_rank: cand.original_rank,
             signals,
@@ -886,11 +1149,38 @@ pub fn select_authority_diverse_urls(
         });
     }
 
+    // Deduplicate mirrors/format variants sharing the same canonical work key
+    // (e.g. `arxiv:<id>`, `rfc:<num>`, `doi:<id>`) by keeping only the highest-authority
+    // canonical URL and marking lower-authority mirrors as already picked (suppressed).
+    let mut best_by_work: HashMap<String, usize> = HashMap::new();
+    for i in 0..scored.len() {
+        let Some(key) = scored[i].work_key.clone() else {
+            continue;
+        };
+        if let Some(&prev_idx) = best_by_work.get(&key) {
+            let cur = &scored[i];
+            let prev = &scored[prev_idx];
+            let cur_wins = (prev.is_mirror && !cur.is_mirror)
+                || (prev.is_mirror == cur.is_mirror
+                    && (cur.base_score > prev.base_score
+                        || (cur.base_score == prev.base_score
+                            && cur.original_rank < prev.original_rank)));
+            if cur_wins {
+                scored[prev_idx].picked = true;
+                best_by_work.insert(key, i);
+            } else {
+                scored[i].picked = true;
+            }
+        } else {
+            best_by_work.insert(key, i);
+        }
+    }
+
     // Greedy `grove-insight` diversity selection:
     // At each step, pick the highest dynamically-adjusted unpicked candidate
     // respecting `max_per_host`, per-host repeat penalty, multi-domain primary
     // diversity (>= 4 unique primary domains when available), multi-tier primary
-    // diversity bonus, and cross-domain SEO title/slug duplicate suppression.
+    // diversity bonus, and cross-domain SEO/mirror title/slug duplicate suppression.
     let num_hosts = host_ids.len();
     let mut selected: Vec<RankedUrlSelection> = Vec::with_capacity(config.limit.min(scored.len()));
     let mut host_counts: Vec<usize> = vec![0; num_hosts];
@@ -905,6 +1195,7 @@ pub fn select_authority_diverse_urls(
             let mut best_idx: Option<usize> = None;
             let mut best_eff_score = f64::NEG_INFINITY;
             let mut best_is_seo_dup = false;
+            let mut best_is_mirror_dup = false;
 
             for (i, cand) in scored.iter().enumerate() {
                 if cand.picked {
@@ -919,7 +1210,7 @@ pub fn select_authority_diverse_urls(
 
                 // Boost novel primary-source domains so we achieve >= 4 unique primary domains
                 // whenever available before taking repeat URLs from an already-represented host.
-                if cand.tier.is_primary() {
+                if cand.tier.is_primary() && !cand.is_mirror {
                     if !host_has_primary[cand.host_id] {
                         eff += if unique_primary_hosts < 4 { 18.0 } else { 6.0 };
                     }
@@ -929,16 +1220,24 @@ pub fn select_authority_diverse_urls(
                     }
                 }
 
-                // Penalize cross-domain syndicated/SEO near-duplicate titles/slugs.
+                // Penalize cross-domain syndicated/SEO or mirror near-duplicate titles/slugs.
                 let mut is_seo_dup = false;
-                if config.enable_seo_penalty
-                    && cand.tokens.len() >= 4
-                    && selected_indices.iter().any(|&prev_i| {
+                let mut is_mirror_dup = false;
+                if config.enable_seo_penalty && cand.tokens.len() >= 4 {
+                    let mirror_clone = cand.is_mirror
+                        && selected_indices.iter().any(|&prev_i| {
+                            scored[prev_i].tier.is_primary()
+                                && token_hash_jaccard(&scored[prev_i].tokens, &cand.tokens) >= 0.65
+                        });
+                    if mirror_clone {
+                        eff -= 36.0;
+                        is_mirror_dup = true;
+                    } else if selected_indices.iter().any(|&prev_i| {
                         token_hash_jaccard(&scored[prev_i].tokens, &cand.tokens) >= 0.72
-                    })
-                {
-                    eff -= 30.0;
-                    is_seo_dup = true;
+                    }) {
+                        eff -= 30.0;
+                        is_seo_dup = true;
+                    }
                 }
 
                 let better = match best_idx {
@@ -953,6 +1252,7 @@ pub fn select_authority_diverse_urls(
                     best_idx = Some(i);
                     best_eff_score = eff;
                     best_is_seo_dup = is_seo_dup;
+                    best_is_mirror_dup = is_mirror_dup;
                 }
             }
 
@@ -962,7 +1262,7 @@ pub fn select_authority_diverse_urls(
             scored[pick_idx].picked = true;
             let cand = &scored[pick_idx];
             host_counts[cand.host_id] += 1;
-            if cand.tier.is_primary() && !host_has_primary[cand.host_id] {
+            if cand.tier.is_primary() && !cand.is_mirror && !host_has_primary[cand.host_id] {
                 host_has_primary[cand.host_id] = true;
                 unique_primary_hosts += 1;
             }
@@ -970,7 +1270,9 @@ pub fn select_authority_diverse_urls(
             selected_indices.push(pick_idx);
 
             let mut sigs = cand.signals.clone();
-            if best_is_seo_dup {
+            if best_is_mirror_dup {
+                sigs.push("mirror_dup_penalty");
+            } else if best_is_seo_dup {
                 sigs.push("seo_dup_penalty");
             }
 

@@ -402,7 +402,31 @@ async fn execute_single_search(
     Ok((hits_out, meta))
 }
 
-/// Run all expanded research queries in parallel with per-angle deadline budgets
+/// Compute an adaptive per-angle timeout budget for `--expand` (`imozuru` multi-angle)
+/// search so one slow angle never starves sibling angles, while giving primary/definition
+/// angles slightly higher headroom than secondary angles.
+pub fn adaptive_angle_timeout(
+    overall_timeout: Duration,
+    angle_count: usize,
+    angle: QueryAngle,
+) -> Duration {
+    let cap = overall_timeout
+        .min(crate::research::DEFAULT_SEARCH_PROVIDER_TIMEOUT)
+        .max(Duration::from_millis(500));
+    if angle_count <= 1 {
+        return cap;
+    }
+    let share_pct: u32 = match angle {
+        QueryAngle::Primary | QueryAngle::Definition => 80,
+        QueryAngle::Timeline | QueryAngle::Comparison => 65,
+        QueryAngle::Counter => 60,
+    };
+    let proportional = cap.saturating_mul(share_pct) / 100;
+    let floor = cap.min(Duration::from_millis(800));
+    proportional.max(floor).min(cap)
+}
+
+/// Run all expanded research queries in parallel with adaptive per-angle deadline budgets
 /// and quorum early-completion (#386), then round-robin merge hits.
 pub(crate) async fn run_expanded_search(
     cfg: &SearchConfig,
@@ -411,13 +435,14 @@ pub(crate) async fn run_expanded_search(
     per_angle_limit: usize,
     total_limit: usize,
 ) -> Result<(MergedExpandedHits, SearchMetadata), String> {
-    let per_angle_timeout = Duration::from_secs(cfg.timeout.max(1))
+    let overall_budget = Duration::from_secs(cfg.timeout.max(1))
         .min(crate::research::DEFAULT_SEARCH_PROVIDER_TIMEOUT)
         .max(Duration::from_secs(1));
     let quorum_grace = crate::research::DEFAULT_SEARCH_QUORUM_GRACE;
     let min_angles_for_quorum = expanded.len().min(2);
     let quorum_url_target = total_limit.max(1);
     let shared_provider_http = make_provider_http_client(cfg)?;
+    let angle_count = expanded.len();
 
     let mut join_set = JoinSet::new();
     let mut in_flight: HashMap<usize, (QueryAngle, std::time::Instant)> = HashMap::new();
@@ -425,6 +450,7 @@ pub(crate) async fn run_expanded_search(
         let cfg = cfg.clone();
         let http = http.clone();
         let provider_http = shared_provider_http.clone();
+        let per_angle_timeout = adaptive_angle_timeout(overall_budget, angle_count, item.angle);
         let started = std::time::Instant::now();
         in_flight.insert(idx, (item.angle, started));
         join_set.spawn(async move {
@@ -450,6 +476,8 @@ pub(crate) async fn run_expanded_search(
         });
     }
 
+    let overall_deadline = tokio::time::Instant::now() + overall_budget;
+
     let mut ordered: Vec<(usize, QueryAngle, Vec<SearchHit>)> = Vec::new();
     let mut combined_meta = SearchMetadata {
         engine: None,
@@ -461,28 +489,42 @@ pub(crate) async fn run_expanded_search(
     let mut quorum_deadline: Option<tokio::time::Instant> = None;
 
     while !join_set.is_empty() {
-        let joined = if let Some(deadline) = quorum_deadline {
-            tokio::select! {
-                res = join_set.join_next() => res,
-                _ = tokio::time::sleep_until(deadline) => {
-                    join_set.abort_all();
-                    let mut cancelled: Vec<_> = in_flight.drain().collect();
-                    cancelled.sort_by_key(|(idx, _)| *idx);
-                    for (_, (angle, started)) in cancelled {
-                        combined_meta.attempts.push(SearchAttempt {
-                            engine: format!("expand[{}]", angle.as_str()),
-                            outcome: SearchAttemptOutcome::CancelledQuorum,
-                            status: None,
-                            hits: 0,
-                            reason: Some("cancelled after expanded candidate quorum reached".to_string()),
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                        });
-                    }
-                    break;
+        let effective_deadline = quorum_deadline
+            .map(|dl| dl.min(overall_deadline))
+            .unwrap_or(overall_deadline);
+        let is_quorum_deadline = quorum_deadline.is_some_and(|dl| dl <= overall_deadline);
+        let joined = tokio::select! {
+            res = join_set.join_next() => res,
+            _ = tokio::time::sleep_until(effective_deadline) => {
+                join_set.abort_all();
+                let mut cancelled: Vec<_> = in_flight.drain().collect();
+                cancelled.sort_by_key(|(idx, _)| *idx);
+                let (outcome, reason) = if is_quorum_deadline {
+                    (
+                        SearchAttemptOutcome::CancelledQuorum,
+                        "cancelled after expanded candidate quorum reached".to_string(),
+                    )
+                } else {
+                    (
+                        SearchAttemptOutcome::Timeout,
+                        format!(
+                            "expanded search stage budget exceeded ({}ms)",
+                            overall_budget.as_millis()
+                        ),
+                    )
+                };
+                for (_, (angle, started)) in cancelled {
+                    combined_meta.attempts.push(SearchAttempt {
+                        engine: format!("expand[{}]", angle.as_str()),
+                        outcome,
+                        status: None,
+                        hits: 0,
+                        reason: Some(reason.clone()),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    });
                 }
+                break;
             }
-        } else {
-            join_set.join_next().await
         };
 
         let Some(res) = joined else {

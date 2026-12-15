@@ -24,7 +24,8 @@ use super::search_builtin::{
 };
 use super::url_select::{
     canonicalize_url, deduplicate_urls, host_of_url, select_authority_diverse_urls,
-    select_primary_hop_urls, AuthorityRankConfig, AuthorityUrlInput,
+    select_primary_hop_urls, text_token_hashes, token_hash_jaccard, AuthorityRankConfig,
+    AuthorityUrlInput,
 };
 use super::{
     apply_research_preset, daemon_compatible, research_http_tier_budget, ResearchArgs,
@@ -90,6 +91,100 @@ pub(super) fn compute_fetch_quorum_target(total_urls: usize) -> usize {
 /// Bounded tail-latency grace window after fetch quorum succeeds.
 pub(super) fn compute_tail_grace_duration(timeout: Duration) -> Duration {
     (timeout / 4).clamp(Duration::from_millis(250), Duration::from_millis(1200))
+}
+
+/// Adaptive per-leg timeout budgeter for concurrent research fetches and 1-hop
+/// `imozuru` follow-ups so one slow domain never starves queued sibling legs.
+#[derive(Debug, Clone)]
+pub(super) struct AdaptiveLegBudget {
+    total_budget: Duration,
+    concurrency: usize,
+    min_leg_floor: Duration,
+    completed_ms: Vec<u64>,
+    slow_hosts: HashSet<String>,
+}
+
+impl AdaptiveLegBudget {
+    pub(super) fn new(total_budget: Duration, concurrency: usize) -> Self {
+        let floor = (total_budget / 5)
+            .clamp(Duration::from_millis(500), Duration::from_millis(2000))
+            .min(total_budget.max(Duration::from_millis(1)));
+        Self {
+            total_budget,
+            concurrency: concurrency.max(1),
+            min_leg_floor: floor,
+            completed_ms: Vec::with_capacity(16),
+            slow_hosts: HashSet::new(),
+        }
+    }
+
+    pub(super) fn record_completion(&mut self, host: &str, elapsed_ms: u64, timed_out: bool) {
+        if timed_out {
+            if !host.is_empty() {
+                self.slow_hosts.insert(host.to_ascii_lowercase());
+            }
+            return;
+        }
+        self.completed_ms.push(elapsed_ms);
+        if self.completed_ms.len() >= 2 && !host.is_empty() {
+            let median = self.median_ms();
+            if median > 0 && elapsed_ms > median.saturating_mul(3).max(2500) {
+                self.slow_hosts.insert(host.to_ascii_lowercase());
+            }
+        }
+    }
+
+    fn median_ms(&self) -> u64 {
+        if self.completed_ms.is_empty() {
+            return 0;
+        }
+        let mut sorted = self.completed_ms.clone();
+        sorted.sort_unstable();
+        sorted[sorted.len() / 2]
+    }
+
+    /// Compute the timeout budget for one fetch leg given its host, how many
+    /// sibling legs are queued/in-flight in the wave, and how much wall time has
+    /// already elapsed in the fetch stage.
+    pub(super) fn budget_for_leg(
+        &self,
+        host: &str,
+        remaining_legs: usize,
+        elapsed: Duration,
+    ) -> Duration {
+        if self.total_budget.is_zero() {
+            return Duration::ZERO;
+        }
+        let waves = remaining_legs.max(1).div_ceil(self.concurrency) as u32;
+        let fair_cap = if waves > 1 {
+            (self.total_budget / waves).max(self.min_leg_floor)
+        } else {
+            self.total_budget
+        };
+
+        let remaining_headroom = self
+            .total_budget
+            .saturating_sub(elapsed)
+            .max(self.min_leg_floor);
+        let mut budget = fair_cap.min(remaining_headroom);
+
+        // Once sibling legs have established a baseline latency, tighten subsequent
+        // legs (e.g. 1-hop follow-ups / backfill) against extreme stragglers while
+        // preserving generous 3x median headroom.
+        if self.completed_ms.len() >= 2 {
+            let median = self.median_ms().max(250);
+            let adaptive_cap = Duration::from_millis(median.saturating_mul(4))
+                .max(self.min_leg_floor)
+                .min(self.total_budget);
+            budget = budget.min(adaptive_cap);
+        }
+
+        if !host.is_empty() && self.slow_hosts.contains(&host.to_ascii_lowercase()) {
+            budget = (budget / 2).max(self.min_leg_floor);
+        }
+
+        budget.min(self.total_budget)
+    }
 }
 
 pub fn run(mut args: ResearchArgs) -> Result<(), String> {
@@ -771,10 +866,17 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         let total_live = live_urls.len();
         let quorum_target = compute_fetch_quorum_target(total_live);
         let tail_grace = compute_tail_grace_duration(timeout);
+        let mut leg_budgeter = AdaptiveLegBudget::new(timeout, args.concurrency.max(1));
         let mut in_flight_urls: HashMap<usize, String> = HashMap::with_capacity(total_live);
         let mut join_set = JoinSet::new();
         for (order, url, lang) in live_urls {
             in_flight_urls.insert(order, url.clone());
+            let host = host_of_url(&url);
+            let leg_timeout = leg_budgeter.budget_for_leg(
+                &host,
+                total_live,
+                fetch_stage_started.elapsed(),
+            );
             let backend = Arc::clone(&backend);
             let sem = Arc::clone(&sem);
             let query = Arc::clone(&query);
@@ -786,18 +888,33 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     .acquire()
                     .await
                     .map_err(|_| (order, skipped(&url, "cancelled", "fetch queue closed")))?;
-                let (digest, doc, signal, primary_links, timings) = fetch_one_timed(
-                    &backend,
-                    url,
-                    tier,
-                    timeout,
-                    &query,
-                    warc.as_deref(),
-                    &filters,
-                    plugins,
+                let (digest, doc, signal, primary_links, timings) = match tokio::time::timeout(
+                    leg_timeout,
+                    fetch_one_timed(
+                        &backend,
+                        url.clone(),
+                        tier,
+                        leg_timeout,
+                        &query,
+                        warc.as_deref(),
+                        &filters,
+                        plugins,
+                    ),
                 )
                 .await
-                .map_err(|skip| (order, skip))?;
+                {
+                    Ok(res) => res.map_err(|skip| (order, skip))?,
+                    Err(_) => {
+                        return Err((
+                            order,
+                            skipped(
+                                &url,
+                                "timeout",
+                                format!("leg budget exceeded ({}ms)", leg_timeout.as_millis()),
+                            ),
+                        ));
+                    }
+                };
                 Ok::<_, (usize, Skipped)>(Fetched {
                     order,
                     lang,
@@ -826,6 +943,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 let mut remaining: Vec<(usize, String)> = in_flight_urls.drain().collect();
                 remaining.sort_by_key(|(order, _)| *order);
                 for (_, rem_url) in remaining {
+                    leg_budgeter.record_completion(&host_of_url(&rem_url), 0, true);
                     failures.push(skipped(
                         &rem_url,
                         "tail_timeout",
@@ -845,6 +963,11 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             match res {
                 Ok(Ok(item)) => {
                     in_flight_urls.remove(&item.order);
+                    leg_budgeter.record_completion(
+                        &host_of_url(&item.doc.source_url),
+                        item.timings.fetch_ms,
+                        false,
+                    );
                     fetched.push(item);
                     if tail_deadline.is_none()
                         && total_live > 2
@@ -856,6 +979,11 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 }
                 Ok(Err((order, skip))) => {
                     in_flight_urls.remove(&order);
+                    leg_budgeter.record_completion(
+                        &host_of_url(&skip.url),
+                        0,
+                        skip.kind == "timeout" || skip.kind == "tail_timeout",
+                    );
                     failures.push(skip);
                 }
                 Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
@@ -880,13 +1008,20 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             if !hop_targets.is_empty() {
                 let mut hop_set = JoinSet::new();
                 let base_order = total_urls;
+                let hop_count = hop_targets.len();
                 for (idx, target) in hop_targets.into_iter().enumerate() {
                     if let Err(reason) = filters.check_site(&target.url) {
                         failures.push(skipped(&target.url, "filtered_site", reason));
                         continue;
                     }
                     fetched_url_set.insert(canonicalize_url(&target.url));
-                    *host_counts.entry(host_of_url(&target.url)).or_insert(0) += 1;
+                    let hop_host = host_of_url(&target.url);
+                    let hop_timeout = leg_budgeter.budget_for_leg(
+                        &hop_host,
+                        hop_count,
+                        fetch_stage_started.elapsed(),
+                    );
+                    *host_counts.entry(hop_host).or_insert(0) += 1;
                     total_urls += 1;
                     let backend = Arc::clone(&backend);
                     let sem = Arc::clone(&sem);
@@ -899,17 +1034,33 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             .acquire()
                             .await
                             .map_err(|_| skipped(&target.url, "cancelled", "fetch queue closed"))?;
-                        let (digest, mut doc, signal, _, timings) = fetch_one_timed(
-                            &backend,
-                            target.url,
-                            tier,
-                            timeout,
-                            &query,
-                            warc.as_deref(),
-                            &filters,
-                            plugins,
+                        let (digest, mut doc, signal, _, timings) = match tokio::time::timeout(
+                            hop_timeout,
+                            fetch_one_timed(
+                                &backend,
+                                target.url.clone(),
+                                tier,
+                                hop_timeout,
+                                &query,
+                                warc.as_deref(),
+                                &filters,
+                                plugins,
+                            ),
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(res) => res?,
+                            Err(_) => {
+                                return Err(skipped(
+                                    &target.url,
+                                    "timeout",
+                                    format!(
+                                        "primary-hop leg budget exceeded ({}ms)",
+                                        hop_timeout.as_millis()
+                                    ),
+                                ));
+                            }
+                        };
                         doc.apply_cited_by(target.cited_by);
                         Ok::<_, Skipped>(Fetched {
                             order: base_order + idx,
@@ -926,9 +1077,21 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     match res {
                         Ok(Ok(item)) => {
                             primary_hops_followed += 1;
+                            leg_budgeter.record_completion(
+                                &host_of_url(&item.doc.source_url),
+                                item.timings.fetch_ms,
+                                false,
+                            );
                             fetched.push(item);
                         }
-                        Ok(Err(skip)) => failures.push(skip),
+                        Ok(Err(skip)) => {
+                            leg_budgeter.record_completion(
+                                &host_of_url(&skip.url),
+                                0,
+                                skip.kind == "timeout",
+                            );
+                            failures.push(skip);
+                        }
                         Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
                     }
                 }
@@ -950,6 +1113,11 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         continue;
                     }
                     let host = host_of_url(&url);
+                    let backfill_timeout = leg_budgeter.budget_for_leg(
+                        &host,
+                        leftover,
+                        fetch_stage_started.elapsed(),
+                    );
                     let count = host_counts.entry(host).or_insert(0);
                     if *count >= MAX_PER_HOST {
                         continue;
@@ -969,17 +1137,34 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             .acquire()
                             .await
                             .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
-                        let (digest, doc, signal, primary_links, timings) = fetch_one_timed(
-                            &backend,
-                            url,
-                            tier,
-                            timeout,
-                            &query,
-                            warc.as_deref(),
-                            &filters,
-                            plugins,
-                        )
-                        .await?;
+                        let (digest, doc, signal, primary_links, timings) =
+                            match tokio::time::timeout(
+                                backfill_timeout,
+                                fetch_one_timed(
+                                    &backend,
+                                    url.clone(),
+                                    tier,
+                                    backfill_timeout,
+                                    &query,
+                                    warc.as_deref(),
+                                    &filters,
+                                    plugins,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(res) => res?,
+                                Err(_) => {
+                                    return Err(skipped(
+                                        &url,
+                                        "timeout",
+                                        format!(
+                                            "backfill leg budget exceeded ({}ms)",
+                                            backfill_timeout.as_millis()
+                                        ),
+                                    ));
+                                }
+                            };
                         Ok::<_, Skipped>(Fetched {
                             order,
                             lang,
@@ -1058,6 +1243,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
 
         let mut seen_digests = HashSet::with_capacity(fetched.len());
         let mut seen_text_fingerprints = HashSet::with_capacity(fetched.len());
+        let mut seen_body_tokens: Vec<Vec<u64>> = Vec::with_capacity(fetched.len());
         let mut emitted = 0usize;
         let mut total_emitted_chars = 0usize;
         let mut stdout = std::io::stdout().lock();
@@ -1088,8 +1274,23 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     text_fingerprint.push_str(t);
                 }
             }
-            if !text_fingerprint.is_empty() && !seen_text_fingerprints.insert(text_fingerprint) {
+            if !text_fingerprint.is_empty() && !seen_text_fingerprints.insert(text_fingerprint.clone()) {
                 continue;
+            }
+            // Suppress near-duplicate mirror/syndicated bodies whose normalized token
+            // overlap with an already-emitted higher-ranked document is >= 0.85.
+            if !text_fingerprint.is_empty() {
+                let body_tokens = text_token_hashes(&text_fingerprint, 256);
+                if body_tokens.len() >= 24
+                    && seen_body_tokens
+                        .iter()
+                        .any(|prev| token_hash_jaccard(prev, &body_tokens) >= 0.85)
+                {
+                    continue;
+                }
+                if body_tokens.len() >= 24 {
+                    seen_body_tokens.push(body_tokens);
+                }
             }
             match args.format {
                 ResearchFormat::Jsonl => {
