@@ -20,13 +20,16 @@ use wreq::{Client, IntoEmulation, Method, Proxy};
 use wreq_util::{Emulation, Profile};
 
 mod coherence;
+mod conformance;
 mod decode;
 mod doh;
 mod error;
 mod guard;
 mod markdown;
 mod metrics;
+mod pacer;
 mod quic;
+mod retry_after;
 mod trust;
 
 pub mod fetcher;
@@ -38,6 +41,14 @@ pub use coherence::{
     CoherentFingerprintProfile, HandoffCookie, HeaderCoherenceIssue, HeaderCoherenceReport,
     PlatformMetadata, SessionHandoffJar, CHROME_ACCEPT_ENCODING, CHROME_NAVIGATION_ACCEPT,
     CHROME_NAVIGATION_HEADER_ORDER,
+};
+pub use conformance::{
+    apply_conditional_headers, ensure_accept_encoding, extract_conditional_validators,
+    is_h2_forbidden_header_name, is_not_modified, is_supported_accept_encoding,
+    is_valid_h2_te_value, parse_cache_control, parse_cache_control_from_pairs,
+    sanitize_header_map_for_http2, sanitize_headers_for_http2, validate_h2_headers_zero_alloc,
+    CacheControlDirectives, ConditionalValidatorStore, ConditionalValidators, H2HeaderViolation,
+    CONFORMANT_ACCEPT_ENCODING,
 };
 pub(crate) use decode::header_value_to_string;
 pub use decode::{
@@ -59,7 +70,13 @@ pub use markdown::{
     NativeMarkdownSource, MARKDOWN_ACCEPT_HEADER,
 };
 pub use metrics::{TRACE_ENV, TRACE_HEADERS_ENV, TRACE_PROBE_ENV};
+pub use pacer::{HostPacer, HostPacerConfig, HostPacerSnapshot, HostPermit, TryAcquireOutcome};
 pub use proxy_rotation::{cyclic_rotation, is_proxy_error, PROXY_ERROR_INDICATORS};
+pub use retry_after::{
+    now_unix_secs, parse_http_date_unix, parse_retry_after, parse_retry_after_bytes,
+    parse_retry_after_from_headers, parse_retry_after_from_pairs, parse_retry_after_value,
+    RetryAfterValue, RetryBackoffPolicy,
+};
 
 pub const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -495,6 +512,38 @@ impl HttpRequest {
         }
         self
     }
+
+    /// Set `If-None-Match` conditional header (RFC 9110 §13.1.2).
+    pub fn with_if_none_match(mut self, etag: impl Into<String>) -> Self {
+        self.headers.insert("If-None-Match".to_owned(), etag.into());
+        self
+    }
+
+    /// Set `If-Modified-Since` conditional header (RFC 9110 §13.1.3).
+    pub fn with_if_modified_since(mut self, http_date: impl Into<String>) -> Self {
+        self.headers
+            .insert("If-Modified-Since".to_owned(), http_date.into());
+        self
+    }
+
+    /// Attach `If-None-Match` / `If-Modified-Since` headers from prior response
+    /// validators when the request method is `GET` or `HEAD`.
+    pub fn with_conditional_validators(mut self, validators: &ConditionalValidators) -> Self {
+        conformance::apply_conditional_headers(&mut self, validators);
+        self
+    }
+
+    /// Ensure `Accept-Encoding` advertises the decoders supported by this crate.
+    pub fn ensure_accept_encoding(mut self) -> Self {
+        conformance::ensure_accept_encoding(&mut self.headers);
+        self
+    }
+
+    /// Strip HTTP/1.1 connection-specific headers prohibited in HTTP/2.
+    pub fn sanitize_for_http2(mut self) -> Self {
+        conformance::sanitize_headers_for_http2(&mut self.headers);
+        self
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -537,6 +586,28 @@ impl HttpResponse {
             Ok(())
         }
     }
+
+    /// Parse the `Retry-After` header (delta-seconds or RFC 7231 HTTP-date)
+    /// relative to the current UTC time.
+    pub fn retry_after(&self) -> Option<Duration> {
+        retry_after::parse_retry_after_from_pairs(&self.headers, retry_after::now_unix_secs())
+    }
+
+    /// Parse RFC 9111 `Cache-Control` directives from response headers.
+    pub fn cache_control(&self) -> CacheControlDirectives {
+        conformance::parse_cache_control_from_pairs(&self.headers)
+    }
+
+    /// Extract `ETag`, `Last-Modified`, and `Cache-Control` validators for
+    /// future conditional revalidation (`If-None-Match` / `If-Modified-Since`).
+    pub fn conditional_validators(&self) -> ConditionalValidators {
+        conformance::extract_conditional_validators(&self.headers)
+    }
+
+    /// Returns `true` when the server answered `304 Not Modified`.
+    pub fn is_not_modified(&self) -> bool {
+        conformance::is_not_modified(self.status)
+    }
 }
 
 /// Reuses pooled HTTP/1.1 and HTTP/2 connections. Proxy rotation selects one pool
@@ -560,6 +631,12 @@ pub struct HttpClient {
     coherent_profile: Option<Arc<CoherentFingerprintProfile>>,
     /// Optional bounded browser-to-HTTP session handoff jar shared across clones.
     handoff_jar: Option<SessionHandoffJar>,
+    /// Optional sharded per-host AIMD concurrency and polite pacing controller.
+    host_pacer: Option<Arc<HostPacer>>,
+    /// Policy for jittered exponential backoff and `Retry-After` clamping.
+    backoff_policy: RetryBackoffPolicy,
+    /// Optional bounded store of conditional validators (`ETag` / `Last-Modified`).
+    validator_store: Option<Arc<ConditionalValidatorStore>>,
 }
 
 /// The production resolver, used when neither a DoH endpoint nor a test
@@ -761,6 +838,9 @@ impl HttpClient {
             suppress_rate_limit_retries: false,
             coherent_profile: None,
             handoff_jar: None,
+            host_pacer: None,
+            backoff_policy: RetryBackoffPolicy::default(),
+            validator_store: None,
         })
     }
 
@@ -789,7 +869,40 @@ impl HttpClient {
         client.suppress_rate_limit_retries = self.suppress_rate_limit_retries;
         client.coherent_profile = Some(Arc::new(profile));
         client.handoff_jar = self.handoff_jar.clone();
+        client.host_pacer = self.host_pacer.clone();
+        client.backoff_policy = self.backoff_policy;
+        client.validator_store = self.validator_store.clone();
         Ok(client)
+    }
+
+    /// Clone this client (reusing its connection pools) with a shared per-host
+    /// AIMD [`HostPacer`] attached.
+    pub fn with_host_pacer(&self, pacer: Arc<HostPacer>) -> Self {
+        let mut cloned = self.clone();
+        cloned.host_pacer = Some(pacer);
+        cloned
+    }
+
+    /// Return the attached per-host [`HostPacer`], if any.
+    pub fn host_pacer(&self) -> Option<&Arc<HostPacer>> {
+        self.host_pacer.as_ref()
+    }
+
+    /// Clone this client with a custom [`RetryBackoffPolicy`] for jittered
+    /// exponential backoff and `Retry-After` clamping.
+    pub fn with_backoff_policy(&self, policy: RetryBackoffPolicy) -> Self {
+        let mut cloned = self.clone();
+        cloned.backoff_policy = policy;
+        cloned
+    }
+
+    /// Clone this client with a shared [`ConditionalValidatorStore`] that
+    /// automatically attaches `If-None-Match` / `If-Modified-Since` on repeat
+    /// `GET`/`HEAD` requests.
+    pub fn with_conditional_validator_store(&self, store: Arc<ConditionalValidatorStore>) -> Self {
+        let mut cloned = self.clone();
+        cloned.validator_store = Some(store);
+        cloned
     }
 
     /// Clone this client (reusing its connection pools) with a shared
@@ -856,6 +969,9 @@ impl HttpClient {
                     }
                 });
             }
+        }
+        if let Some(ref store) = self.validator_store {
+            store.apply_to_request(&mut request);
         }
         Ok(request)
     }
@@ -1133,7 +1249,10 @@ impl HttpClient {
     }
 
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let request = if self.handoff_jar.is_some() || self.coherent_profile.is_some() {
+        let request = if self.handoff_jar.is_some()
+            || self.coherent_profile.is_some()
+            || self.validator_store.is_some()
+        {
             self.prepare_request_for_send(request)?
         } else {
             request
@@ -1376,6 +1495,9 @@ impl HttpClient {
                 .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid header value"))?;
             headers.insert(name, value);
         }
+        if self.options.protocol == Protocol::Http2 {
+            conformance::sanitize_header_map_for_http2(&mut headers);
+        }
 
         let retry_allowed = self.options.retry_non_idempotent
             || matches!(
@@ -1462,6 +1584,15 @@ impl HttpClient {
             (host, port, sent_headers)
         });
         for attempt in 1..=max_attempts {
+            let mut host_permit = match (&self.host_pacer, url.host_str()) {
+                (Some(pacer), Some(host)) => Some(
+                    pacer
+                        .acquire(host, deadline)
+                        .await
+                        .ok_or_else(deadline_timeout_error)?,
+                ),
+                _ => None,
+            };
             let remaining = remaining_until(deadline)?;
             let index = self
                 .options
@@ -1504,11 +1635,25 @@ impl HttpClient {
                 Ok(response) => {
                     let headers_at = Instant::now();
                     let status = response.status().as_u16();
+                    let retry_after = if matches!(status, 429 | 503) {
+                        retry_after::parse_retry_after_from_headers(
+                            response.headers(),
+                            retry_after::now_unix_secs(),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut permit) = host_permit {
+                        permit.record_response(status, retry_after);
+                    }
                     if self.options.retry_on_status
                         && attempt < max_attempts
                         && self.is_retryable_status(status)
                     {
-                        let delay = self.retry_delay(attempt);
+                        // Release the per-host slot before sleeping so other
+                        // eligible work is not blocked by a sleeping retry.
+                        drop(host_permit);
+                        let delay = self.retry_delay_for_status(attempt, retry_after);
                         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                         if delay < left {
                             tokio::time::sleep(delay).await;
@@ -1639,6 +1784,14 @@ impl HttpClient {
                     let ip_family = remote
                         .map(|addr| IpFamily::from_ip(addr.ip()))
                         .or(self.options.ip_family);
+                    if let Some(ref store) = self.validator_store {
+                        if status == 200
+                            && (request.method.eq_ignore_ascii_case("GET")
+                                || request.method.eq_ignore_ascii_case("HEAD"))
+                        {
+                            store.record(&final_url, &response_headers);
+                        }
+                    }
                     return Ok(HttpResponse {
                         status,
                         final_url,
@@ -1695,6 +1848,7 @@ impl HttpClient {
                     {
                         return Err(error);
                     }
+                    drop(host_permit);
                     last_error = Some(error);
                     tokio::time::sleep(delay).await;
                 }
@@ -1725,12 +1879,17 @@ impl HttpClient {
     fn retry_delay(&self, attempt: u32) -> Duration {
         self.options
             .retry_delay
-            .unwrap_or_else(|| retry_delay(attempt))
+            .unwrap_or_else(|| self.backoff_policy.compute_delay(attempt, None))
     }
-}
 
-fn retry_delay(attempt: u32) -> Duration {
-    Duration::from_millis(50u64.saturating_mul(1u64 << attempt.min(5)))
+    fn retry_delay_for_status(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        if let Some(server_delay) = retry_after {
+            return self
+                .backoff_policy
+                .compute_delay(attempt, Some(server_delay));
+        }
+        self.retry_delay(attempt)
+    }
 }
 
 fn profile_map() -> &'static HashMap<String, Profile> {
@@ -1997,5 +2156,7 @@ fn proxy_from_url(raw: &str, scope: ProxyScope) -> Result<Proxy, HttpError> {
     Ok(proxy.no_proxy(wreq::NoProxy::from_env()))
 }
 
+#[cfg(test)]
+mod polite_bench;
 #[cfg(test)]
 mod tests;
