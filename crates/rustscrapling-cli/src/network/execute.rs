@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::browser_adapter::BrowserLane;
 use crate::domain_ledger::{
     global_ledger, now_unix_secs, BackendObservation, BackendSelection, DomainLedger, FetchBackend,
-    GraduationStage, OutcomeKind,
+    GraduationStage, OutcomeKind, RenderingPrediction, RenderingType,
 };
 
 use super::daemon_bridge::request_via_daemon;
@@ -400,9 +400,18 @@ fn execute_request_inner(
         ContentInput::from(&response).with_method(method),
         options.query.as_deref(),
     )
-    .map_err(|err| match &vault_auth {
-        Some(va) => va.redact_text(&err),
-        None => err,
+    .map_err(|err| {
+        let enriched = enrich_error_with_hitl_hint(
+            err,
+            response.status,
+            &response.headers,
+            &response.body,
+            &response.final_url,
+        );
+        match &vault_auth {
+            Some(va) => va.redact_text(&enriched),
+            None => enriched,
+        }
     })?;
     let extract_ms = extract_started.elapsed().as_millis() as u64;
     let mut document = response_document(
@@ -1332,6 +1341,7 @@ pub(crate) fn available_backends_for_options(
 }
 
 /// Deterministic fetch-planning hook backed by a provided [`DomainLedger`].
+#[allow(dead_code)]
 pub(crate) fn plan_backend_selection_with_ledger(
     ledger: &DomainLedger,
     target: &str,
@@ -1343,19 +1353,35 @@ pub(crate) fn plan_backend_selection_with_ledger(
     ledger.choose_optimal_backend(target, available, now_secs)
 }
 
-/// Hot-path fetch-planning hook reading the process-wide in-memory [`DomainLedger`].
-#[inline]
-fn plan_backend_selection(
+/// Deterministic combined backend + `(host, first_path_segment)` rendering prediction hook.
+pub(crate) fn plan_backend_and_prediction_with_ledger(
+    ledger: &DomainLedger,
     target: &str,
     options: &RequestOptions,
     tier: FetchTier,
     now_secs: u64,
-) -> BackendSelection {
+) -> (BackendSelection, Option<RenderingPrediction>) {
+    let available = available_backends_for_options(tier, options);
+    (
+        ledger.choose_optimal_backend(target, available, now_secs),
+        ledger.predict_rendering_type(target, now_secs),
+    )
+}
+
+/// Hot-path fetch-planning hook reading the process-wide in-memory [`DomainLedger`]
+/// and [`crate::domain_ledger::RenderingTypePredictor`] in a single read lock.
+#[inline]
+fn plan_backend_and_prediction(
+    target: &str,
+    options: &RequestOptions,
+    tier: FetchTier,
+    now_secs: u64,
+) -> (BackendSelection, Option<RenderingPrediction>) {
     if let Ok(guard) = global_ledger().read() {
-        plan_backend_selection_with_ledger(&guard, target, options, tier, now_secs)
+        plan_backend_and_prediction_with_ledger(&guard, target, options, tier, now_secs)
     } else {
         let empty = DomainLedger::default();
-        plan_backend_selection_with_ledger(&empty, target, options, tier, now_secs)
+        plan_backend_and_prediction_with_ledger(&empty, target, options, tier, now_secs)
     }
 }
 
@@ -1375,15 +1401,79 @@ fn classify_escalation_outcome(reason: &str) -> OutcomeKind {
     }
 }
 
+/// Load the user's persisted `0600` [`SessionHandoffJar`] from `path` when
+/// present and valid, falling back to an empty in-memory jar otherwise.
+pub(crate) fn load_persisted_handoff_jar(path: Option<&std::path::Path>) -> SessionHandoffJar {
+    let Some(p) = path else {
+        return SessionHandoffJar::default();
+    };
+    if std::fs::symlink_metadata(p).is_err() {
+        return SessionHandoffJar::default();
+    }
+    SessionHandoffJar::load_from_path(p).unwrap_or_default()
+}
+
 /// Process-wide bounded session handoff jar (`256` origins, `64` cookies/origin,
-/// `1800s` TTL) shared across `auto --stdin` batch URLs and sequential requests
-/// so clearance cookies earned during browser escalation (`cf_clearance`,
-/// `_vercel_jwt`, `_abck`, etc.) are automatically replayed on Tier 1 HTTP.
+/// `1800s` TTL) initialized from the user's persisted `0600` handoff jar (when
+/// present) and shared across `auto --stdin` batch URLs and sequential requests
+/// so authorized / clearance cookies are automatically replayed on Tier 1 HTTP.
 static GLOBAL_HANDOFF_JAR: std::sync::OnceLock<SessionHandoffJar> = std::sync::OnceLock::new();
 
 #[inline]
 pub(crate) fn global_handoff_jar() -> &'static SessionHandoffJar {
-    GLOBAL_HANDOFF_JAR.get_or_init(SessionHandoffJar::default)
+    GLOBAL_HANDOFF_JAR.get_or_init(|| {
+        let path = crate::auth::default_handoff_jar_path();
+        load_persisted_handoff_jar(path.as_deref())
+    })
+}
+
+/// When an HTTP or browser response triggers a [`rustscrapling_fetch::ChallengeDiagnostic`]
+/// with `hitl_actionable == true`, return the diagnostic and an actionable CLI
+/// recovery hint pointing directly to `rscr auth handoff <url>` (Issue #464).
+pub(crate) fn hitl_handoff_hint_for_response(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &str,
+) -> Option<(rustscrapling_fetch::ChallengeDiagnostic, String)> {
+    let diag = rustscrapling_fetch::classify_challenge_with_url(status, headers, body, url)?;
+    if !diag.hitl_actionable {
+        return None;
+    }
+    let hint = format!(
+        "{} Run `rscr auth handoff {url}` to sign in or verify in your headed browser and reuse the authorized session.",
+        diag.hitl_hint
+    );
+    Some((diag, hint))
+}
+
+/// Enrich a serialized CLI error JSON payload with an actionable `rscr auth handoff <url>`
+/// hint whenever the response triggers `ChallengeDiagnostic.hitl_actionable == true`.
+pub(crate) fn enrich_error_with_hitl_hint(
+    err_json: String,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &str,
+) -> String {
+    let Some((diag, hitl_hint)) = hitl_handoff_hint_for_response(status, headers, body, url) else {
+        return err_json;
+    };
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(&err_json) {
+        if let Some(err_obj) = parsed.get_mut("error").and_then(Value::as_object_mut) {
+            err_obj.insert("hint".to_owned(), Value::String(hitl_hint));
+            err_obj.insert(
+                "challenge".to_owned(),
+                json!({
+                    "kind": diag.kind.as_str(),
+                    "hitl_actionable": true,
+                    "hitl_command": format!("rscr auth handoff {url}"),
+                }),
+            );
+            return parsed.to_string();
+        }
+    }
+    format!("{err_json} ({hitl_hint})")
 }
 
 #[inline]
@@ -1916,7 +2006,8 @@ fn execute_tier_inner(
             let mut defect_fallback: Option<rustscrapling_fetch::FetchError> = None;
             let mut escalate_from_browser = false;
             let bandit_now_secs = now_unix_secs();
-            let bandit_plan = plan_backend_selection(target, options, effective_tier, bandit_now_secs);
+            let (bandit_plan, rendering_prediction) =
+                plan_backend_and_prediction(target, options, effective_tier, bandit_now_secs);
 
             let http_fast_eligible = auto_http_fast_path_eligible(
                 tier,
@@ -1933,11 +2024,15 @@ fn execute_tier_inner(
                 && url::Url::parse(target)
                     .ok()
                     .is_some_and(|u| global_handoff_jar().has_active_session(&u));
+            let predictor_skips_http = rendering_prediction
+                .is_some_and(|p| p.rendering_type == RenderingType::Browser)
+                && available_backends_for_options(effective_tier, options)
+                    .contains(&FetchBackend::NativeChrome);
             let bandit_skips_http = !has_active_handoff
-                && matches!(
+                && (matches!(
                     bandit_plan.primary,
                     FetchBackend::NativeChrome | FetchBackend::Obscura
-                );
+                ) || predictor_skips_http);
 
             if http_fast_eligible && bandit_skips_http {
                 escalate_from_browser = true;
@@ -2083,23 +2178,34 @@ fn execute_tier_inner(
                                     // interstitial challenges over HTTP before escalating to browser.
                                     escalate_from_browser = false;
                                 } else {
-                                    defect_fallback = content_defect(
+                                    let hitl_hint = hitl_handoff_hint_for_response(
+                                        http_resp.status,
+                                        &http_resp.headers,
+                                        &http_resp.body,
+                                        &http_resp.final_url,
+                                    )
+                                    .map(|(_, h)| h);
+                                    let mut defect = content_defect(
                                         http_resp.status,
                                         &http_resp.headers,
                                         &http_resp.body,
                                         FetchTier::Http,
                                         &http_resp.final_url,
                                     )
-                                    .or_else(|| {
-                                        Some(rustscrapling_fetch::FetchError::new(
+                                    .unwrap_or_else(|| {
+                                        rustscrapling_fetch::FetchError::new(
                                             FetchErrorKind::Blocked,
                                             format!(
                                                 "WAF/bot-wall detected on HTTP {} ({reason})",
                                                 http_resp.status
                                             ),
                                             "Retry with a browser engine or residential proxy",
-                                        ))
+                                        )
                                     });
+                                    if let Some(hint) = hitl_hint {
+                                        defect.hint = hint;
+                                    }
+                                    defect_fallback = Some(defect);
                                     escalate_from_browser = true;
                                 }
                             }
@@ -2428,7 +2534,14 @@ fn execute_tier_inner(
                                 timestamp_secs: bandit_now_secs,
                             },
                         );
-                        let err = content_defect(
+                        let hitl_hint = hitl_handoff_hint_for_response(
+                            resp.status,
+                            &resp.headers,
+                            &resp.body,
+                            &resp.final_url,
+                        )
+                        .map(|(_, h)| h);
+                        let mut err = content_defect(
                             resp.status,
                             &resp.headers,
                             &resp.body,
@@ -2445,6 +2558,9 @@ fn execute_tier_inner(
                                 "Retry with --proxy, --headed, or a different browser engine",
                             )
                         });
+                        if let Some(hint) = hitl_hint {
+                            err.hint = hint;
+                        }
                         return Err(map_fetch_err(err));
                     }
                     if handoff_eligible
