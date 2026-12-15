@@ -9,8 +9,9 @@ use std::sync::{Arc, OnceLock};
 
 use rmcp::{
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        DiscoverResult, Implementation, ListToolsResult, MetaObject, PaginatedRequestParams,
+        ProtocolVersion, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::{RequestContext, RoleServer},
     ErrorData as McpError, ServerHandler,
@@ -28,6 +29,40 @@ pub use extensions::extension_tools;
 pub use session_manager::{
     AddOptions, SessionLifecycle, SessionManager, SessionManagerError, StartReport,
 };
+
+/// Default cache lifetime (1 hour) for the immutable MCP tool catalog and
+/// `server/discover` metadata (MCP `2026-07-28` / SEP-2549 `CacheableResult`).
+pub const CATALOG_CACHE_TTL_MS: u64 = 3_600_000;
+
+/// Protocol versions supported by this server, including stateless `2026-07-28`
+/// alongside legacy `initialize` revisions (`2025-11-25`, `2025-06-18`,
+/// `2025-03-26`, `2024-11-05`).
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = ProtocolVersion::KNOWN_VERSIONS;
+
+/// Fill in any missing MCP `ToolAnnotations` hints (`readOnlyHint`,
+/// `destructiveHint`, `idempotentHint`, `openWorldHint`) for the 16 pinned
+/// upstream tools without altering `tools.json` (preserving 100% upstream
+/// schema parity).
+fn complete_tool_annotations(name: &str, annotations: &mut ToolAnnotations) {
+    let (read_only, destructive, idempotent, open_world) = match name {
+        "browser_open" | "open_request_session" | "close_session" => (false, false, false, true),
+        "browser_save_state" | "browser_load_state" | "browser_actions" | "browser_evaluate" => {
+            (false, true, false, true)
+        }
+        "list_sessions" | "browser_network_requests" | "browser_network_request" => {
+            (true, false, true, false)
+        }
+        "make_request" | "browser_fetch" | "session_make_request" => (true, false, false, true),
+        "browser_fetch_once" | "browser_extract" | "browser_screenshot" => {
+            (true, false, true, true)
+        }
+        _ => (false, false, false, true),
+    };
+    annotations.read_only_hint.get_or_insert(read_only);
+    annotations.destructive_hint.get_or_insert(destructive);
+    annotations.idempotent_hint.get_or_insert(idempotent);
+    annotations.open_world_hint.get_or_insert(open_world);
+}
 
 /// Tool definitions: the pinned upstream server's live `tools/list` catalog
 /// (title, description, input/output JSON Schema and annotations), stored
@@ -50,19 +85,20 @@ pub fn tools() -> &'static [Tool] {
                     .as_str()
                     .expect("description")
                     .to_string();
+                let mut annotations: ToolAnnotations = entry
+                    .get("annotations")
+                    .map(|val| serde_json::from_value(val.clone()).expect("tool annotations"))
+                    .unwrap_or_default();
+                complete_tool_annotations(&name, &mut annotations);
                 let mut tool = Tool::new(
                     name,
                     description,
                     Arc::new(object("inputSchema").expect("input schema")),
                 )
-                .with_title(title);
+                .with_title(title)
+                .with_annotations(annotations);
                 if let Some(output) = object("outputSchema") {
                     tool = tool.with_raw_output_schema(Arc::new(output));
-                }
-                if let Some(annotations) = entry.get("annotations") {
-                    let annotations: ToolAnnotations =
-                        serde_json::from_value(annotations.clone()).expect("tool annotations");
-                    tool = tool.with_annotations(annotations);
                 }
                 tool
             })
@@ -71,20 +107,97 @@ pub fn tools() -> &'static [Tool] {
 }
 
 /// Full MCP tool catalog exposed by the server: upstream's 16 pinned tools
-/// followed by RustScrapling-native extension tools.
+/// plus RustScrapling-native extension tools, sorted in deterministic
+/// canonical lexicographical order by tool name to maximize LLM prompt-cache hits.
 pub fn all_tools() -> &'static [Tool] {
     static ALL: OnceLock<Vec<Tool>> = OnceLock::new();
     ALL.get_or_init(|| {
         let mut combined = tools().to_vec();
         combined.extend(extension_tools().iter().cloned());
+        combined.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
         combined
     })
 }
 
-/// Cached `ListToolsResult` for zero-rebuild `tools/list` responses.
+/// Cached `ListToolsResult` for zero-rebuild `tools/list` responses with
+/// deterministic canonical ordering and MCP `2026-07-28` `CacheableResult`
+/// metadata (`ttlMs`, `cacheScope: "public"`, `_meta`).
 pub fn list_tools_result() -> &'static ListToolsResult {
     static RESULT: OnceLock<ListToolsResult> = OnceLock::new();
-    RESULT.get_or_init(|| ListToolsResult::with_all_items(all_tools().to_vec()))
+    RESULT.get_or_init(|| {
+        let catalog = all_tools();
+        let mut result = ListToolsResult::with_all_items(catalog.to_vec())
+            .with_ttl_ms(CATALOG_CACHE_TTL_MS)
+            .with_cache_scope(CacheScope::Public);
+        let mut meta = MetaObject::new();
+        meta.insert(
+            "io.rustscrapling/catalogOrder".to_owned(),
+            Value::String("canonical".to_owned()),
+        );
+        meta.insert(
+            "io.rustscrapling/toolCount".to_owned(),
+            Value::from(catalog.len()),
+        );
+        result.meta = Some(meta);
+        result
+    })
+}
+
+fn server_config() -> ServerConfig {
+    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        .with_server_info(Implementation::new(
+            "rustscrapling-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(
+            "RustScrapling MCP: HTTP, browser fetching and sessions are available; unsupported browser actions return typed errors. Check isError before relying on results.",
+        )
+}
+
+/// Cached `DiscoverResult` for stateless `server/discover` RPC responses
+/// (MCP `2026-07-28`), exposing supported protocol versions, server info,
+/// capabilities, cache hints, and deterministic tool catalog metadata without
+/// requiring a prior `initialize` handshake.
+pub fn discover_result() -> &'static DiscoverResult {
+    static DISCOVER: OnceLock<DiscoverResult> = OnceLock::new();
+    DISCOVER.get_or_init(|| {
+        let mut result =
+            DiscoverResult::from_server_info(SUPPORTED_PROTOCOL_VERSIONS.to_vec(), server_config())
+                .with_ttl_ms(CATALOG_CACHE_TTL_MS)
+                .with_cache_scope(CacheScope::Public);
+        let catalog = all_tools();
+        let names: Vec<Value> = catalog
+            .iter()
+            .map(|t| Value::String(t.name.as_ref().to_owned()))
+            .collect();
+        let mut tools_meta = Map::new();
+        tools_meta.insert("count".to_owned(), Value::from(catalog.len()));
+        tools_meta.insert("upstreamCount".to_owned(), Value::from(tools().len()));
+        tools_meta.insert(
+            "extensionCount".to_owned(),
+            Value::from(extension_tools().len()),
+        );
+        tools_meta.insert("order".to_owned(), Value::String("canonical".to_owned()));
+        tools_meta.insert("names".to_owned(), Value::Array(names));
+        result.meta.get_or_insert_with(MetaObject::new).insert(
+            "io.rustscrapling/tools".to_owned(),
+            Value::Object(tools_meta),
+        );
+        result
+    })
+}
+
+fn discover_json_str() -> &'static str {
+    static JSON: OnceLock<String> = OnceLock::new();
+    JSON.get_or_init(|| {
+        serde_json::to_string(discover_result()).expect("serialize server/discover")
+    })
+    .as_str()
+}
+
+/// Pre-serialized JSON string of the `server/discover` response payload (zero-copy `OnceLock` cache).
+pub fn discover_json() -> Cow<'static, str> {
+    Cow::Borrowed(discover_json_str())
 }
 
 /// Pre-serialized UTF-8 JSON bytes of the `tools/list` response payload.
@@ -1059,10 +1172,18 @@ pub async fn serve_stdio(server: RustScraplingMcp) -> Result<(), Box<dyn std::er
 
 impl ServerHandler for RustScraplingMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(
-                "RustScrapling MCP: HTTP, browser fetching and sessions are available; unsupported browser actions return typed errors. Check isError before relying on results.",
-            )
+        server_config()
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(SUPPORTED_PROTOCOL_VERSIONS)
+    }
+
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        Ok(discover_result().clone())
     }
 
     async fn list_tools(
@@ -1095,13 +1216,47 @@ mod tests {
 
     #[test]
     fn cached_tools_list_and_lookup_match_catalog() {
-        let expected =
-            serde_json::to_string(&ListToolsResult::with_all_items(all_tools().to_vec())).unwrap();
+        let result = list_tools_result();
+        let expected = serde_json::to_string(result).unwrap();
         assert_eq!(list_tools_json().as_ref(), expected);
         assert_eq!(list_tools_json_bytes(), expected.as_bytes());
+        assert_eq!(result.ttl_ms, Some(CATALOG_CACHE_TTL_MS));
+        assert_eq!(result.cache_scope, Some(CacheScope::Public));
+        assert_eq!(
+            result
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("io.rustscrapling/catalogOrder"))
+                .and_then(Value::as_str),
+            Some("canonical")
+        );
+        // Verify deterministic canonical lexicographical ordering.
+        let names: Vec<&str> = result.tools.iter().map(|t| t.name.as_ref()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            names, sorted,
+            "tools/list must be in canonical sorted order"
+        );
         for tool in all_tools() {
             let found = tool_by_name(tool.name.as_ref()).expect("tool_by_name must find all tools");
             assert_eq!(found.name, tool.name);
+            let ann = tool
+                .annotations
+                .as_ref()
+                .expect("every tool must declare ToolAnnotations");
+            assert!(ann.read_only_hint.is_some(), "{} readOnlyHint", tool.name);
+            assert!(
+                ann.destructive_hint.is_some(),
+                "{} destructiveHint",
+                tool.name
+            );
+            assert!(
+                ann.idempotent_hint.is_some(),
+                "{} idempotentHint",
+                tool.name
+            );
+            assert!(ann.open_world_hint.is_some(), "{} openWorldHint", tool.name);
         }
         assert!(tool_by_name("nonexistent_tool").is_none());
         // Verify browser_actions oneOf compiled to an O(1) type discriminator.
