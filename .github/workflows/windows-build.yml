@@ -62,8 +62,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "--help failed with $LASTEXITCODE" }
           $page = Join-Path $env:RUNNER_TEMP "windows-check.html"
           '<html><body><main><article><h1>Windows check</h1><p class="note">Local file extraction on Windows.</p></article></main></body></html>' | Set-Content -Path $page -Encoding utf8
-          $markdown = (& $exe md $page --format md) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "md failed with $LASTEXITCODE" }
+          $markdown = (& $exe auto $page --format md) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "auto md failed with $LASTEXITCODE" }
           if ($markdown -notmatch "Windows check") { throw "md output did not contain the page heading" }
           $text = (& $exe select $page --css "h1::text" --format text) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw "select failed with $LASTEXITCODE" }
@@ -76,10 +76,10 @@ jobs:
         shell: pwsh
         run: |
           $exe = Join-Path $PWD "target\release\rustscrapling.exe"
-          $out = (& $exe get https://example.com --format json) -join "`n"
+          $out = (& $exe auto --tier http https://example.com --format json) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw "HTTPS get failed with $LASTEXITCODE" }
           if ($out -notmatch "Example Domain") { throw "unexpected page: $out" }
-          & $exe get https://self-signed.badssl.com/ 2>$null | Out-Null
+          & $exe auto --tier http https://self-signed.badssl.com/ 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) { throw "a self-signed certificate was accepted" }
           exit 0
       - name: Unit tests of browser installation and discovery
@@ -99,7 +99,7 @@ jobs:
           try {
             Start-Sleep -Seconds 3
             # No --obscura-path: the installed Obscura has to be found by itself.
-            $out = (& $exe fetch http://127.0.0.1:8762/ --format json) -join "`n"
+            $out = (& $exe auto --tier browser http://127.0.0.1:8762/ --format json) -join "`n"
             if ($LASTEXITCODE -ne 0) { throw "fetch failed with $LASTEXITCODE" }
             Write-Host $out
             if ($out -notmatch "rendered-by-js") { throw "the page was not rendered by Obscura" }
