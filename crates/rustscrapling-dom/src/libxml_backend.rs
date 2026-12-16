@@ -19,11 +19,11 @@
 use crate::{intern_attr, intern_tag, AttrList, Dom, DomStr, NodeId};
 use libxml::bindings::{
     htmlCreateMemoryParserCtxt, htmlCtxtUseOptions, htmlFreeParserCtxt, htmlParseDocument,
-    htmlParserOption_HTML_PARSE_COMPACT, htmlParserOption_HTML_PARSE_HUGE,
-    htmlParserOption_HTML_PARSE_NOBLANKS, htmlParserOption_HTML_PARSE_NOERROR,
-    htmlParserOption_HTML_PARSE_NOWARNING, htmlParserOption_HTML_PARSE_RECOVER, xmlChar,
-    xmlCharEncoding_XML_CHAR_ENCODING_UTF8, xmlInitParser, xmlSAXHandler, xmlSwitchEncoding,
-    xmlSwitchEncodingName,
+    htmlParserOption_HTML_PARSE_COMPACT, htmlParserOption_HTML_PARSE_NOBLANKS,
+    htmlParserOption_HTML_PARSE_NOERROR, htmlParserOption_HTML_PARSE_NOWARNING,
+    htmlParserOption_HTML_PARSE_RECOVER, xmlChar, xmlCharEncoding_XML_CHAR_ENCODING_UTF8,
+    xmlFindCharEncodingHandler, xmlInitParser, xmlParserOption_XML_PARSE_HUGE, xmlSAXHandler,
+    xmlSwitchEncoding, xmlSwitchToEncoding,
 };
 use std::borrow::Cow;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -497,7 +497,7 @@ fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
         | htmlParserOption_HTML_PARSE_NOBLANKS
         | htmlParserOption_HTML_PARSE_COMPACT) as c_int;
     if opts.huge_tree {
-        flags |= htmlParserOption_HTML_PARSE_HUGE as c_int;
+        flags |= xmlParserOption_XML_PARSE_HUGE as c_int;
     }
 
     unsafe {
@@ -516,7 +516,10 @@ fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
             if enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8") {
                 xmlSwitchEncoding(ctxt, xmlCharEncoding_XML_CHAR_ENCODING_UTF8);
             } else if let Ok(c_enc) = CString::new(enc) {
-                xmlSwitchEncodingName(ctxt, c_enc.as_ptr());
+                let handler = xmlFindCharEncodingHandler(c_enc.as_ptr());
+                if !handler.is_null() {
+                    xmlSwitchToEncoding(ctxt, handler);
+                }
             }
         }
 

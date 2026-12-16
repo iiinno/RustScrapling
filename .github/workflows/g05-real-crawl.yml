@@ -260,9 +260,9 @@ jobs:
           for profile in default chrome_147 chrome_142 chrome_131 firefox_135; do
             for url in "https://www.w3.org/" "https://www.w3.org/TR/html52/"; do
               if [ "$profile" = default ]; then
-                out="$(target/release/rustscrapling get "$url" --format json 2>&1 || true)"
+                out="$(target/release/rustscrapling auto --tier http "$url" --format json 2>&1 || true)"
               else
-                out="$(target/release/rustscrapling get "$url" --impersonate "$profile" --format json 2>&1 || true)"
+                out="$(target/release/rustscrapling auto --tier http "$url" --impersonate "$profile" --format json 2>&1 || true)"
               fi
               line="$(printf '%s' "$out" | python3 -B -c '
           import json, sys
