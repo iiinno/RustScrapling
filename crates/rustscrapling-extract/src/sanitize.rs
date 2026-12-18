@@ -2721,6 +2721,42 @@ pub(crate) fn extract_element_math_latex(dom: &Dom, id: NodeId) -> Option<(Strin
     }
 }
 
+/// Whether a kept `<table>` sits anywhere below `id`.
+fn contains_table(dom: &Dom, excluded: &Exclusions, id: NodeId) -> bool {
+    let mut stack: Vec<NodeId> = dom.children(id).to_vec();
+    while let Some(cur) = stack.pop() {
+        if excluded.contains(cur) || !dom.node(cur).is_element() {
+            continue;
+        }
+        if dom.node(cur).tag == "table" {
+            return true;
+        }
+        stack.extend_from_slice(dom.children(cur));
+    }
+    false
+}
+
+/// A table that arranges the page rather than data: it holds other tables and
+/// has no header cell of its own. A pipe table cannot nest, so its cells are
+/// rendered as blocks and the inner tables keep their own grids.
+fn is_layout_table(dom: &Dom, excluded: &Exclusions, table_id: NodeId) -> bool {
+    let has_own_header = || {
+        let mut stack: Vec<NodeId> = dom.children(table_id).to_vec();
+        while let Some(cur) = stack.pop() {
+            if excluded.contains(cur) || !dom.node(cur).is_element() {
+                continue;
+            }
+            match dom.node(cur).tag.as_ref() {
+                "th" => return true,
+                "thead" | "tbody" | "tfoot" | "tr" => stack.extend_from_slice(dom.children(cur)),
+                _ => {}
+            }
+        }
+        false
+    };
+    contains_table(dom, excluded, table_id) && !has_own_header()
+}
+
 /// Render an HTML `<table>` to a rectangular Markdown pipe table with full
 /// `colspan` and `rowspan` expansion so no cells are silently dropped.
 fn render_markdown_table_grid(
@@ -2817,6 +2853,16 @@ fn render_markdown_table_grid(
                 text: cell_md,
                 is_th: tag == "th",
             };
+            // A cell holding a whole table fills only its first slot: copying
+            // it into every spanned slot multiplies at each nesting level.
+            let spanned = if colspan * rowspan > 1 && contains_table(dom, excluded, cell_id) {
+                MdGridCell {
+                    text: String::new(),
+                    is_th: entry.is_th,
+                }
+            } else {
+                entry.clone()
+            };
             for r_off in 0..rowspan {
                 let tr = r_idx + r_off;
                 while grid.len() <= tr {
@@ -2829,7 +2875,9 @@ fn render_markdown_table_grid(
                 }
                 for c_off in 0..colspan {
                     if grid[tr][c_idx + c_off].is_none() {
-                        grid[tr][c_idx + c_off] = Some(entry.clone());
+                        let first = r_off == 0 && c_off == 0;
+                        let cell = if first { &entry } else { &spanned };
+                        grid[tr][c_idx + c_off] = Some(cell.clone());
                     }
                 }
             }
@@ -2915,10 +2963,6 @@ fn render_table_cell_md(
     let mut parts = Vec::new();
     for &child in dom.children(cell_id) {
         if excluded.contains(child) {
-            continue;
-        }
-        let node = dom.node(child);
-        if node.kind == NodeKind::Element && node.tag.as_ref() == "table" {
             continue;
         }
         let rendered = dom_to_markdown_with_base(dom, excluded, child, base_url);
@@ -3412,15 +3456,35 @@ pub(crate) fn dom_to_markdown_with_base(
                         stack.push(Frame::CloseQ);
                     }
                     "table" => {
-                        if let Some(table_md) =
+                        let grid = if is_layout_table(dom, excluded, cur) {
+                            None
+                        } else {
                             render_markdown_table_grid(dom, excluded, cur, base_url)
-                        {
-                            w.push_block_break(2);
+                        };
+                        w.push_block_break(2);
+                        if let Some(table_md) = grid {
+                            for &child in dom.children(cur) {
+                                if dom.node(child).tag == "caption" && !excluded.contains(child) {
+                                    let caption =
+                                        dom_to_markdown_with_base(dom, excluded, child, base_url);
+                                    if !caption.is_empty() {
+                                        w.flush_breaks();
+                                        w.out.push_str(&caption);
+                                        w.push_block_break(2);
+                                    }
+                                }
+                            }
                             w.flush_breaks();
                             w.out.push_str(&table_md);
                             w.push_block_break(2);
+                            continue;
                         }
-                        continue;
+                        stack.push(Frame::CloseBlock(2));
+                    }
+                    // Reached only below a table that has no grid of its own.
+                    "caption" | "tr" | "td" | "th" => {
+                        w.push_block_break(2);
+                        stack.push(Frame::CloseBlock(2));
                     }
                     _ => {}
                 }
@@ -3452,6 +3516,80 @@ fn push_usize(mut n: usize, out: &mut String) {
     }
     // SAFETY: `buf[i..]` contains only ASCII digits `'0'..='9'`.
     out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+#[cfg(test)]
+mod nested_table_tests {
+    /// Hacker News shape: the page is one table, the stories are another one
+    /// inside its cell (#479).
+    #[test]
+    fn layout_table_keeps_the_tables_inside_its_cells() {
+        let md = crate::markdown(
+            r#"<body><center><table id="main">
+              <tr><td><table><tr><td><a href="https://example.com/nav">Nav</a></td></tr></table></td></tr>
+              <tr><td><table>
+                <tr><td>1.</td><td><a href="https://example.com/1">First story</a></td></tr>
+                <tr><td>2.</td><td><a href="https://example.com/2">Second story</a></td></tr>
+              </table></td></tr>
+              <tr><td>Footer links</td></tr>
+            </table></center></body>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            md,
+            "| [Nav](https://example.com/nav) |\n\n\
+             | 1. | [First story](https://example.com/1) |\n\
+             | 2. | [Second story](https://example.com/2) |\n\n\
+             Footer links"
+        );
+    }
+
+    #[test]
+    fn article_in_a_layout_cell_keeps_its_data_table_and_headings() {
+        let md = crate::markdown(
+            "<body><table><tr><td><h1>お知らせ</h1><p>一つ目の段落。</p>\
+             <table><tr><th>日付</th><th>内容</th></tr><tr><td>12月18日</td><td>説明会</td></tr></table>\
+             <p>二つ目の段落。</p></td></tr></table></body>",
+        )
+        .unwrap();
+        assert_eq!(
+            md,
+            "# お知らせ\n\n一つ目の段落。\n\n\
+             | 日付 | 内容 |\n| --- | --- |\n| 12月18日 | 説明会 |\n\n\
+             二つ目の段落。"
+        );
+    }
+
+    /// A table with header cells stays a grid; the inner table's text moves
+    /// into its cell, once, however many columns the cell spans.
+    #[test]
+    fn data_table_keeps_its_grid_and_the_inner_table_text() {
+        for wrap in [("", ""), ("<div>", "</div>")] {
+            let md = crate::markdown(&format!(
+                "<body><table><tr><th>Key</th><th>Value</th><th>Note</th></tr>\
+                 <tr><td>Ports</td><td colspan=\"2\">{}<table><tr><td>inner-a</td><td>inner-b</td></tr></table>{}</td></tr>\
+                 </table></body>",
+                wrap.0, wrap.1
+            ))
+            .unwrap();
+            assert!(
+                md.starts_with("| Key | Value | Note |\n| --- | --- | --- |\n| Ports |"),
+                "{md}"
+            );
+            assert_eq!(md.matches("inner-a").count(), 1, "{md}");
+            assert_eq!(md.matches("inner-b").count(), 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn caption_is_kept_above_the_grid() {
+        let md = crate::markdown(
+            "<body><table><caption>Opening hours</caption>\
+             <tr><th>Day</th></tr><tr><td>Monday</td></tr></table></body>",
+        )
+        .unwrap();
+        assert_eq!(md, "Opening hours\n\n| Day |\n| --- |\n| Monday |");
+    }
 }
 
 #[cfg(test)]
