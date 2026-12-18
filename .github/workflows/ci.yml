@@ -160,7 +160,8 @@ jobs:
           test -x "$RUSTSCRAPLING_OBSCURA_PATH"
           cargo +stable test -p rustscrapling-mcp --test obscura_cdp_e2e --locked -- --nocapture
       - name: Run workspace unit and integration tests
-        run: cargo +stable test --workspace --lib --tests --locked
+        # One failing test binary must not hide the failures behind it (#481).
+        run: cargo +stable test --workspace --lib --tests --locked --no-fail-fast
       - name: Clippy, including binaries and integration tests
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - name: Build CLI for real process tests
