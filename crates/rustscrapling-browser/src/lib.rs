@@ -83,7 +83,10 @@ pub use state::{
     MAX_STATE_ORIGINS,
 };
 pub use transport::{BrowserError, CdpEvent};
-pub use waf::{detect_waf_body, solve_waf_challenge, WafChallengeVendor, WafSolveStrategy};
+pub use waf::{
+    detect_waf_body, has_aws_waf_challenge_markers, solve_waf_challenge, WafChallengeVendor,
+    WafSolveStrategy,
+};
 
 pub(crate) use network::{
     classify_request_type, is_empty_response, redact_network_url, sanitized_api_body,

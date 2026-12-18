@@ -990,9 +990,7 @@ fn body_has_waf_bot_marker_lc(body_lc: &str, body_len: usize, is_akamai_header: 
     {
         return true;
     }
-    if body_lc.contains("awswaf")
-        && (body_lc.contains("challenge.js") || body_lc.contains("gokuprops"))
-    {
+    if rustscrapling_browser::has_aws_waf_challenge_markers(body_lc) {
         return true;
     }
     (body_lc.contains("/cdn-cgi/challenge-platform/")
@@ -1091,11 +1089,7 @@ pub(crate) fn has_waf_or_bot_wall_markers(
         }
         let is_aws_cf = has_nonempty_header(headers, "x-amz-cf-id")
             || has_nonempty_header(headers, "x-amzn-requestid");
-        is_aws_cf
-            && (body_lc.contains("awswaf")
-                || body_lc.contains("challenge.js")
-                || body_lc.contains("gokuprops")
-                || body_lc.contains("human verification"))
+        is_aws_cf && body_lc.contains("human verification")
     })
 }
 

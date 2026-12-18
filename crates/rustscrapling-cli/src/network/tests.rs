@@ -1453,6 +1453,38 @@ fn l6_01_remaining_browser_budget_preserves_headroom_without_starvation() {
 }
 
 #[test]
+fn aws_waf_integration_sdk_on_an_ordinary_page_is_not_a_bot_wall() {
+    let headers = vec![
+        ("Content-Type".into(), "text/html; charset=utf-8".into()),
+        ("x-amz-cf-id".into(), "abc==".into()),
+    ];
+    // note.com serves its articles with AWS WAF's integration SDK preloaded.
+    let page = format!(
+        "<!doctype html><html><head><link rel=\"preload\" \
+         href=\"https://0123.edge.sdk.awswaf.com/0123/4567/challenge.js\" as=\"script\"></head>\
+         <body><main><h1>Articles</h1><p>{}</p></main></body></html>",
+        "Writers publish their work here every day. ".repeat(40)
+    );
+    let url = "https://note.example.com/";
+    assert!(!is_post_escalation_bot_wall(
+        200,
+        &headers,
+        page.as_bytes(),
+        url
+    ));
+
+    let challenge = "<!doctype html><html><head><script>window.gokuProps = {};</script>\
+         <script src=\"https://0123.4567.ap-northeast-1.token.awswaf.com/0123/challenge.js\"></script>\
+         </head><body><div id=\"challenge-container\"></div></body></html>";
+    assert!(is_post_escalation_bot_wall(
+        200,
+        &headers,
+        challenge.as_bytes(),
+        url
+    ));
+}
+
+#[test]
 fn l6_01_cloudflare_jsd_beacon_on_solved_200_page_is_not_bot_wall() {
     let cf_headers = vec![
         ("Content-Type".into(), "text/html; charset=utf-8".into()),
