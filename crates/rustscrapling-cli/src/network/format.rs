@@ -565,6 +565,7 @@ pub(crate) fn emit_output(
                             "metadata",
                             "extraction",
                             "limitbreak",
+                            "stages_ms",
                         ] {
                             obj.remove(key);
                         }

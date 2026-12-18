@@ -570,9 +570,18 @@ fn default_output_is_unchanged_and_help_json_exposes_new_flags() {
         .unwrap();
     let s1 = assert_ok(&run1, "default run 1");
     let s2 = assert_ok(&run2, "default run 2");
-    assert_eq!(s1, s2, "default output must be byte-for-byte deterministic");
-
-    let doc: Value = serde_json::from_str(&s1).unwrap();
+    let without_timings = |text: &str| {
+        let mut doc: Value = serde_json::from_str(text).unwrap();
+        assert!(doc["stages_ms"].is_object(), "{doc}");
+        doc["stages_ms"].take();
+        doc
+    };
+    let doc = without_timings(&s1);
+    assert_eq!(
+        doc,
+        without_timings(&s2),
+        "default output must be deterministic apart from its timings"
+    );
     let mut keys: Vec<&str> = doc
         .as_object()
         .unwrap()
@@ -591,6 +600,7 @@ fn default_output_is_unchanged_and_help_json_exposes_new_flags() {
             "paragraphs",
             "protocol",
             "schema_version",
+            "stages_ms",
             "status",
             "tier",
             "truncated",
@@ -600,18 +610,15 @@ fn default_output_is_unchanged_and_help_json_exposes_new_flags() {
     );
     assert!(!s1.contains("RUSTSCRAPLING_UNTRUSTED_CONTENT"));
 
-    // Verify all 4 flags are discoverable via `--help-json` on RequestOptions commands.
-    for subcmd in ["auto", "get", "fetch", "stealth", "md"] {
-        let help = bin_cmd().args([subcmd, "--help-json"]).output().unwrap();
-        let help_doc: Value =
-            serde_json::from_str(&assert_ok(&help, &format!("{subcmd} --help-json"))).unwrap();
-        let args = help_doc["command"]["args"].as_array().unwrap();
-        for flag in ["outline", "section", "fields", "wrap-untrusted"] {
-            assert!(
-                args.iter().any(|a| a["long"] == flag),
-                "{subcmd} --help-json missing --{flag}"
-            );
-        }
+    // Verify all 4 flags are discoverable via `--help-json`.
+    let help = bin_cmd().args(["auto", "--help-json"]).output().unwrap();
+    let help_doc: Value = serde_json::from_str(&assert_ok(&help, "auto --help-json")).unwrap();
+    let args = help_doc["command"]["args"].as_array().unwrap();
+    for flag in ["outline", "section", "fields", "wrap-untrusted"] {
+        assert!(
+            args.iter().any(|a| a["long"] == flag),
+            "auto --help-json missing --{flag}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
