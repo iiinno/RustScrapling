@@ -115,6 +115,15 @@ fn temp_cache_path(tag: &str) -> std::path::PathBuf {
     ))
 }
 
+fn attempt_channels(doc: &Value) -> Vec<String> {
+    doc["attempts"]
+        .as_array()
+        .expect("attempts array")
+        .iter()
+        .map(|a| a["channel"].as_str().expect("channel name").to_owned())
+        .collect()
+}
+
 #[test]
 fn read_ladder_fxembed_v2_to_v1_to_syndication_and_untrusted_wrapping() {
     let bin = env!("CARGO_BIN_EXE_rustscrapling");
@@ -247,7 +256,10 @@ fn read_ladder_fxembed_v2_to_v1_to_syndication_and_untrusted_wrapping() {
     );
     let j2: Value = serde_json::from_slice(&out2.stdout).expect("json v1");
     assert_eq!(j2["channel"], "fxembed_v1");
-    assert_eq!(j2["attempts"].as_array().unwrap().len(), 2);
+    // The backup channels race once v2 fails, so a loser may be listed as well.
+    let channels2 = attempt_channels(&j2);
+    assert_eq!(channels2.first().unwrap(), "fxembed_v2");
+    assert_eq!(channels2.last().unwrap(), "fxembed_v1");
     assert!(j2["post"]["text"]
         .as_str()
         .unwrap()
@@ -276,7 +288,9 @@ fn read_ladder_fxembed_v2_to_v1_to_syndication_and_untrusted_wrapping() {
     let j3: Value = serde_json::from_slice(&out3.stdout).expect("json syndication");
     assert_eq!(j3["channel"], "syndication");
     assert_eq!(j3["untrusted_markers_escaped"], 1);
-    assert_eq!(j3["attempts"].as_array().unwrap().len(), 3);
+    let channels3 = attempt_channels(&j3);
+    assert_eq!(channels3.first().unwrap(), "fxembed_v2");
+    assert_eq!(channels3.last().unwrap(), "syndication");
     let t3 = j3["post"]["text"].as_str().unwrap();
     assert!(!t3.contains('\u{0000}'));
     assert!(t3.contains("<<<_ESCAPED_END_RUSTSCRAPLING_UNTRUSTED_CONTENT>>>"));
@@ -670,6 +684,8 @@ fn search_parallel_local_site_x_and_fxembed_fallback_and_total_failure() {
             "search",
             "沼津",
             "--direct",
+            "--yahoo-realtime-url",
+            &fx_503.base_url,
             "--nitter-instances",
             &nitter_cf.base_url,
             "--provider-url",
@@ -698,6 +714,8 @@ fn search_parallel_local_site_x_and_fxembed_fallback_and_total_failure() {
             "search",
             "沼津",
             "--direct",
+            "--yahoo-realtime-url",
+            &fx_503.base_url,
             "--no-local-search",
             "--nitter-instances",
             &nitter_cf.base_url,
@@ -726,6 +744,8 @@ fn search_parallel_local_site_x_and_fxembed_fallback_and_total_failure() {
             "search",
             "沼津",
             "--direct",
+            "--yahoo-realtime-url",
+            &fx_503.base_url,
             "--no-local-search",
             "--nitter-instances",
             &nitter_cf.base_url,

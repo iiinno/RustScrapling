@@ -176,11 +176,17 @@ fn user_pinned_version_installs_records_and_is_used() {
         .args(["shell", "-c", "fetch http://127.0.0.1:9/"])
         .env("RUSTSCRAPLING_BROWSERS_PATH", &dir)
         .env_remove("RUSTSCRAPLING_CHROME_PATH")
+        .env_remove("RUSTSCRAPLING_OBSCURA_PATH")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let error: Value = serde_json::from_str(stderr.lines().next().unwrap()).unwrap();
-    assert_eq!(error["error"]["kind"], "browser", "{stderr}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Chrome exited before opening a CDP port")),
+        "{stderr}"
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 

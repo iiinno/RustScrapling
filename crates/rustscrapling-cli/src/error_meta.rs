@@ -385,6 +385,9 @@ impl<'a> InvocationContext<'a> {
     fn is_http_only_command(&self) -> bool {
         match self.subcommand {
             Some("get" | "post" | "put" | "delete" | "md" | "scrape") => true,
+            Some("auto") => self
+                .auto_tier
+                .is_some_and(|tier| tier.eq_ignore_ascii_case("http")),
             Some("extract") => matches!(
                 self.nested_subcommand,
                 Some("get" | "post" | "put" | "delete")
