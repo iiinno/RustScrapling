@@ -262,7 +262,7 @@ fn research_multilang_parallel_dedup_and_lang_tags() {
     );
     // Shared URL must be deduplicated across ja and en
     assert_eq!(
-        stdout.matches("Shared Spec").count(),
+        stdout.matches("# Shared Spec").count(),
         1,
         "shared URL should be emitted once: stdout={stdout}"
     );

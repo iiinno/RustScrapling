@@ -1,7 +1,7 @@
-//! The CLI browser lane is Obscura with Chrome behind it (`BrowserLadder` in
-//! `rustscrapling-fetch`). A primary engine that cannot start must be recorded
-//! in the receipt's `protocol` field as `fallback=chrome`, and the page the
-//! fallback rendered must be the one returned.
+//! One-shot commands drive Chrome directly. An Obscura that is merely present
+//! is not used without `RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK=1` (#454), so it
+//! must neither fail the fetch nor show up as an engine switch in the
+//! receipt's `protocol` field.
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -80,7 +80,7 @@ fn chrome() -> Option<PathBuf> {
 }
 
 #[test]
-fn an_unstartable_primary_is_recorded_as_a_chrome_fallback() {
+fn an_installed_obscura_is_not_used_without_the_opt_in() {
     let Some(chrome) = chrome() else {
         eprintln!("Chrome not available; ladder fallback E2E skipped");
         return;
@@ -88,14 +88,15 @@ fn an_unstartable_primary_is_recorded_as_a_chrome_fallback() {
     let port = serve();
     let root = std::env::temp_dir().join(format!("rs-ladder-{}", std::process::id()));
     std::fs::create_dir_all(&root).expect("create the fixture directory");
-    // A regular file that is not executable: `obscura serve` cannot start, and
-    // the failure is immediate rather than a ready-file timeout.
+    // A regular file that is not executable: using it would fail at once.
     let stub = root.join("obscura-stub");
     std::fs::write(&stub, b"this is not an executable").expect("write the stub");
     let url = format!("http://127.0.0.1:{port}/article");
     let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             &url,
             "--format",
             "json",
@@ -105,6 +106,7 @@ fn an_unstartable_primary_is_recorded_as_a_chrome_fallback() {
         ])
         .env("RUSTSCRAPLING_OBSCURA_PATH", &stub)
         .env("RUSTSCRAPLING_CHROME_PATH", &chrome)
+        .env_remove("RUSTSCRAPLING_ALLOW_OBSCURA_FALLBACK")
         .output()
         .expect("run the CLI");
     let _ = std::fs::remove_dir_all(&root);
@@ -114,9 +116,7 @@ fn an_unstartable_primary_is_recorded_as_a_chrome_fallback() {
         String::from_utf8_lossy(&output.stderr)
     );
     let receipt: Value = serde_json::from_slice(&output.stdout).expect("a JSON receipt");
-    let protocol = receipt["protocol"].as_str().unwrap_or_default();
-    assert!(protocol.contains("fallback=chrome"), "{receipt}");
-    assert!(protocol.contains("reason=unavailable"), "{receipt}");
+    assert_eq!(receipt["protocol"], "CDP", "{receipt}");
     assert_eq!(receipt["status"], 200, "{receipt}");
     let text = receipt["content"]["text"].as_str().unwrap_or_default();
     assert!(text.contains("Ladder fixture"), "{receipt}");
@@ -133,7 +133,9 @@ fn a_pinned_engine_is_never_switched() {
     let executable = chrome.display().to_string();
     let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args([
-            "fetch",
+            "auto",
+            "--tier",
+            "browser",
             &url,
             "--format",
             "json",
