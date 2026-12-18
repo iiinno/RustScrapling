@@ -990,9 +990,7 @@ fn body_has_waf_bot_marker_lc(body_lc: &str, body_len: usize, is_akamai_header: 
     {
         return true;
     }
-    if body_lc.contains("awswaf")
-        && (body_lc.contains("challenge.js") || body_lc.contains("gokuprops"))
-    {
+    if rustscrapling_browser::has_aws_waf_challenge_markers(body_lc) {
         return true;
     }
     (body_lc.contains("/cdn-cgi/challenge-platform/")
@@ -1091,11 +1089,7 @@ pub(crate) fn has_waf_or_bot_wall_markers(
         }
         let is_aws_cf = has_nonempty_header(headers, "x-amz-cf-id")
             || has_nonempty_header(headers, "x-amzn-requestid");
-        is_aws_cf
-            && (body_lc.contains("awswaf")
-                || body_lc.contains("challenge.js")
-                || body_lc.contains("gokuprops")
-                || body_lc.contains("human verification"))
+        is_aws_cf && body_lc.contains("human verification")
     })
 }
 
@@ -1277,6 +1271,16 @@ pub(crate) fn classify_auto_http_response(
         AutoHttpEscalation::EscalateBrowser("js_shell")
     } else {
         AutoHttpEscalation::StayHttp
+    }
+}
+
+/// The HTTP fast path's outcome as an entry of a failure's `attempts`. The
+/// fetcher only saw the browser tier, so it cannot list this one itself.
+fn http_tier_attempt(trace: TierAttemptTrace) -> rustscrapling_fetch::TierAttempt {
+    rustscrapling_fetch::TierAttempt {
+        tier: "http".to_owned(),
+        ms: trace.elapsed_ms,
+        kind: trace.outcome,
     }
 }
 
@@ -1794,6 +1798,7 @@ pub(crate) fn auto_http_fast_path_eligible(
                     t.eq_ignore_ascii_case("browser") || t.eq_ignore_ascii_case("headed")
                 })
                 || !pb.spec.alternates.is_empty()
+                || !pb.spec.headers.is_empty()
             {
                 return false;
             }
@@ -2563,6 +2568,9 @@ fn execute_tier_inner(
                         if let Some(hint) = hitl_hint {
                             err.hint = hint;
                         }
+                        if let Some(trace) = pre_browser_trace {
+                            err.attempts.insert(0, http_tier_attempt(trace));
+                        }
                         return Err(map_fetch_err(err));
                     }
                     if handoff_eligible
@@ -2625,6 +2633,20 @@ fn execute_tier_inner(
                             thin.tier_attempts.push(trace);
                         }
                         return Ok((thin, None));
+                    }
+                    // Without a usable browser the HTTP tier's own verdict is
+                    // the answer, as it is when no browser is configured.
+                    let mut err = match defect_fallback {
+                        Some(defect) if err.kind == FetchErrorKind::BrowserUnavailable => {
+                            let mut defect = defect;
+                            defect.attempts = err.attempts;
+                            defect.final_url = defect.final_url.or(err.final_url);
+                            defect
+                        }
+                        _ => err,
+                    };
+                    if let Some(trace) = pre_browser_trace {
+                        err.attempts.insert(0, http_tier_attempt(trace));
                     }
                     Err(map_fetch_err(err))
                 }

@@ -54,7 +54,9 @@ fn run(args: &[&str], public_only: Option<&str>, extra: &[(&str, &str)]) -> Outp
 }
 
 fn error_of(output: &Output) -> Value {
-    serde_json::from_slice(&output.stderr)
+    // An explicit `--obscura-path` prints a deprecation notice before the error.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    serde_json::from_str(stderr.lines().last().unwrap_or_default())
         .or_else(|_| serde_json::from_slice(&output.stdout))
         .unwrap_or_else(|_| {
             panic!(

@@ -340,7 +340,12 @@ fn subreddit_fallback_classifies_gandalf_bot_wall_and_rotates_to_healthy_redlib(
 
 #[test]
 fn search_429_demotes_without_retry_through_cloudflare_to_arctic_shift() {
-    let rss_429 = MockServer::start(|_| {
+    let search_rss_hits = Arc::new(AtomicUsize::new(0));
+    let search_rss_hits_srv = Arc::clone(&search_rss_hits);
+    let rss_429 = MockServer::start(move |path| {
+        if path.contains("search.rss") {
+            search_rss_hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
         (
             429,
             vec![("Retry-After".into(), "60".into())],
@@ -416,9 +421,10 @@ fn search_429_demotes_without_retry_through_cloudflare_to_arctic_shift() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Crucial: search.rss received 429 and MUST NOT retry.
+    // Crucial: search.rss received 429 and MUST NOT retry. The same host also
+    // serves the separate search.json channel, which is not counted here.
     assert_eq!(
-        rss_429.hit_count(),
+        search_rss_hits.load(Ordering::SeqCst),
         1,
         "429 on search.rss must demote immediately with zero retries"
     );

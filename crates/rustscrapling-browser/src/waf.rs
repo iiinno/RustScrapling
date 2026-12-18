@@ -130,6 +130,17 @@ impl fmt::Display for WafChallengeVendor {
     }
 }
 
+/// Whether an already lowercased HTML body is an AWS WAF challenge or CAPTCHA
+/// page. Ordinary pages load the application integration SDK from
+/// `*.edge.sdk.awswaf.com/.../challenge.js` (note.com does), so neither the
+/// `awswaf` name nor that script is evidence of a challenge.
+pub fn has_aws_waf_challenge_markers(lower: &str) -> bool {
+    lower.contains("aws-waf-captcha")
+        || lower.contains("token.awswaf.com")
+        || lower.contains("captcha.awswaf.com")
+        || lower.contains("gokuprops")
+}
+
 /// Inspect rendered HTML body content for a WAF challenge or block page.
 ///
 /// Returns `None` for normal rendered content (including ordinary pages that
@@ -179,13 +190,7 @@ pub fn detect_waf_body(html: &str) -> Option<WafChallengeVendor> {
         }
 
         // 3. AWS WAF
-        if lower.contains("aws-waf-captcha")
-            || lower.contains("token.awswaf.com")
-            || (lower.contains("awswaf")
-                && (lower.contains("challenge")
-                    || lower.contains("captcha")
-                    || lower.contains("verify")))
-        {
+        if has_aws_waf_challenge_markers(lower) {
             return Some(WafChallengeVendor::AwsWaf);
         }
 
@@ -687,6 +692,20 @@ mod tests {
             (
                 "<html><body><main>Normal article content after challenge cleared.</main></body></html>",
                 None,
+            ),
+            // note.com: an ordinary page that loads AWS WAF's application
+            // integration SDK to obtain tokens for its own API calls.
+            (
+                "<html><head><link rel=\"preload\" href=\"https://0123.edge.sdk.awswaf.com/0123/4567/challenge.js\" as=\"script\"></head><body><main>Articles to verify</main><script>\"AwsWafChallengeScriptProvider\"</script></body></html>",
+                None,
+            ),
+            (
+                "<html><script src='https://0123.4567.us-east-1.captcha.awswaf.com/captcha.js'></script></html>",
+                Some(WafChallengeVendor::AwsWaf),
+            ),
+            (
+                "<html><script>window.gokuProps = {};</script><div id='challenge-container'></div></html>",
+                Some(WafChallengeVendor::AwsWaf),
             ),
         ];
 
