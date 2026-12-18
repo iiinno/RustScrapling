@@ -178,7 +178,15 @@ fn bot_check_and_empty_pages_fail_uniformly_across_all_formats_and_commands() {
     // 5. Body-less success responses (204 No Content, DELETE) must succeed.
     let no_content_url = format!("{base}/no-content");
     for format in ["json", "ndjson", "md", "text", "html"] {
-        let output = run_cli(&["delete", &no_content_url, "--direct", "--format", format]);
+        let output = run_cli(&[
+            "auto",
+            "--method",
+            "DELETE",
+            &no_content_url,
+            "--direct",
+            "--format",
+            format,
+        ]);
         assert!(
             output.status.success(),
             "delete 204 --format {format} should succeed, stderr={}",

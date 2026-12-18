@@ -249,7 +249,9 @@ fn playbooks_are_standard_and_limitbreak_toggles_cleanly_via_flag_and_env() {
 
     // Enabling via environment variables.
     let via_env = parse_ok(&run_cli(
-        &["get", &url, "--direct", "--format", "json"],
+        &[
+            "auto", "--tier", "http", &url, "--direct", "--format", "json",
+        ],
         &state,
         &[
             ("RUSTSCRAPLING_LIMITBREAK", "1"),

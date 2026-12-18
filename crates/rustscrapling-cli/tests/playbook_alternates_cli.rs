@@ -8,18 +8,21 @@ fn spawn_amp_server() -> String {
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let mut buf = [0u8; 4096];
-            let Ok(n) = stream.read(&mut buf) else {
-                continue;
-            };
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("/");
-            let (status, reason, body) = match path {
+            // Chrome keeps a spare connection open without sending a request,
+            // so each connection needs its own thread.
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, reason, body) = match path {
                 "/article" => (
                     403,
                     "Forbidden",
@@ -35,11 +38,12 @@ fn spawn_amp_server() -> String {
                 ),
                 _ => (404, "Not Found", "not found".to_owned()),
             };
-            let resp = format!(
+                let resp = format!(
                 "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(resp.as_bytes());
+            });
         }
     });
     format!("http://127.0.0.1:{}", addr.port())
