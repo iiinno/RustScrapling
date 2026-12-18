@@ -19,11 +19,11 @@
 use crate::{intern_attr, intern_tag, AttrList, Dom, DomStr, NodeId};
 use libxml::bindings::{
     htmlCreateMemoryParserCtxt, htmlCtxtUseOptions, htmlFreeParserCtxt, htmlParseDocument,
-    htmlParserOption_HTML_PARSE_COMPACT, htmlParserOption_HTML_PARSE_NOBLANKS,
-    htmlParserOption_HTML_PARSE_NOERROR, htmlParserOption_HTML_PARSE_NOWARNING,
-    htmlParserOption_HTML_PARSE_RECOVER, xmlChar, xmlCharEncoding_XML_CHAR_ENCODING_UTF8,
-    xmlFindCharEncodingHandler, xmlInitParser, xmlParserOption_XML_PARSE_HUGE, xmlSAXHandler,
-    xmlSwitchEncoding, xmlSwitchToEncoding,
+    htmlParserOption_HTML_PARSE_COMPACT, htmlParserOption_HTML_PARSE_IGNORE_ENC,
+    htmlParserOption_HTML_PARSE_NOBLANKS, htmlParserOption_HTML_PARSE_NOERROR,
+    htmlParserOption_HTML_PARSE_NOWARNING, htmlParserOption_HTML_PARSE_RECOVER, xmlChar,
+    xmlCharEncoding_XML_CHAR_ENCODING_UTF8, xmlFindCharEncodingHandler, xmlInitParser,
+    xmlParserOption_XML_PARSE_HUGE, xmlSAXHandler, xmlSwitchEncoding, xmlSwitchToEncoding,
 };
 use std::borrow::Cow;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -466,6 +466,16 @@ fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
     LIBXML_INIT.call_once(|| unsafe {
         xmlInitParser();
     });
+    let is_utf8 = opts
+        .encoding
+        .as_deref()
+        .is_some_and(|enc| enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8"));
+    // libxml2 2.9 reads undecodable bytes as Latin-1 where newer versions emit
+    // U+FFFD, so replace them before parsing.
+    let body: Cow<'_, [u8]> = match is_utf8.then(|| String::from_utf8_lossy(body)) {
+        Some(Cow::Owned(replaced)) => Cow::Owned(replaced.into_bytes()),
+        _ => Cow::Borrowed(body),
+    };
     let len = c_int::try_from(body.len())
         .map_err(|_| "libxml2 parse failed: input exceeds c_int::MAX".to_owned())?;
 
@@ -499,6 +509,11 @@ fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
     if opts.huge_tree {
         flags |= xmlParserOption_XML_PARSE_HUGE as c_int;
     }
+    if opts.encoding.is_some() {
+        // libxml2 2.9 lets `<meta charset>` override the encoding switched to
+        // below; newer versions already give the explicit one precedence.
+        flags |= htmlParserOption_HTML_PARSE_IGNORE_ENC as c_int;
+    }
 
     unsafe {
         let ctxt = htmlCreateMemoryParserCtxt(body.as_ptr().cast::<c_char>(), len);
@@ -513,7 +528,7 @@ fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
         htmlCtxtUseOptions(ctxt, flags);
 
         if let Some(enc) = opts.encoding.as_deref() {
-            if enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8") {
+            if is_utf8 {
                 xmlSwitchEncoding(ctxt, xmlCharEncoding_XML_CHAR_ENCODING_UTF8);
             } else if let Ok(c_enc) = CString::new(enc) {
                 let handler = xmlFindCharEncodingHandler(c_enc.as_ptr());
