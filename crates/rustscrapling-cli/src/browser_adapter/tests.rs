@@ -11,6 +11,7 @@ fn a_pinned_engine_is_used_alone() {
             None,
             None,
             Some("ws://127.0.0.1:9222/devtools/browser/x".into()),
+            path("/lightpanda"),
             path("/obscura"),
             path("/chrome"),
         ),
@@ -18,6 +19,7 @@ fn a_pinned_engine_is_used_alone() {
             path("/chrome"),
             None,
             None,
+            path("/lightpanda"),
             path("/obscura"),
             path("/chrome"),
         ),
@@ -25,6 +27,7 @@ fn a_pinned_engine_is_used_alone() {
             None,
             path("/obscura"),
             None,
+            path("/lightpanda"),
             path("/obscura"),
             path("/chrome"),
         ),
@@ -36,18 +39,40 @@ fn a_pinned_engine_is_used_alone() {
 
 #[test]
 fn the_default_lane_ladders_obscura_onto_chrome() {
-    let lane = lane_for(None, None, None, path("/obscura"), path("/chrome"))
+    let lane = lane_for(None, None, None, None, path("/obscura"), path("/chrome"))
         .expect("both engines are installed");
     assert_eq!(lane.primary.label(), "obscura");
     assert_eq!(
         lane.fallback.as_ref().map(BrowserSource::label),
         Some("chrome")
     );
-    let single =
-        lane_for(None, None, None, None, path("/chrome")).expect("Chrome alone is still a lane");
+    let single = lane_for(None, None, None, None, None, path("/chrome"))
+        .expect("Chrome alone is still a lane");
     assert_eq!(single.primary.label(), "chrome");
     assert!(single.fallback.is_none());
-    assert!(lane_for(None, None, None, None, None).is_none());
+    assert!(lane_for(None, None, None, None, None, None).is_none());
+}
+
+#[test]
+fn an_opted_in_lightpanda_leads_and_chrome_stands_behind_it() {
+    let lane = lane_for(
+        None,
+        None,
+        None,
+        path("/lightpanda"),
+        path("/obscura"),
+        path("/chrome"),
+    )
+    .expect("the configured engines are a lane");
+    assert_eq!(lane.primary.label(), "lightpanda");
+    assert_eq!(
+        lane.fallback.as_ref().map(BrowserSource::label),
+        Some("chrome")
+    );
+    let alone = lane_for(None, None, None, path("/lightpanda"), None, None)
+        .expect("Lightpanda alone is still a lane");
+    assert_eq!(alone.primary.label(), "lightpanda");
+    assert!(alone.fallback.is_none());
 }
 
 /// A local page that answers after `delay`, counting overlapping requests.

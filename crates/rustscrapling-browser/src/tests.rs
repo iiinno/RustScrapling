@@ -509,6 +509,22 @@ mod core_tests {
         assert!(parse_obscura_ready("{\"po").is_none());
     }
 
+    #[test]
+    fn lightpanda_port_is_read_from_its_startup_line() {
+        let line = "$time=1797650382971 $scope=note $level=note $msg=\"server running\" address=127.0.0.1:39377 max_connections=16120 max_browser_connections=16";
+        assert_eq!(
+            parse_lightpanda_ready(line).as_deref(),
+            Some("ws://127.0.0.1:39377/")
+        );
+        for other in [
+            "$level=info $msg=\"telemetry status\" disabled=true",
+            "$msg=\"server running\" address=127.0.0.1:0",
+            "$msg=\"server running\"",
+        ] {
+            assert_eq!(parse_lightpanda_ready(other), None, "{other}");
+        }
+    }
+
     #[tokio::test]
     async fn launch_obscura_rejects_a_missing_executable() {
         let missing = std::env::temp_dir().join("rustscrapling-no-such-obscura-binary");
