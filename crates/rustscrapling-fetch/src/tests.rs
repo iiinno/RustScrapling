@@ -361,19 +361,20 @@ async fn a_light_primary_keeps_pages_the_secondary_cannot_improve() {
             chrome.clone(),
             "chrome",
         );
-        // Chrome is asked once per page, whatever the fragment.
+        // Chrome is asked once per address; an app may route by the fragment.
         for (url, chrome_calls) in [
             ("https://example.com/", 1),
-            ("https://example.com/#top", 1),
-            ("https://example.com/other", 2),
-            ("https://example.com/other?page=2", 3),
+            ("https://example.com/", 1),
+            ("https://example.com/#/other", 2),
+            ("https://example.com/other", 3),
+            ("https://example.com/other?page=2", 4),
         ] {
             let page = ladder.fetch(url, false).await.unwrap();
             assert_eq!(page.body, thin_render());
             assert_eq!(fallback_note(&page), None);
             assert_eq!(*chrome.calls.lock().await, chrome_calls, "{url}");
         }
-        assert_eq!(*light.calls.lock().await, 4);
+        assert_eq!(*light.calls.lock().await, 5);
     }
     // A policy refusal is final: no engine may retry it.
     let light = Scripted::new(Err(failure(FetchErrorKind::InvalidRequest)));

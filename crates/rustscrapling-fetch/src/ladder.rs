@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use url::Url;
 
 /// Why a [`BrowserLadder`] left its first browser.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -193,7 +192,8 @@ pub struct BrowserLadder {
     light_primary: bool,
     /// Hosts whose pages go to the secondary directly.
     secondary_hosts: Remembered<SecondaryHost>,
-    /// Thin pages the secondary read no better, with the defect the caller saw
+    /// Addresses of thin pages the secondary read no better (the fragment counts:
+    /// single-page apps route by it), with the defect the caller saw
     /// (`None` for a short page that is still usable).
     no_better_urls: Remembered<Option<FetchErrorKind>>,
 }
@@ -432,20 +432,18 @@ impl BrowserLadder {
         }
         // The same thin answer as when the secondary read no better: asking it
         // again would only cost its time.
-        let thin_page = match &primary {
+        let thin_defect = match &primary {
             Ok(page)
                 if self.light_primary
                     && reason == FallbackReason::ThinContent
                     && detected_waf.is_none() =>
             {
-                page_key(url).map(|key| (key, defect_kind(page)))
+                Some(defect_kind(page))
             }
             _ => None,
         };
-        if let Some((key, defect)) = &thin_page {
-            if self.no_better_urls.get(key).as_ref() == Some(defect) {
-                return primary;
-            }
+        if thin_defect.is_some() && self.no_better_urls.get(url) == thin_defect {
+            return primary;
         }
         let primary_status = match &primary {
             Ok(response) => response.status.into(),
@@ -474,12 +472,13 @@ impl BrowserLadder {
         // Remember the page only when the primary alone gives the caller what
         // this fetch gives: its page is the one kept, or both pages fail the
         // content check the same way.
-        if let (Some((key, defect)), Ok(page)) = (thin_page, &secondary) {
+        if let (Some(defect), Ok(page)) = (thin_defect, &secondary) {
             if (200..300).contains(&page.status)
                 && classify_waf(page.status, &page.headers, &page.body).is_none()
                 && (!improved || (defect.is_some() && defect == defect_kind(page)))
             {
-                self.no_better_urls.insert(key, defect, NO_BETTER_URL_TTL);
+                self.no_better_urls
+                    .insert(url.to_owned(), defect, NO_BETTER_URL_TTL);
             }
         }
         let note = self.switch_note(reason, primary_status);
@@ -655,13 +654,6 @@ fn ladder_error_reason(error: &FetchError) -> Option<FallbackReason> {
         FetchErrorKind::RenderFailed => Some(FallbackReason::Error),
         _ => None,
     }
-}
-
-/// The page an address names: the URL without its fragment.
-fn page_key(url: &str) -> Option<String> {
-    let mut url = Url::parse(url).ok()?;
-    url.set_fragment(None);
-    Some(url.into())
 }
 
 /// The kind of failure the content check gives this page.
