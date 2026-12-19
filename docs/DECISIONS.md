@@ -912,6 +912,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - `BrowserClient::launch_lightpanda` が `lightpanda serve --port 0` を子プロセスとして起動し、待ち受けたポートを起動時のログの行から読む。送信元の計測（telemetry）は切る。AGPL-3.0 なので、CDP で接続するだけで、同梱・リンク・自動取得はしない。
   - 控えへ渡す条件は、WAF と空ページに加えて、薄い本文（スクリプトのあるページだけ）、403・429、時間切れ、その他の失敗とする（`BrowserLadder::with_light_primary`）。`InvalidRequest`（公開アドレス限定の拒否など）は渡さない。
   - 先頭のエンジンに使わせる時間は残りの半分まで。控えが成功したホストは 1 時間だけ控えに直行する。WAF は従来どおり 24 時間。
+  - Chrome でも本文が増えなかった薄いページは、URL 単位（`#` 以降で画面を切り替えるサイトがあるので fragment も含む）で 15 分だけ覚え、先頭が同じ薄さを返す間は Chrome を呼ばない。覚えるのは、先頭のページだけで 1 回目と同じ結果になるとき（先頭を採用した、または両方が同じ種類の不備で落ちた）に限る。控えの時間切れ・通信の失敗・2xx 以外・WAF は覚えない。
   - Obscura と Chrome の組では、渡す条件も待ち時間も変えない。
   - User-Agent は Lightpanda の名前のままにする。
 - 公開アドレス限定: D-027 の guard を `--http-proxy` に渡す。`net_guard_browser_e2e` の `lightpanda_sends_every_request_through_the_guard` で、リダイレクト・`fetch`・`location`・WebSocket から内部へ 1 本も出ないことを実物で確かめた。`127.0.0.1` と `localhost` への要求も、proxy の例外にならず guard が止める。CI は Lightpanda を取得しないので、この試験は CI では動かない。
