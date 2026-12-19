@@ -89,8 +89,9 @@ pub use waf::{
 };
 
 pub(crate) use network::{
-    classify_request_type, is_empty_response, redact_network_url, sanitized_api_body,
-    sanitized_request_body, InFlightResource, NetworkCapture, MAX_NETWORK_BODY_BYTES,
+    classify_request, forget_detached_document, is_empty_response, redact_network_url,
+    sanitized_api_body, sanitized_request_body, InFlightResource, NetworkCapture,
+    MAX_NETWORK_BODY_BYTES,
 };
 
 use chromiumoxide_cdp::cdp::browser_protocol::{dom, target};
@@ -154,6 +155,19 @@ impl LaunchOptions {
             allow_plain_store: false,
         }
     }
+}
+
+/// Set to `1` to see the window of a headed browser on the desktop.
+pub const SHOW_BROWSER_ENV: &str = "RUSTSCRAPLING_SHOW_BROWSER";
+
+/// Whether a launch keeps its window off the desktop. The headed tier exists
+/// for sites that turn headless Chrome away, not for someone to watch: agents
+/// start it on their own, and a window that takes the focus interrupts the
+/// person at the machine. Chrome without `--headless` on the headless Ozone
+/// platform is the same headed browser drawing to no display, so it also runs
+/// where there is none. Linux only: other systems have no such platform.
+fn offscreen(headless: bool, show: Option<&std::ffi::OsStr>) -> bool {
+    cfg!(target_os = "linux") && !headless && show.is_none_or(|value| value != "1")
 }
 
 /// Chromium background-subsystem diet switches applied by default to cut
@@ -327,6 +341,31 @@ impl ObscuraOptions {
             proxy: None,
             stealth: true,
             allow_private_network: true,
+            net_guard: None,
+            init_script: None,
+        }
+    }
+}
+
+/// Options for launching a user-installed Lightpanda (`lightpanda serve`) as a
+/// separate process. It is AGPL-3.0: RustScrapling only talks CDP to it and
+/// never bundles, links or downloads it.
+#[derive(Debug, Clone)]
+pub struct LightpandaOptions {
+    pub lightpanda_path: PathBuf,
+    /// Passed to `lightpanda serve --http-proxy`.
+    pub proxy: Option<String>,
+    /// D-027 destination guard, passed as the HTTP proxy (a caller-supplied
+    /// `proxy` is refused).
+    pub net_guard: Option<NetGuard>,
+    pub init_script: Option<InitScript>,
+}
+
+impl LightpandaOptions {
+    pub fn new(lightpanda_path: impl Into<PathBuf>) -> Self {
+        Self {
+            lightpanda_path: lightpanda_path.into(),
+            proxy: None,
             net_guard: None,
             init_script: None,
         }
@@ -539,7 +578,7 @@ fn remaining_until(deadline: tokio::time::Instant) -> Duration {
 pub(crate) fn should_extend_wait(elapsed: Duration, in_flight: bool, quiet: Duration) -> bool {
     BrowserBackend::Obscura
         .capabilities()
-        .should_extend_content_wait(elapsed, in_flight, quiet)
+        .should_extend_content_wait(Some(0), elapsed, in_flight, quiet)
 }
 
 /// Apply the caller's post-load waits on the navigated page. Without any, a
@@ -645,7 +684,7 @@ async fn wait_after_load(
                     }
                     let elapsed = started.elapsed();
                     let caps = page.capabilities();
-                    if !caps.should_extend_content_wait(elapsed, in_flight, quiet) {
+                    if !caps.should_extend_content_wait(snap.text, elapsed, in_flight, quiet) {
                         break;
                     }
                     if let Some(reason) =
@@ -756,10 +795,9 @@ impl<'a> Stillness<'a> {
             match self.events.try_recv() {
                 Ok(event) if event.session_id.as_deref() == Some(self.session_id) => {
                     let id = event.params.get("requestId").and_then(Value::as_str);
-                    let kind = event.params.get("type").and_then(Value::as_str);
                     match (event.method.as_str(), id) {
                         ("Network.requestWillBeSent", Some(id)) => {
-                            if let Some(resource) = classify_request_type(kind) {
+                            if let Some(resource) = classify_request(&event.params) {
                                 self.in_flight.insert(id.to_owned(), resource);
                             }
                         }
@@ -767,12 +805,12 @@ impl<'a> Stillness<'a> {
                             let empty = is_empty_response(&event.params);
                             if let Some(slot) = self.in_flight.get_mut(id) {
                                 match slot {
-                                    InFlightResource::Data { empty: flag }
+                                    InFlightResource::Data { empty: flag, .. }
                                     | InFlightResource::Script { empty: flag, .. } => *flag = empty,
                                     InFlightResource::Stylesheet => {}
                                 }
                             } else if matches!(
-                                classify_request_type(kind),
+                                classify_request(&event.params),
                                 Some(InFlightResource::Data { .. })
                             ) && !empty
                             {
@@ -786,7 +824,7 @@ impl<'a> Stillness<'a> {
                                     .get("encodedDataLength")
                                     .and_then(Value::as_f64);
                                 match resource {
-                                    InFlightResource::Data { empty } => {
+                                    InFlightResource::Data { empty, .. } => {
                                         if !empty && encoded != Some(0.0) {
                                             moved = true;
                                         }
@@ -802,6 +840,9 @@ impl<'a> Stillness<'a> {
                         }
                         ("Network.loadingFailed", Some(id)) => {
                             self.in_flight.remove(id);
+                        }
+                        ("Page.frameDetached", _) => {
+                            forget_detached_document(&mut self.in_flight, &event.params);
                         }
                         ("Page.frameStartedNavigating" | "Page.frameNavigated", _) => {
                             moved = true;
@@ -894,6 +935,15 @@ impl BrowserClient {
             .any(|arg| settings::is_plain_password_store_flag(arg));
         for arg in launch_args {
             cmd.arg(arg);
+        }
+        if offscreen(
+            options.headless,
+            std::env::var_os(SHOW_BROWSER_ENV).as_deref(),
+        ) {
+            cmd.arg("--ozone-platform=headless");
+            for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] {
+                cmd.env_remove(name);
+            }
         }
         if let Some(guard) = &net_guard {
             // D-027: the guard's loopback proxy is the browser's only egress.
@@ -1064,6 +1114,71 @@ impl BrowserClient {
             init_script: options.init_script,
             // Obscura has no `Fetch.authRequired` hook, so its options carry
             // no credentials; the MCP layer refuses one instead of dropping it.
+            proxy_auth: None,
+            recorded: tracker.origins,
+            origin_tracker: tracker.task,
+        })
+    }
+
+    /// Launch `lightpanda serve` on a kernel-assigned loopback port. It keeps
+    /// its state in memory, so there is no profile directory to remove.
+    pub async fn launch_lightpanda(options: LightpandaOptions) -> Result<Self, BrowserError> {
+        if !options.lightpanda_path.is_file() {
+            return Err(BrowserError::InvalidArgument(format!(
+                "Lightpanda executable not found: {}",
+                options.lightpanda_path.display()
+            )));
+        }
+        validate_proxy(options.proxy.as_deref())?;
+        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
+        let mut cmd = Command::new(&options.lightpanda_path);
+        // One process serves one client, so the process-wide time zone
+        // override cannot leak into another session.
+        cmd.args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--cdp-allow-timezone-override",
+            "--disable-metrics",
+            "--log-format",
+            "logfmt",
+            "--log-level",
+            "warn",
+        ])
+        .env("LIGHTPANDA_DISABLE_TELEMETRY", "true")
+        .kill_on_drop(true);
+        // A proxy or proxy exception inherited from the environment would let
+        // requests leave without the guard.
+        for name in ["NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            cmd.env_remove(name).env_remove(name.to_ascii_lowercase());
+        }
+        if let Some(guard) = &net_guard {
+            cmd.arg("--http-proxy").arg(guard.endpoint());
+        } else if let Some(proxy) = &options.proxy {
+            cmd.arg("--http-proxy").arg(proxy);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        die_with_parent(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| BrowserError::Io(error.to_string()))?;
+        // `kill_on_drop` stops the child on every early return below.
+        let endpoint = read_lightpanda_endpoint(&mut child).await?;
+        let connection = Connection::connect(&endpoint).await?;
+        let tracker = OriginTracker::spawn(&connection);
+        Ok(Self {
+            connection,
+            endpoint,
+            backend: BrowserBackend::Lightpanda,
+            default_page: Mutex::new(None),
+            owned_child: Some(child),
+            owned_profile: None,
+            net_guard,
+            init_script: options.init_script,
             proxy_auth: None,
             recorded: tracker.origins,
             origin_tracker: tracker.task,
@@ -1848,7 +1963,8 @@ impl BrowserClient {
         // own a throwaway profile, and nesting the removal under the child check
         // left those behind.
         if let Some(mut child) = self.owned_child.take() {
-            if self.owned_profile.is_none() {
+            // Lightpanda has no profile either, and nothing to flush.
+            if self.owned_profile.is_none() && self.backend != BrowserBackend::Lightpanda {
                 // Persistent profiles (Issue #122): request graceful close so
                 // Chrome flushes SQLite cookie/storage databases and clears
                 // `SingletonLock` before falling back to SIGKILL.
@@ -4146,6 +4262,51 @@ async fn read_obscura_ready_file(path: &Path, child: &mut Child) -> Result<Strin
         sleep(startup_poll_interval(attempt)).await;
     }
     Err(BrowserError::Timeout("Obscura ready file".into()))
+}
+
+/// Lightpanda names the port it bound in its `server running` log line. The
+/// rest of its stderr is discarded, so a chatty page cannot fill the pipe.
+async fn read_lightpanda_endpoint(child: &mut Child) -> Result<String, BrowserError> {
+    use tokio::io::AsyncBufReadExt;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| BrowserError::Io("Lightpanda stderr is not captured".into()))?;
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    let mut last = String::new();
+    let endpoint = tokio::time::timeout(LIGHTPANDA_STARTUP_TIMEOUT, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(endpoint) = parse_lightpanda_ready(&line) {
+                return Some(endpoint);
+            }
+            last = line;
+        }
+        None
+    })
+    .await
+    .map_err(|_| BrowserError::Timeout("Lightpanda startup".into()))?
+    .ok_or_else(|| {
+        BrowserError::Io(format!(
+            "Lightpanda exited before opening a CDP port: {last}"
+        ))
+    })?;
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut lines.into_inner(), &mut tokio::io::sink()).await;
+    });
+    Ok(endpoint)
+}
+
+const LIGHTPANDA_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn parse_lightpanda_ready(line: &str) -> Option<String> {
+    if !line.contains("server running") {
+        return None;
+    }
+    let address = line
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("address="))?;
+    let address: std::net::SocketAddr = address.parse().ok()?;
+    (address.port() != 0).then(|| format!("ws://{address}/"))
 }
 
 fn parse_obscura_ready(contents: &str) -> Option<String> {

@@ -26,6 +26,16 @@ use crate::{CONTENT_WAIT_MS, READY_LOAD_GRACE};
 /// finish in <1.5 s end-to-end.
 pub const CHROME_THIN_PAGE_QUIET: Duration = Duration::from_millis(900);
 
+/// Quiet window for a page that shows next to nothing yet
+/// (`< `[`EMPTY_PAGE_TEXT`]). Such a page is a typed failure when read, so
+/// leaving early gains nothing: jma.go.jp/bosai/forecast/ stays still and blank
+/// for 1.1 s between its shell and its data (#486).
+pub const EMPTY_PAGE_QUIET: Duration = Duration::from_millis(2_500);
+
+/// Non-whitespace characters below which a page counts as still empty, such as
+/// a bare "Loading…".
+pub const EMPTY_PAGE_TEXT: u64 = 20;
+
 /// Probe grace period for direct Chrome navigations. Chrome answers
 /// `Page.navigate` as soon as the navigation commits rather than holding it
 /// open until full `load`, so a slightly longer grace avoids unnecessary
@@ -366,11 +376,23 @@ impl BackendCapabilities {
         }
     }
 
+    /// Quiet period after which an idle thin page showing `text` characters may
+    /// stop waiting, or `None` when this backend keeps the base window.
+    #[inline]
+    pub const fn quiet_exit(self, text: Option<u64>) -> Option<Duration> {
+        match (self.thin_page_quiet_exit, text) {
+            (None, _) => None,
+            (Some(quiet), Some(len)) if len >= EMPTY_PAGE_TEXT => Some(quiet),
+            (Some(_), _) => Some(EMPTY_PAGE_QUIET),
+        }
+    }
+
     /// Pure decision function for whether post-load `content_wait` should keep
     /// waiting for a thin page under this backend's capability profile.
     #[inline]
     pub const fn should_extend_content_wait(
         self,
+        text: Option<u64>,
         elapsed: Duration,
         in_flight: bool,
         quiet: Duration,
@@ -378,7 +400,7 @@ impl BackendCapabilities {
         if elapsed.as_millis() >= MAX_ACTIVE_CONTENT_WAIT_MS as u128 {
             return false;
         }
-        if let Some(quiet_exit) = self.thin_page_quiet_exit {
+        if let Some(quiet_exit) = self.quiet_exit(text) {
             if !in_flight && quiet.as_nanos() >= quiet_exit.as_nanos() {
                 return false;
             }
@@ -590,11 +612,13 @@ mod tests {
         // At 2s with no in-flight requests and 1.5s quiet: Chrome exits early,
         // while Obscura keeps waiting for the full 8s D-048 base window.
         assert!(!chrome.should_extend_content_wait(
+            Some(45),
             Duration::from_secs(2),
             false,
             CHROME_THIN_PAGE_QUIET,
         ));
         assert!(obscura.should_extend_content_wait(
+            Some(45),
             Duration::from_secs(2),
             false,
             CHROME_THIN_PAGE_QUIET,
@@ -602,15 +626,34 @@ mod tests {
 
         // While requests are still in flight or quiet < 1.5s, Chrome keeps waiting.
         assert!(chrome.should_extend_content_wait(
+            Some(45),
             Duration::from_secs(2),
             true,
             CHROME_THIN_PAGE_QUIET,
         ));
         assert!(chrome.should_extend_content_wait(
+            Some(45),
             Duration::from_secs(2),
             false,
             Duration::from_millis(500),
         ));
+    }
+
+    #[test]
+    fn a_still_empty_page_is_given_longer_than_a_short_one() {
+        for caps in [
+            BrowserBackend::Chrome.capabilities(),
+            BrowserBackend::Lightpanda.capabilities(),
+        ] {
+            let waits = |text, quiet| {
+                caps.should_extend_content_wait(text, Duration::from_secs(3), false, quiet)
+            };
+            for empty in [None, Some(0), Some(EMPTY_PAGE_TEXT - 1)] {
+                assert!(waits(empty, EMPTY_PAGE_QUIET - Duration::from_millis(1)));
+                assert!(!waits(empty, EMPTY_PAGE_QUIET));
+            }
+            assert!(!waits(Some(EMPTY_PAGE_TEXT), CHROME_THIN_PAGE_QUIET));
+        }
     }
 
     #[test]

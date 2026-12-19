@@ -22,12 +22,14 @@
 //!
 //! - `obscura_*` is not `#[ignore]`d: it skips unless
 //!   `RUSTSCRAPLING_OBSCURA_PATH` points at Obscura (CI `linux` job).
+//! - `lightpanda_*` skips unless `RUSTSCRAPLING_LIGHTPANDA_PATH` points at a
+//!   user-installed Lightpanda (AGPL-3.0; CI does not download it).
 //! - `chrome_*` is `#[ignore]`d and runs in the Chrome jobs, which pass
 //!   `--ignored`.
 
 use rustscrapling_browser::{
     AddressPolicy, BrowserClient, BrowserGetOptions, DestinationResolver, GuardResolving,
-    LaunchOptions, NetGuard, ObscuraOptions, SystemResolver,
+    LaunchOptions, LightpandaOptions, NetGuard, ObscuraOptions, SystemResolver,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -159,6 +161,10 @@ impl Fixture {
     }
 
     fn guard(&self) -> NetGuard {
+        self.guard_allowing(&["127.0.0.1", "rebind.test"])
+    }
+
+    fn guard_allowing(&self, hosts: &[&str]) -> NetGuard {
         let policy: Arc<dyn AddressPolicy> = Arc::new(|address: IpAddr| match address {
             IpAddr::V4(address) => {
                 address.is_loopback() || address.is_private() || address.is_unspecified()
@@ -169,7 +175,7 @@ impl Fixture {
             .with_resolver(Arc::new(FixtureResolver {
                 address: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), self.port),
             }))
-            .with_allowed_hosts([String::from("127.0.0.1"), String::from("rebind.test")])
+            .with_allowed_hosts(hosts)
     }
 }
 
@@ -216,6 +222,16 @@ async fn serve_public(
             "OK",
             page(&format!(
                 "<script>fetch(\"http://{leak}/api\").catch(function () {{}});</script>"
+            )),
+        ),
+        // The browser's own loopback, which a proxy setting may skip.
+        "/cases/loopback" => (
+            200,
+            "OK",
+            page(&format!(
+                "<script>for (const host of [\"{origin}\", \"{}\"]) \
+                 fetch(host + \"/loopback\", {{mode: \"no-cors\"}}).catch(function () {{}});</script>",
+                origin.replace("127.0.0.1", "localhost")
             )),
         ),
         "/cases/iframe" => (
@@ -393,6 +409,67 @@ async fn obscura_sends_every_request_through_the_guard() {
         .await
         .unwrap_or_else(|error| panic!("launch guarded Obscura: {error}"));
     guarded_cases(&client, &fixture).await;
+    let _ = client.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lightpanda_sends_every_request_through_the_guard() {
+    let Some(path) = std::env::var_os("RUSTSCRAPLING_LIGHTPANDA_PATH").map(PathBuf::from) else {
+        eprintln!("Lightpanda unavailable; set RUSTSCRAPLING_LIGHTPANDA_PATH for this E2E");
+        return;
+    };
+    let fixture = Fixture::start().await;
+    let client = BrowserClient::launch_lightpanda(LightpandaOptions::new(&path))
+        .await
+        .unwrap_or_else(|error| panic!("launch unguarded Lightpanda: {error}"));
+    let _ = fetch_body(&client, &format!("http://{}/control", fixture.leak)).await;
+    let control_hits = fixture.leak_hits();
+    let _ = client.shutdown().await;
+    assert!(
+        control_hits >= 1,
+        "the unguarded browser never reached the internal fixture"
+    );
+    fixture.reset_leak_hits();
+
+    // A page on an allowed name may not reach the machine's own loopback, which
+    // proxy settings often exempt.
+    let reached_loopback =
+        || fixture.matched("127.0.0.1", "/loopback") || fixture.matched("localhost", "/loopback");
+    let client = BrowserClient::launch_lightpanda(LightpandaOptions::new(&path))
+        .await
+        .unwrap();
+    let _ = fetch_body(&client, &format!("{}/cases/loopback", fixture.origin)).await;
+    let _ = client.shutdown().await;
+    assert!(reached_loopback(), "the loopback case sends no request");
+    fixture.requests.lock().unwrap().clear();
+    let mut options = LightpandaOptions::new(&path);
+    options.net_guard = Some(fixture.guard_allowing(&["rebind.test"]));
+    let client = BrowserClient::launch_lightpanda(options).await.unwrap();
+    let url = format!("http://rebind.test:{}/cases/loopback", fixture.port);
+    let _ = fetch_body(&client, &url).await;
+    let _ = client.shutdown().await;
+    assert!(fixture.matched("rebind.test", "/cases/loopback"));
+    assert!(!reached_loopback(), "loopback was reached past the guard");
+
+    let mut options = LightpandaOptions::new(path);
+    options.net_guard = Some(fixture.guard());
+    let client = BrowserClient::launch_lightpanda(options)
+        .await
+        .unwrap_or_else(|error| panic!("launch guarded Lightpanda: {error}"));
+    for case in ["fetch", "location", "redirect", "https_fetch", "ws", "wss"] {
+        assert_case_refused(&client, &fixture, case).await;
+    }
+    // Lightpanda renders nothing, so it requests neither images nor frames;
+    // the guard has nothing to see, and nothing may leave around it either.
+    for case in ["img", "iframe", "https_img"] {
+        let _ = fetch_body(&client, &format!("{}/cases/{case}", fixture.origin)).await;
+    }
+    // The guard, not the browser, resolves and dials the name.
+    let body = fetch_body(&client, &format!("http://rebind.test:{}/", fixture.port))
+        .await
+        .unwrap_or_else(|error| panic!("the checked name did not load: {error}"));
+    assert!(body.contains(MARKER), "missing fixture marker: {body}");
+    assert_eq!(fixture.leak_hits(), 0);
     let _ = client.shutdown().await;
 }
 

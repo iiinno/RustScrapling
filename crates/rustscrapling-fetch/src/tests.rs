@@ -287,6 +287,94 @@ async fn a_challenged_primary_page_is_refetched_on_the_fallback() {
     );
 }
 
+/// A scripted page whose script added nothing the reader can use.
+fn thin_render() -> Vec<u8> {
+    let script = "render();".repeat(40);
+    format!("<html><body><main><p>Sign in to continue reading this page today. Members can read every story in full here.</p></main><script>{script}</script></body></html>").into_bytes()
+}
+
+#[tokio::test]
+async fn a_light_primary_hands_its_gaps_to_the_secondary_and_the_host_stays_there() {
+    for (gap, reason) in [
+        (Ok((200, thin_render())), FallbackReason::ThinContent),
+        (
+            Ok((403, b"<html><body>Forbidden</body></html>".to_vec())),
+            FallbackReason::Blocked,
+        ),
+        (Err(failure(FetchErrorKind::Browser)), FallbackReason::Error),
+        (
+            Err(failure(FetchErrorKind::Timeout)),
+            FallbackReason::Timeout,
+        ),
+    ] {
+        let light = Scripted::new(gap);
+        let chrome = Scripted::new(Ok((200, article())));
+        let ladder = BrowserLadder::with_light_primary(
+            light.clone(),
+            "lightpanda",
+            chrome.clone(),
+            "chrome",
+        );
+        for path in ["first", "second"] {
+            let page = ladder
+                .fetch(&format!("https://example.com/{path}"), false)
+                .await
+                .unwrap();
+            assert_eq!(page.body, article());
+            assert_eq!(fallback_note(&page).map(|note| note.reason), Some(reason));
+        }
+        assert_eq!(*light.calls.lock().await, 1, "{reason:?}");
+        assert_eq!(*chrome.calls.lock().await, 2, "{reason:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_light_primary_keeps_pages_the_secondary_cannot_improve() {
+    // A readable page never reaches the secondary, and neither does a short
+    // page without scripts or a missing one.
+    for (status, body) in [
+        (200, article()),
+        (
+            200,
+            b"<html><body><h1>Example</h1><p>A short page.</p></body></html>".to_vec(),
+        ),
+        (
+            404,
+            b"<html><body><h1>Not Found</h1></body></html>".to_vec(),
+        ),
+    ] {
+        let light = Scripted::new(Ok((status, body.clone())));
+        let chrome = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_light_primary(light, "lightpanda", chrome.clone(), "chrome");
+        let page = ladder.fetch("https://example.com/", false).await.unwrap();
+        assert_eq!((page.status, page.body), (status, body));
+        assert_eq!(*chrome.calls.lock().await, 0);
+    }
+    // A page that Chrome shows no more of does not send the host to Chrome.
+    for no_better in [thin_render(), b"<html><body></body></html>".to_vec()] {
+        let light = Scripted::new(Ok((200, thin_render())));
+        let chrome = Scripted::new(Ok((200, no_better)));
+        let ladder =
+            BrowserLadder::with_light_primary(light.clone(), "lightpanda", chrome, "chrome");
+        for _ in 0..2 {
+            let page = ladder.fetch("https://example.com/", false).await.unwrap();
+            assert_eq!(page.body, thin_render());
+        }
+        assert_eq!(*light.calls.lock().await, 2);
+    }
+    // A policy refusal is final: no engine may retry it.
+    let light = Scripted::new(Err(failure(FetchErrorKind::InvalidRequest)));
+    let chrome = Scripted::new(Ok((200, article())));
+    let ladder = BrowserLadder::with_light_primary(light, "lightpanda", chrome.clone(), "chrome");
+    let error = ladder
+        .fetch("https://example.com/", false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FetchErrorKind::InvalidRequest);
+    assert_eq!(*chrome.calls.lock().await, 0);
+}
+
 #[tokio::test]
 async fn a_short_page_behind_a_cleared_challenge_replaces_the_interstitial() {
     // Obscura's interstitial has more visible text than the short page

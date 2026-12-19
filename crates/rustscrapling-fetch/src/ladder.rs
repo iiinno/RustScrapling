@@ -187,14 +187,40 @@ pub struct BrowserLadder {
     secondary: Arc<dyn BrowserBackend>,
     primary_name: String,
     secondary_name: String,
-    /// Hosts seen behind a WAF vendor, with the detected vendor and last-seen instant.
-    waf_hosts: std::sync::Mutex<HashMap<String, (WafVendor, Instant)>>,
+    /// The primary is a lightweight engine whose gaps (a thin render, a plain
+    /// refusal, a failed or slow navigation) the secondary fills.
+    light_primary: bool,
+    /// Hosts whose pages go to the secondary directly.
+    secondary_hosts: std::sync::Mutex<HashMap<String, SecondaryHost>>,
+}
+
+/// Why, and since when, a host is served by the secondary engine.
+#[derive(Debug, Clone, Copy)]
+struct SecondaryHost {
+    reason: FallbackReason,
+    /// The vendor whose challenge the host showed; `None` for a render gap.
+    waf: Option<WafVendor>,
+    seen: Instant,
+}
+
+impl SecondaryHost {
+    fn is_current(&self) -> bool {
+        let ttl = if self.waf.is_some() {
+            WAF_HOST_TTL
+        } else {
+            GAP_HOST_TTL
+        };
+        self.seen.elapsed() < ttl
+    }
 }
 
 /// How long a host stays on the Chrome WAF engine after its last challenge.
 const WAF_HOST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Bound on remembered WAF hosts; the oldest is forgotten first.
-const MAX_WAF_HOSTS: usize = 4096;
+/// How long a host skips a lightweight primary after a render gap. Shorter than
+/// [`WAF_HOST_TTL`]: one slow answer must not cost the host a day of Chrome.
+const GAP_HOST_TTL: Duration = Duration::from_secs(60 * 60);
+/// Bound on remembered hosts; the oldest is forgotten first.
+const MAX_SECONDARY_HOSTS: usize = 4096;
 
 impl BrowserLadder {
     /// Wrap a primary and a fallback backend under the labels used in the note.
@@ -204,69 +230,117 @@ impl BrowserLadder {
         secondary: Arc<dyn BrowserBackend>,
         secondary_name: &str,
     ) -> Arc<Self> {
+        Arc::new(Self::new(primary, primary_name, secondary, secondary_name))
+    }
+
+    /// [`Self::with_fallback`] for a lightweight primary that does not render
+    /// every page (Lightpanda). The secondary is also asked when the primary's
+    /// page is thin, refused, failed or late, and the primary gets at most half
+    /// of the budget so the secondary still has time to answer.
+    pub fn with_light_primary(
+        primary: Arc<dyn BrowserBackend>,
+        primary_name: &str,
+        secondary: Arc<dyn BrowserBackend>,
+        secondary_name: &str,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            light_primary: true,
+            ..Self::new(primary, primary_name, secondary, secondary_name)
+        })
+    }
+
+    fn new(
+        primary: Arc<dyn BrowserBackend>,
+        primary_name: &str,
+        secondary: Arc<dyn BrowserBackend>,
+        secondary_name: &str,
+    ) -> Self {
+        Self {
             primary,
             secondary,
             primary_name: primary_name.to_owned(),
             secondary_name: secondary_name.to_owned(),
-            waf_hosts: std::sync::Mutex::new(HashMap::new()),
-        })
+            light_primary: false,
+            secondary_hosts: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
-    fn remember_waf(&self, url: &str, vendor: WafVendor) {
+    fn remember(&self, url: &str, reason: FallbackReason, waf: Option<WafVendor>) {
         let Ok(host) = domain(url) else {
             return;
         };
         let mut hosts = self
-            .waf_hosts
+            .secondary_hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        if hosts.len() >= MAX_WAF_HOSTS && !hosts.contains_key(&host) {
-            hosts.retain(|_, (_, seen)| now.duration_since(*seen) < WAF_HOST_TTL);
-            if hosts.len() >= MAX_WAF_HOSTS {
+        if hosts.len() >= MAX_SECONDARY_HOSTS && !hosts.contains_key(&host) {
+            hosts.retain(|_, entry| entry.is_current());
+            if hosts.len() >= MAX_SECONDARY_HOSTS {
                 if let Some(oldest) = hosts
                     .iter()
-                    .min_by_key(|(_, (_, seen))| *seen)
+                    .min_by_key(|(_, entry)| entry.seen)
                     .map(|(host, _)| host.clone())
                 {
                     hosts.remove(&oldest);
                 }
             }
         }
-        hosts.insert(host, (vendor, now));
+        hosts.insert(
+            host,
+            SecondaryHost {
+                reason,
+                waf,
+                seen: Instant::now(),
+            },
+        );
     }
 
-    fn known_waf(&self, url: &str) -> Option<WafVendor> {
-        let Ok(host) = domain(url) else {
-            return None;
-        };
-        self.waf_hosts
+    fn known_host(&self, url: &str) -> Option<SecondaryHost> {
+        let host = domain(url).ok()?;
+        self.secondary_hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&host)
-            .and_then(|(vendor, seen)| (seen.elapsed() < WAF_HOST_TTL).then_some(*vendor))
+            .copied()
+            .filter(SecondaryHost::is_current)
     }
 
-    /// Fetch on the Chrome WAF engine. If it cannot start, the primary still
+    /// Ask the secondary, with the vendor's strategy when there is one.
+    async fn ask_secondary(
+        &self,
+        url: &str,
+        headed: bool,
+        waf: Option<WafVendor>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<FetchResponse, FetchError> {
+        let remaining = deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+        match (remaining, waf) {
+            (Some(timeout), Some(vendor)) => {
+                self.secondary
+                    .fetch_waf_with_timeout(url, headed, vendor, timeout)
+                    .await
+            }
+            (Some(timeout), None) => {
+                self.secondary
+                    .fetch_with_timeout(url, headed, timeout)
+                    .await
+            }
+            (None, Some(vendor)) => self.secondary.fetch_waf(url, headed, vendor).await,
+            (None, None) => self.secondary.fetch(url, headed).await,
+        }
+    }
+
+    /// Fetch on the secondary engine. If it cannot start, the primary still
     /// answers, so a deployment without Chrome keeps working as before.
     async fn fetch_on_secondary(
         &self,
         url: &str,
         headed: bool,
-        vendor: WafVendor,
+        reason: FallbackReason,
+        waf: Option<WafVendor>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<FetchResponse, FetchError> {
-        let secondary_res = match deadline {
-            Some(d) => {
-                let rem = d.saturating_duration_since(tokio::time::Instant::now());
-                self.secondary
-                    .fetch_waf_with_timeout(url, headed, vendor, rem)
-                    .await
-            }
-            None => self.secondary.fetch_waf(url, headed, vendor).await,
-        };
-        match secondary_res {
+        match self.ask_secondary(url, headed, waf, deadline).await {
             Err(mut secondary_err) if secondary_err.kind == FetchErrorKind::BrowserUnavailable => {
                 let primary_res = match deadline {
                     Some(d) => {
@@ -292,7 +366,7 @@ impl BrowserLadder {
             }
             Ok(mut page) => {
                 // The configured default browser did not produce this page.
-                let note = self.switch_note(FallbackReason::Blocked, None);
+                let note = self.switch_note(reason, None);
                 page.protocol = Some(note.render(page.protocol.as_deref()));
                 Ok(page)
             }
@@ -306,58 +380,73 @@ impl BrowserLadder {
         headed: bool,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<FetchResponse, FetchError> {
-        if let Some(vendor) = self.known_waf(url) {
-            return self.fetch_on_secondary(url, headed, vendor, deadline).await;
+        if let Some(host) = self.known_host(url) {
+            return self
+                .fetch_on_secondary(url, headed, host.reason, host.waf, deadline)
+                .await;
         }
         let primary = match deadline {
             Some(d) => {
                 let rem = d.saturating_duration_since(tokio::time::Instant::now());
-                self.primary.fetch_with_timeout(url, headed, rem).await
+                let budget = if self.light_primary { rem / 2 } else { rem };
+                self.primary.fetch_with_timeout(url, headed, budget).await
             }
             None => self.primary.fetch(url, headed).await,
         };
         let (reason, detected_waf) = match &primary {
-            Ok(response) => match ladder_defect(response) {
-                Some((reason, vendor)) => (reason, vendor),
-                None => return primary,
-            },
-            Err(error) => match ladder_error_reason(error) {
-                Some(reason) => (reason, error.waf_vendor),
-                None => return primary,
-            },
+            Ok(response) => {
+                let gap = || self.light_primary.then(|| render_gap(response)).flatten();
+                match ladder_defect(response).or_else(|| gap().map(|reason| (reason, None))) {
+                    Some(defect) => defect,
+                    None => return primary,
+                }
+            }
+            Err(error) => {
+                let gap = || {
+                    self.light_primary
+                        .then(|| render_gap_error(error))
+                        .flatten()
+                };
+                match ladder_error_reason(error).or_else(gap) {
+                    Some(reason) => (reason, error.waf_vendor),
+                    None => return primary,
+                }
+            }
         };
         if let Some(vendor) = detected_waf {
             if reason == FallbackReason::Blocked {
-                self.remember_waf(url, vendor);
+                self.remember(url, reason, Some(vendor));
             }
         }
         let primary_status = match &primary {
             Ok(response) => response.status.into(),
             Err(error) => error.status,
         };
-        let secondary = match (deadline, detected_waf) {
-            (Some(d), Some(vendor)) => {
-                let rem = d.saturating_duration_since(tokio::time::Instant::now());
-                self.secondary
-                    .fetch_waf_with_timeout(url, headed, vendor, rem)
-                    .await
+        let secondary = self
+            .ask_secondary(url, headed, detected_waf, deadline)
+            .await;
+        let improved = match (&primary, &secondary) {
+            (Ok(primary), Ok(page)) => {
+                ladder_page_improves((page.status, &page.body), (primary.status, &primary.body))
             }
-            (Some(d), None) => {
-                let rem = d.saturating_duration_since(tokio::time::Instant::now());
-                self.secondary.fetch_with_timeout(url, headed, rem).await
-            }
-            (None, Some(vendor)) => self.secondary.fetch_waf(url, headed, vendor).await,
-            (None, None) => self.secondary.fetch(url, headed).await,
+            (_, secondary) => secondary.is_ok(),
         };
+        // Only a page the secondary did render proves that the primary is the
+        // one missing something; a page that is short everywhere proves nothing.
+        if self.light_primary
+            && improved
+            && detected_waf.is_none()
+            && reason != FallbackReason::Unavailable
+            && matches!(&secondary, Ok(page) if render_gap(page).is_none()
+                && (200..300).contains(&page.status))
+        {
+            self.remember(url, reason, None);
+        }
         let note = self.switch_note(reason, primary_status);
         match (primary, secondary) {
             // Both answered: keep the fallback when it is usable or simply
             // carries more of the document than the challenged page did.
             (Ok(primary), Ok(mut page)) => {
-                let improved = ladder_page_improves(
-                    (page.status, &page.body),
-                    (primary.status, &primary.body),
-                );
                 if !improved {
                     return Ok(primary);
                 }
@@ -425,8 +514,9 @@ impl BrowserBackend for BrowserLadder {
 
     fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
         Box::pin(async move {
-            self.remember_waf(url, vendor);
-            self.fetch_on_secondary(url, headed, vendor, None).await
+            self.remember(url, FallbackReason::Blocked, Some(vendor));
+            self.fetch_on_secondary(url, headed, FallbackReason::Blocked, Some(vendor), None)
+                .await
         })
     }
 
@@ -438,10 +528,16 @@ impl BrowserBackend for BrowserLadder {
         timeout: Duration,
     ) -> BrowserFuture<'a> {
         Box::pin(async move {
-            self.remember_waf(url, vendor);
+            self.remember(url, FallbackReason::Blocked, Some(vendor));
             let deadline = tokio::time::Instant::now() + timeout;
-            self.fetch_on_secondary(url, headed, vendor, Some(deadline))
-                .await
+            self.fetch_on_secondary(
+                url,
+                headed,
+                FallbackReason::Blocked,
+                Some(vendor),
+                Some(deadline),
+            )
+            .await
         })
     }
 
@@ -518,5 +614,29 @@ fn ladder_error_reason(error: &FetchError) -> Option<FallbackReason> {
         FetchErrorKind::Empty => Some(FallbackReason::ThinContent),
         FetchErrorKind::RenderFailed => Some(FallbackReason::Error),
         _ => None,
+    }
+}
+
+/// What a lightweight primary left out of a page that [`ladder_defect`] accepts:
+/// a plain refusal (its agent or TLS was turned away) or a scripted page that
+/// reads less than a usable article.
+fn render_gap(response: &FetchResponse) -> Option<FallbackReason> {
+    if blocked_page(response.status, &response.body) {
+        return Some(FallbackReason::Blocked);
+    }
+    let thin = (200..300).contains(&response.status)
+        && crate::escalate::thinner_than_rendered(&response.body, None);
+    thin.then_some(FallbackReason::ThinContent)
+}
+
+/// A lightweight primary's failure that another engine may not share. A policy
+/// refusal (`InvalidRequest`) and a WAF no browser passes stay final.
+fn render_gap_error(error: &FetchError) -> Option<FallbackReason> {
+    match error.kind {
+        FetchErrorKind::InvalidRequest => None,
+        FetchErrorKind::Blocked if error.waf_vendor.is_some() => None,
+        FetchErrorKind::Blocked => Some(FallbackReason::Blocked),
+        FetchErrorKind::Timeout => Some(FallbackReason::Timeout),
+        _ => Some(FallbackReason::Error),
     }
 }

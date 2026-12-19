@@ -14,17 +14,33 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 /// Data requests and scripts hold stillness while in flight and reset the quiet
 /// clock on non-empty completion; stylesheets hold stillness only while in
 /// flight so static assets finishing after parse never stretch the quiet window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InFlightResource {
-    Data { empty: bool },
-    Script { empty: bool, blocking: bool },
+    /// `document_of` is the frame a `Document` request loads, so the entry can
+    /// be dropped when that frame leaves the session.
+    Data {
+        empty: bool,
+        document_of: Option<String>,
+    },
+    Script {
+        empty: bool,
+        blocking: bool,
+    },
     Stylesheet,
 }
 
-pub(crate) fn classify_request_type(kind: Option<&str>) -> Option<InFlightResource> {
-    match kind {
-        None | Some("Document" | "XHR" | "Fetch" | "EventSource") => {
-            Some(InFlightResource::Data { empty: false })
+/// Classify a `Network.*` event that names a resource `type`.
+pub(crate) fn classify_request(params: &Value) -> Option<InFlightResource> {
+    let text = |key: &str| params.get(key).and_then(Value::as_str);
+    match text("type") {
+        kind @ (None | Some("Document" | "XHR" | "Fetch" | "EventSource")) => {
+            Some(InFlightResource::Data {
+                empty: false,
+                document_of: kind
+                    .is_some_and(|kind| kind == "Document")
+                    .then(|| text("frameId").map(str::to_owned))
+                    .flatten(),
+            })
         }
         Some("Script") => Some(InFlightResource::Script {
             empty: false,
@@ -33,6 +49,24 @@ pub(crate) fn classify_request_type(kind: Option<&str>) -> Option<InFlightResour
         Some("Stylesheet") => Some(InFlightResource::Stylesheet),
         _ => None,
     }
+}
+
+/// Forget the document request of the frame a `Page.frameDetached` names.
+///
+/// A cross-site iframe moves to its own process once its response arrives
+/// (`reason: "swap"`), and the rest of its events, `Network.loadingFinished`
+/// included, go to the new target's session. Kept here, the request would look
+/// in flight forever and hold every thin page to the full content wait.
+pub(crate) fn forget_detached_document(
+    in_flight: &mut HashMap<String, InFlightResource>,
+    params: &Value,
+) {
+    let Some(detached) = params.get("frameId").and_then(Value::as_str) else {
+        return;
+    };
+    in_flight.retain(|_, resource| {
+        !matches!(resource, InFlightResource::Data { document_of: Some(frame), .. } if frame == detached)
+    });
 }
 
 pub(crate) fn is_empty_response(params: &Value) -> bool {
@@ -343,8 +377,7 @@ impl NetworkCapture {
                     }
                 }
                 let Some(id) = id else { return };
-                let kind = event.params.get("type").and_then(Value::as_str);
-                if let Some(resource) = classify_request_type(kind) {
+                if let Some(resource) = classify_request(&event.params) {
                     self.in_flight.insert(id.to_owned(), resource);
                 }
                 self.record_request(id, event.params.get("request"));
@@ -364,12 +397,13 @@ impl NetworkCapture {
                     }
                 }
             }
+            "Page.frameDetached" => forget_detached_document(&mut self.in_flight, &event.params),
             "Network.responseReceived" => {
                 if let Some(id) = id {
                     let empty = is_empty_response(&event.params);
                     if let Some(slot) = self.in_flight.get_mut(id) {
                         match slot {
-                            InFlightResource::Data { empty: flag }
+                            InFlightResource::Data { empty: flag, .. }
                             | InFlightResource::Script { empty: flag, .. } => *flag = empty,
                             InFlightResource::Stylesheet => {}
                         }

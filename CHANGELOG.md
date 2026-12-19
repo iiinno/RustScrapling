@@ -13,6 +13,20 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
+### Added
+- The daemon drives a user-installed Lightpanda first and Chrome behind it when
+  `RUSTSCRAPLING_LIGHTPANDA_PATH` is set (D-064).
+
+### Changed
+- On Linux a headed Chrome no longer opens a window on the desktop. Set
+  `RUSTSCRAPLING_SHOW_BROWSER=1` to see it.
+
+### Fixed
+- A thin page with a cross-site iframe (an ad, a video, a Turnstile widget) no
+  longer holds the content wait for its full 18 s. Chrome reports the end of
+  such a frame's request to the frame's own session, so the page's session
+  counted it as in flight forever.
+
 ## [0.3.0] - 2026-12-15
 
 Full technical analysis and measured benchmarks: [`docs/TECHNICAL_REPORT_v0.3.0.md`](docs/TECHNICAL_REPORT_v0.3.0.md).

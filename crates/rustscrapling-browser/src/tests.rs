@@ -226,6 +226,43 @@ mod core_tests {
     }
 
     #[test]
+    fn a_frame_that_changes_process_is_no_longer_in_flight() {
+        let mut capture = NetworkCapture::default();
+        let mut observe = |method: &str, params: Value| {
+            capture.observe(&CdpEvent {
+                method: method.into(),
+                session_id: Some("session-a".into()),
+                params,
+            });
+            let mut ids: Vec<_> = capture.in_flight.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        observe(
+            "Network.requestWillBeSent",
+            json!({"requestId":"embed","type":"Document","frameId":"child"}),
+        );
+        observe(
+            "Network.requestWillBeSent",
+            json!({"requestId":"data","type":"Fetch","frameId":"main"}),
+        );
+        assert_eq!(
+            observe(
+                "Page.frameDetached",
+                json!({"frameId":"other","reason":"swap"})
+            ),
+            ["data", "embed"]
+        );
+        assert_eq!(
+            observe(
+                "Page.frameDetached",
+                json!({"frameId":"child","reason":"swap"})
+            ),
+            ["data"]
+        );
+    }
+
+    #[test]
     fn aggregate_body_size_and_single_body_size_remain_bounded() {
         let mut capture = NetworkCapture::default();
         for number in 0..24 {
@@ -509,6 +546,22 @@ mod core_tests {
         assert!(parse_obscura_ready("{\"po").is_none());
     }
 
+    #[test]
+    fn lightpanda_port_is_read_from_its_startup_line() {
+        let line = "$time=1797650382971 $scope=note $level=note $msg=\"server running\" address=127.0.0.1:39377 max_connections=16120 max_browser_connections=16";
+        assert_eq!(
+            parse_lightpanda_ready(line).as_deref(),
+            Some("ws://127.0.0.1:39377/")
+        );
+        for other in [
+            "$level=info $msg=\"telemetry status\" disabled=true",
+            "$msg=\"server running\" address=127.0.0.1:0",
+            "$msg=\"server running\"",
+        ] {
+            assert_eq!(parse_lightpanda_ready(other), None, "{other}");
+        }
+    }
+
     #[tokio::test]
     async fn launch_obscura_rejects_a_missing_executable() {
         let missing = std::env::temp_dir().join("rustscrapling-no-such-obscura-binary");
@@ -683,6 +736,16 @@ mod solved_page_wait_tests {
                             "<html><body><main>You passed the check.</main></body></html>"
                                 .to_owned(),
                         ),
+                        // `localhost` is another site than the page's
+                        // `127.0.0.1`, so the frame gets its own process.
+                        "/embed" => (
+                            "text/html",
+                            "<html><body><main>A short page.</main><script>\
+                             const f=document.createElement('iframe');\
+                             f.src=`http://localhost:${location.port}/still`;\
+                             document.body.append(f);</script></body></html>"
+                                .to_owned(),
+                        ),
                         "/slow" => (
                             "text/html",
                             "<html><body><main id=root>Loading</main><script>\
@@ -753,8 +816,31 @@ mod solved_page_wait_tests {
             "a still page waited {after_solve:?} after a solve"
         );
         assert!(
-            without_solve >= Duration::from_millis(CONTENT_WAIT_MS),
-            "without a solve the full wait applies, took {without_solve:?}"
+            without_solve >= crate::backend::EMPTY_PAGE_QUIET,
+            "without a solve a nearly empty page gets the longer wait, took {without_solve:?}"
+        );
+    }
+
+    /// The frame's `Network.loadingFinished` goes to its own target's session.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
+    async fn a_cross_site_iframe_does_not_hold_the_content_wait() {
+        let base = serve().await;
+        let (client, page) = chrome_page(&format!("{base}/embed")).await;
+        let started = tokio::time::Instant::now();
+        wait_after_load(
+            &page,
+            &PageWait::default(),
+            false,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let waited = started.elapsed();
+        client.shutdown().await.unwrap();
+        assert!(
+            waited < Duration::from_secs(5),
+            "a still page with a cross-site iframe waited {waited:?}"
         );
     }
 
@@ -774,6 +860,44 @@ mod solved_page_wait_tests {
         let body = page.source().await.unwrap();
         client.shutdown().await.unwrap();
         assert!(body.contains("Rendered after the load"), "{body}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod offscreen_launch_tests {
+    use super::*;
+
+    #[test]
+    fn a_headed_browser_stays_off_the_desktop_unless_asked_for() {
+        let show = |value: &str| offscreen(false, Some(std::ffi::OsStr::new(value)));
+        assert!(offscreen(false, None));
+        assert!(show("0"));
+        assert!(!show("1"));
+        assert!(!offscreen(true, None));
+    }
+
+    /// The headed browser must not depend on a display, and must not announce
+    /// itself as headless.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
+    async fn a_headed_browser_runs_without_a_window() {
+        let chrome = std::env::var_os("RUSTSCRAPLING_CHROME_FOR_TESTING")
+            .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING to an existing Chrome binary");
+        let mut options = LaunchOptions::new(chrome);
+        options.headless = false;
+        let client = BrowserClient::launch(options).await.unwrap();
+        let pid = client.process_id().unwrap();
+        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let page = client.open_page(false).await.unwrap();
+        let agent = page.evaluate("navigator.userAgent").await.unwrap();
+        client.shutdown().await.unwrap();
+        // Chrome rewrites its argument list into one space-separated string.
+        let has = |text: &[u8], needle: &str| String::from_utf8_lossy(text).contains(needle);
+        assert!(!has(&environment, "\0DISPLAY=") && !has(&environment, "WAYLAND_DISPLAY="));
+        assert!(has(&command, "--ozone-platform=headless"));
+        assert!(!has(&command, "--headless"));
+        assert!(!agent.as_str().unwrap().contains("Headless"), "{agent}");
     }
 }
 
