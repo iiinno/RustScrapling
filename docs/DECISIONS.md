@@ -895,3 +895,12 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 段階: M1 の基盤・CLI・安全ポリシー・型付きエラーを本変更で先行実装。M2（SSO ボタン自動押下・ヘッドレス再ログイン・daemon の認証 Chrome 管理）および M3（MCP `auth_status` / `auth_request`・elicitation）は後続 PR で進める。
 - 試験: `rustscrapling-fetch::auth::tests`（`0700`/`0600` 権限・GET/HEAD 制限・遷移スコープ・provider Cookie 除外・Cookie 値非出力・複数アカウント拒否・非 CDP 起動引数・プロファイル排他ロック `auth_busy`・ログイン壁 `auth_required`）および `crates/rustscrapling-cli/tests/auth_cli.rs`。
 - 戻し方: `auth` モジュールと `Command::Auth`、`FetchErrorKind::Auth*` を削除する（`grants.json` が無い通常実行への影響はゼロ）。
+
+## D-065 画面付きの Chrome の窓をデスクトップに出さない（2026-12-19、`fix/headed-offscreen`）
+
+- 問題: `headed` 段は、拒否されたページで `auto` が自動で使う。デスクトップの PC で動く daemon は `DISPLAY` と `WAYLAND_DISPLAY` を引き継ぐので、エージェントの調査のたびに Chrome の窓が最前面に出て、利用者の操作を妨げた。所有者の指示は「エージェントが勝手に調べるためのものだから画面の最前列に急に現れてユーザーのPC操作を邪魔しないでほしい」。
+- 決定: Linux では `headless = false` の Chrome に `--ozone-platform=headless` を付け、表示先の環境変数を渡さない。`--headless` は付けないので、画面付きの Chrome として振る舞う。Xvfb などの追加の道具は要らず、画面のない VPS でも `headed` 段が使える。
+- 窓を見たいとき: `RUSTSCRAPLING_SHOW_BROWSER=1`。
+- 対象外: 利用者が自分でログインする `auth login` は、この経路を通らないので窓が出る。Linux 以外は変えない。
+- 試験: `offscreen_launch_tests`。実物の Chrome で、表示先の環境変数がないこと、`--headless` がないこと、User-Agent が `Headless` を名乗らないことを確かめる。
+- 戻し方: `BrowserClient::launch` の `offscreen` の分岐を削除する。
