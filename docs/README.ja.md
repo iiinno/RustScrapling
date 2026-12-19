@@ -142,8 +142,9 @@ rustscrapling doctor            # ブラウザ・共有ライブラリ・sandbox
 使うブラウザは次の順で決まります。
 
 1. `--cdp-url`、`--obscura-path`、`--chrome-path` のどれかを指定すると、そのブラウザだけを使います。
-2. 指定がなければ Obscura を使います。`RUSTSCRAPLING_OBSCURA_PATH`、`rustscrapling install obscura` で入れたもの、`PATH` の順に探します。
-3. Chrome は `RUSTSCRAPLING_CHROME_PATH`、`rustscrapling install` で入れたもの、OS の標準の場所の順に探します。Cloudflare の challenge を担当し、Obscura が答えられないときも引き継ぎます。Obscura がないときは Chrome だけを使います。
+2. `RUSTSCRAPLING_LIGHTPANDA_PATH` が自分で入れた Lightpanda を指しているときだけ、daemon は Lightpanda を先に使います。WAF の challenge、アクセスの拒否、時間切れ、中身がほとんどないページは Chrome が引き継ぎ、そのホストは1時間(challenge の後は24時間)Chrome で直接取ります。Lightpanda は AGPL-3.0 なので、CDP で接続するだけで、同梱も自動取得もしません。daemon を通さない単発のコマンドでは使いません。
+3. どちらもなければ Obscura を使います。`RUSTSCRAPLING_OBSCURA_PATH`、`rustscrapling install obscura` で入れたもの、`PATH` の順に探します。
+4. Chrome は `RUSTSCRAPLING_CHROME_PATH`、`rustscrapling install` で入れたもの、OS の標準の場所の順に探します。Cloudflare の challenge を担当し、Obscura が答えられないときも引き継ぎます。Obscura がないときは Chrome だけを使います。
 
 ブラウザが見つからないときは、`rustscrapling install obscura` を案内する型付きのエラーになります。daemon は起動時にブラウザを探すので、入れたあとは再起動してください。
 

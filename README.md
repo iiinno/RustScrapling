@@ -141,9 +141,15 @@ The browser is chosen in this order:
 
 1. `--cdp-url`, `--obscura-path` or `--chrome-path`: only the named browser is
    used.
-2. Otherwise Obscura, taken from the first of `RUSTSCRAPLING_OBSCURA_PATH`,
+2. Lightpanda, only when `RUSTSCRAPLING_LIGHTPANDA_PATH` points at a binary you
+   installed yourself. Chrome takes over on a WAF challenge, a refusal, a
+   timeout, or a page that comes back nearly empty, and serves that host
+   directly for the next hour (24 hours after a challenge). Lightpanda is
+   AGPL-3.0: RustScrapling drives it over CDP and never bundles or downloads it.
+   A one-shot command without a daemon does not use it.
+3. Otherwise Obscura, taken from the first of `RUSTSCRAPLING_OBSCURA_PATH`,
    the installation made by `rustscrapling install obscura`, and `PATH`.
-3. Chrome, taken from the first of `RUSTSCRAPLING_CHROME_PATH`, the
+4. Chrome, taken from the first of `RUSTSCRAPLING_CHROME_PATH`, the
    installation made by `rustscrapling install`, and the usual system
    locations. It handles Cloudflare challenges and takes over when Obscura
    cannot answer; without Obscura it is the only browser.

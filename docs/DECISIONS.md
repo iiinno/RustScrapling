@@ -895,3 +895,24 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 段階: M1 の基盤・CLI・安全ポリシー・型付きエラーを本変更で先行実装。M2（SSO ボタン自動押下・ヘッドレス再ログイン・daemon の認証 Chrome 管理）および M3（MCP `auth_status` / `auth_request`・elicitation）は後続 PR で進める。
 - 試験: `rustscrapling-fetch::auth::tests`（`0700`/`0600` 権限・GET/HEAD 制限・遷移スコープ・provider Cookie 除外・Cookie 値非出力・複数アカウント拒否・非 CDP 起動引数・プロファイル排他ロック `auth_busy`・ログイン壁 `auth_required`）および `crates/rustscrapling-cli/tests/auth_cli.rs`。
 - 戻し方: `auth` モジュールと `Command::Auth`、`FetchErrorKind::Auth*` を削除する（`grants.json` が無い通常実行への影響はゼロ）。
+
+## D-064 Lightpanda を daemon の先頭のエンジンにし、取れないページだけ Chrome が引き継ぐ（2026-12-19、`feat/lightpanda-daemon`）
+
+- 問題: Obscura は本文の少ないページで最低 8 秒待つため遅く、楽天・Stack Overflow・Medium・Product Hunt を取れなかった。Lightpanda の能力値と環境変数は用意されていたが、`BrowserSource` に選択肢がなく、daemon から使えなかった。
+- 計測（エンジン単体。JS が要る 12 ページ×5 周、逐次、状態フォルダはエンジンごとに分離）:
+
+| エンジン | 取得 | 時間の中央値 | メモリの最大 | CPU |
+|---|---|---|---|---|
+| Obscura 0.2.8 | 35/60 | 8.5 秒 | 790 MiB | 323 秒 |
+| Chrome 156 | 42/60 | 3.6 秒 | 5,121 MiB | 422 秒 |
+| Lightpanda 1.0.10 | 43/60 | 1.6 秒 | 213 MiB | 47 秒 |
+
+- 決定:
+  - `RUSTSCRAPLING_LIGHTPANDA_PATH` があるときだけ、Lightpanda を先頭、Chrome を控えにする。指定しない環境の挙動は変えない。`PATH` からは探さない。
+  - `BrowserClient::launch_lightpanda` が `lightpanda serve --port 0` を子プロセスとして起動し、待ち受けたポートを起動時のログの行から読む。送信元の計測（telemetry）は切る。AGPL-3.0 なので、CDP で接続するだけで、同梱・リンク・自動取得はしない。
+  - 控えへ渡す条件は、WAF と空ページに加えて、薄い本文（スクリプトのあるページだけ）、403・429、時間切れ、その他の失敗とする（`BrowserLadder::with_light_primary`）。`InvalidRequest`（公開アドレス限定の拒否など）は渡さない。
+  - 先頭のエンジンに使わせる時間は残りの半分まで。控えが成功したホストは 1 時間だけ控えに直行する。WAF は従来どおり 24 時間。
+  - Obscura と Chrome の組では、渡す条件も待ち時間も変えない。
+  - User-Agent は Lightpanda の名前のままにする。
+- 公開アドレス限定: D-027 の guard を `--http-proxy` に渡す。`net_guard_browser_e2e` の `lightpanda_sends_every_request_through_the_guard` で、リダイレクト・`fetch`・`location`・WebSocket から内部へ 1 本も出ないことを実物で確かめた。CI は Lightpanda を取得しないので、この試験は CI では動かない。
+- 戻し方: `RUSTSCRAPLING_LIGHTPANDA_PATH` を外して daemon を再起動する。

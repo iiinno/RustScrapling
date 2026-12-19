@@ -13,6 +13,10 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
+### Added
+- The daemon drives a user-installed Lightpanda first and Chrome behind it when
+  `RUSTSCRAPLING_LIGHTPANDA_PATH` is set (D-064).
+
 ## [0.3.0] - 2026-12-15
 
 Full technical analysis and measured benchmarks: [`docs/TECHNICAL_REPORT_v0.3.0.md`](docs/TECHNICAL_REPORT_v0.3.0.md).
