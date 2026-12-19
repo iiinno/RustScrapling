@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use url::Url;
 
 /// Why a [`BrowserLadder`] left its first browser.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -191,26 +192,56 @@ pub struct BrowserLadder {
     /// refusal, a failed or slow navigation) the secondary fills.
     light_primary: bool,
     /// Hosts whose pages go to the secondary directly.
-    secondary_hosts: std::sync::Mutex<HashMap<String, SecondaryHost>>,
+    secondary_hosts: Remembered<SecondaryHost>,
+    /// Thin pages the secondary read no better, with the defect the caller saw
+    /// (`None` for a short page that is still usable).
+    no_better_urls: Remembered<Option<FetchErrorKind>>,
 }
 
-/// Why, and since when, a host is served by the secondary engine.
+/// Why a host is served by the secondary engine.
 #[derive(Debug, Clone, Copy)]
 struct SecondaryHost {
     reason: FallbackReason,
     /// The vendor whose challenge the host showed; `None` for a render gap.
     waf: Option<WafVendor>,
-    seen: Instant,
 }
 
-impl SecondaryHost {
-    fn is_current(&self) -> bool {
-        let ttl = if self.waf.is_some() {
-            WAF_HOST_TTL
-        } else {
-            GAP_HOST_TTL
-        };
-        self.seen.elapsed() < ttl
+/// A bounded in-memory map whose entries expire.
+struct Remembered<T>(std::sync::Mutex<HashMap<String, (T, Instant)>>);
+
+impl<T: Copy> Remembered<T> {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(HashMap::new()))
+    }
+
+    fn insert(&self, key: String, value: T, ttl: Duration) {
+        let now = Instant::now();
+        let mut entries = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.len() >= MAX_REMEMBERED && !entries.contains_key(&key) {
+            entries.retain(|_, (_, expires)| *expires > now);
+            if entries.len() >= MAX_REMEMBERED {
+                if let Some(next) = entries
+                    .iter()
+                    .min_by_key(|(_, (_, expires))| *expires)
+                    .map(|(key, _)| key.clone())
+                {
+                    entries.remove(&next);
+                }
+            }
+        }
+        entries.insert(key, (value, now + ttl));
+    }
+
+    fn get(&self, key: &str) -> Option<T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .filter(|(_, expires)| *expires > Instant::now())
+            .map(|(value, _)| *value)
     }
 }
 
@@ -219,8 +250,11 @@ const WAF_HOST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a host skips a lightweight primary after a render gap. Shorter than
 /// [`WAF_HOST_TTL`]: one slow answer must not cost the host a day of Chrome.
 const GAP_HOST_TTL: Duration = Duration::from_secs(60 * 60);
-/// Bound on remembered hosts; the oldest is forgotten first.
-const MAX_SECONDARY_HOSTS: usize = 4096;
+/// How long a thin page is not asked of the secondary again after it read no
+/// better there.
+const NO_BETTER_URL_TTL: Duration = Duration::from_secs(15 * 60);
+/// Bound on each memory; the entry closest to expiry is forgotten first.
+const MAX_REMEMBERED: usize = 4096;
 
 impl BrowserLadder {
     /// Wrap a primary and a fallback backend under the labels used in the note.
@@ -261,7 +295,8 @@ impl BrowserLadder {
             primary_name: primary_name.to_owned(),
             secondary_name: secondary_name.to_owned(),
             light_primary: false,
-            secondary_hosts: std::sync::Mutex::new(HashMap::new()),
+            secondary_hosts: Remembered::new(),
+            no_better_urls: Remembered::new(),
         }
     }
 
@@ -269,40 +304,17 @@ impl BrowserLadder {
         let Ok(host) = domain(url) else {
             return;
         };
-        let mut hosts = self
-            .secondary_hosts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if hosts.len() >= MAX_SECONDARY_HOSTS && !hosts.contains_key(&host) {
-            hosts.retain(|_, entry| entry.is_current());
-            if hosts.len() >= MAX_SECONDARY_HOSTS {
-                if let Some(oldest) = hosts
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.seen)
-                    .map(|(host, _)| host.clone())
-                {
-                    hosts.remove(&oldest);
-                }
-            }
-        }
-        hosts.insert(
-            host,
-            SecondaryHost {
-                reason,
-                waf,
-                seen: Instant::now(),
-            },
-        );
+        let ttl = if waf.is_some() {
+            WAF_HOST_TTL
+        } else {
+            GAP_HOST_TTL
+        };
+        self.secondary_hosts
+            .insert(host, SecondaryHost { reason, waf }, ttl);
     }
 
     fn known_host(&self, url: &str) -> Option<SecondaryHost> {
-        let host = domain(url).ok()?;
-        self.secondary_hosts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&host)
-            .copied()
-            .filter(SecondaryHost::is_current)
+        self.secondary_hosts.get(&domain(url).ok()?)
     }
 
     /// Ask the secondary, with the vendor's strategy when there is one.
@@ -418,6 +430,23 @@ impl BrowserLadder {
                 self.remember(url, reason, Some(vendor));
             }
         }
+        // The same thin answer as when the secondary read no better: asking it
+        // again would only cost its time.
+        let thin_page = match &primary {
+            Ok(page)
+                if self.light_primary
+                    && reason == FallbackReason::ThinContent
+                    && detected_waf.is_none() =>
+            {
+                page_key(url).map(|key| (key, defect_kind(page)))
+            }
+            _ => None,
+        };
+        if let Some((key, defect)) = &thin_page {
+            if self.no_better_urls.get(key).as_ref() == Some(defect) {
+                return primary;
+            }
+        }
         let primary_status = match &primary {
             Ok(response) => response.status.into(),
             Err(error) => error.status,
@@ -441,6 +470,17 @@ impl BrowserLadder {
                 && (200..300).contains(&page.status))
         {
             self.remember(url, reason, None);
+        }
+        // Remember the page only when the primary alone gives the caller what
+        // this fetch gives: its page is the one kept, or both pages fail the
+        // content check the same way.
+        if let (Some((key, defect)), Ok(page)) = (thin_page, &secondary) {
+            if (200..300).contains(&page.status)
+                && classify_waf(page.status, &page.headers, &page.body).is_none()
+                && (!improved || (defect.is_some() && defect == defect_kind(page)))
+            {
+                self.no_better_urls.insert(key, defect, NO_BETTER_URL_TTL);
+            }
         }
         let note = self.switch_note(reason, primary_status);
         match (primary, secondary) {
@@ -615,6 +655,25 @@ fn ladder_error_reason(error: &FetchError) -> Option<FallbackReason> {
         FetchErrorKind::RenderFailed => Some(FallbackReason::Error),
         _ => None,
     }
+}
+
+/// The page an address names: the URL without its fragment.
+fn page_key(url: &str) -> Option<String> {
+    let mut url = Url::parse(url).ok()?;
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+/// The kind of failure the content check gives this page.
+fn defect_kind(page: &FetchResponse) -> Option<FetchErrorKind> {
+    content_defect(
+        page.status,
+        &page.headers,
+        &page.body,
+        page.tier,
+        &page.final_url,
+    )
+    .map(|error| error.kind)
 }
 
 /// What a lightweight primary left out of a page that [`ladder_defect`] accepts:
