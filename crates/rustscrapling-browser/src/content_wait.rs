@@ -100,7 +100,7 @@ pub fn evaluate_content_readiness(
     };
 
     let caps = backend.capabilities();
-    if let Some(quiet_exit) = caps.thin_page_quiet_exit {
+    if let Some(quiet_exit) = caps.quiet_exit(snap.text) {
         // Direct Chrome fast-exit path: never pay Obscura's 8 s D-048 floor,
         // but protect late-hydrated SPAs (empty shell, mutating DOM, or
         // in-flight requests).
@@ -364,12 +364,27 @@ mod tests {
             FastExitVerdict::WaitHydration
         );
 
-        // After hydration grace + 900ms quiet with no in-flight requests: exits settled.
+        // An empty shell stays past the 900ms quiet window (#486).
         assert_eq!(
             evaluate_content_readiness(
                 BrowserBackend::Chrome,
                 Duration::from_millis(950),
                 thin_spa,
+                Some(15),
+                false,
+                crate::CHROME_THIN_PAGE_QUIET,
+            ),
+            FastExitVerdict::WaitHydration
+        );
+        // A short page that does show text settles after the 900ms window.
+        assert_eq!(
+            evaluate_content_readiness(
+                BrowserBackend::Chrome,
+                Duration::from_millis(950),
+                PageActivity {
+                    text: Some(45),
+                    nodes: Some(15),
+                },
                 Some(15),
                 false,
                 crate::CHROME_THIN_PAGE_QUIET,

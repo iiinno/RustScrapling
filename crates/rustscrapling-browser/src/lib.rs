@@ -539,7 +539,7 @@ fn remaining_until(deadline: tokio::time::Instant) -> Duration {
 pub(crate) fn should_extend_wait(elapsed: Duration, in_flight: bool, quiet: Duration) -> bool {
     BrowserBackend::Obscura
         .capabilities()
-        .should_extend_content_wait(elapsed, in_flight, quiet)
+        .should_extend_content_wait(Some(0), elapsed, in_flight, quiet)
 }
 
 /// Apply the caller's post-load waits on the navigated page. Without any, a
@@ -645,7 +645,7 @@ async fn wait_after_load(
                     }
                     let elapsed = started.elapsed();
                     let caps = page.capabilities();
-                    if !caps.should_extend_content_wait(elapsed, in_flight, quiet) {
+                    if !caps.should_extend_content_wait(snap.text, elapsed, in_flight, quiet) {
                         break;
                     }
                     if let Some(reason) =
