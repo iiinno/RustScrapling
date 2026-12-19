@@ -194,13 +194,13 @@ pub struct SsrHydrationResult {
 }
 
 impl SsrHydrationResult {
-    /// Every block is one of `summaries` (sorted, without duplicates).
+    /// Every paragraph is one of `summaries` (sorted, without duplicates).
     fn only_repeats(&self, summaries: &[String]) -> bool {
         let repeated = summaries
             .iter()
             .filter(|text| self.html.contains(&format!("<p>{}</p>", escape_html(text))))
             .count();
-        repeated >= self.blocks
+        repeated > 0 && repeated >= self.html.matches("<p>").count()
     }
 }
 
@@ -1595,8 +1595,7 @@ fn walk_rsc_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut Extr
                 return;
             }
             for item in items {
-                acc.push_entry_title(item);
-                walk_rsc_value(item, key, depth + 1, acc);
+                acc.walk_entry(item, |acc| walk_rsc_value(item, key, depth + 1, acc));
                 if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
                     break;
                 }
@@ -1666,9 +1665,26 @@ impl ExtractedBlocks {
         }
     }
 
-    /// Keep the title of a list entry as a heading. Without it a feed keeps the
-    /// summaries of its entries and loses what they are about (note.com).
-    /// Short labels (menu entries, tags) stay out.
+    /// Walk a list entry and keep its title as a heading above its text. Without
+    /// it a feed keeps the summaries of its entries and loses what they are
+    /// about (note.com). An entry without text is a menu item, not content.
+    fn walk_entry(&mut self, entry: &Value, walk: impl FnOnce(&mut Self)) {
+        let start = self.blocks.len();
+        self.push_entry_title(entry);
+        let titled = self.blocks.len() > start;
+        walk(self);
+        let has_text = || {
+            self.blocks[start..]
+                .iter()
+                .any(|block| block.kind == BlockKind::Paragraph)
+        };
+        if titled && !has_text() {
+            let title = self.blocks.remove(start);
+            self.seen_hashes.remove(&fnv1a_64(title.text.as_bytes()));
+        }
+    }
+
+    /// Short labels (tags) stay out.
     fn push_entry_title(&mut self, entry: &Value) {
         let Value::Object(map) = entry else {
             return;
@@ -3689,8 +3705,7 @@ fn walk_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut Extracte
         }
         Value::Array(items) => {
             for item in items {
-                acc.push_entry_title(item);
-                walk_value(item, key, depth + 1, acc);
+                acc.walk_entry(item, |acc| walk_value(item, key, depth + 1, acc));
                 if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
                     break;
                 }
@@ -4088,10 +4103,25 @@ mod tests {
             )
         };
         assert!(extract_ssr_hydration(&page(""), "https://example.jp/").is_none());
+        // The names of other nodes are headings, not content.
+        let publisher = r#","publisher":[{"@type":"Organization","name":"NHK放送センターの案内"}]"#;
+        assert!(extract_ssr_hydration(&page(publisher), "https://example.jp/").is_none());
         let with_body = format!(r#","text":"{}""#, "本文はここに続きます。".repeat(10));
         let hydrated = extract_ssr_hydration(&page(&with_body), "https://example.jp/")
             .expect("text beyond the description is content");
         assert!(hydrated.html.contains("本文はここに続きます"));
+    }
+
+    #[test]
+    fn a_menu_is_not_content() {
+        let menu = (1..=20)
+            .map(|n| format!(r#"{{"title":"会社概要とアクセスの案内{n}","url":"/{n}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let html = format!(
+            r#"<html><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{{"title":"株式会社サンプル","menu":[{menu}]}}}}}}</script></body></html>"#
+        );
+        assert!(extract_ssr_hydration(&html, "https://example.jp/").is_none());
     }
 
     #[test]
