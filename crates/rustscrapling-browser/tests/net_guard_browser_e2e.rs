@@ -161,6 +161,10 @@ impl Fixture {
     }
 
     fn guard(&self) -> NetGuard {
+        self.guard_allowing(&["127.0.0.1", "rebind.test"])
+    }
+
+    fn guard_allowing(&self, hosts: &[&str]) -> NetGuard {
         let policy: Arc<dyn AddressPolicy> = Arc::new(|address: IpAddr| match address {
             IpAddr::V4(address) => {
                 address.is_loopback() || address.is_private() || address.is_unspecified()
@@ -171,7 +175,7 @@ impl Fixture {
             .with_resolver(Arc::new(FixtureResolver {
                 address: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), self.port),
             }))
-            .with_allowed_hosts([String::from("127.0.0.1"), String::from("rebind.test")])
+            .with_allowed_hosts(hosts)
     }
 }
 
@@ -218,6 +222,16 @@ async fn serve_public(
             "OK",
             page(&format!(
                 "<script>fetch(\"http://{leak}/api\").catch(function () {{}});</script>"
+            )),
+        ),
+        // The browser's own loopback, which a proxy setting may skip.
+        "/cases/loopback" => (
+            200,
+            "OK",
+            page(&format!(
+                "<script>for (const host of [\"{origin}\", \"{}\"]) \
+                 fetch(host + \"/loopback\", {{mode: \"no-cors\"}}).catch(function () {{}});</script>",
+                origin.replace("127.0.0.1", "localhost")
             )),
         ),
         "/cases/iframe" => (
@@ -416,6 +430,26 @@ async fn lightpanda_sends_every_request_through_the_guard() {
         "the unguarded browser never reached the internal fixture"
     );
     fixture.reset_leak_hits();
+
+    // A page on an allowed name may not reach the machine's own loopback, which
+    // proxy settings often exempt.
+    let reached_loopback =
+        || fixture.matched("127.0.0.1", "/loopback") || fixture.matched("localhost", "/loopback");
+    let client = BrowserClient::launch_lightpanda(LightpandaOptions::new(&path))
+        .await
+        .unwrap();
+    let _ = fetch_body(&client, &format!("{}/cases/loopback", fixture.origin)).await;
+    let _ = client.shutdown().await;
+    assert!(reached_loopback(), "the loopback case sends no request");
+    fixture.requests.lock().unwrap().clear();
+    let mut options = LightpandaOptions::new(&path);
+    options.net_guard = Some(fixture.guard_allowing(&["rebind.test"]));
+    let client = BrowserClient::launch_lightpanda(options).await.unwrap();
+    let url = format!("http://rebind.test:{}/cases/loopback", fixture.port);
+    let _ = fetch_body(&client, &url).await;
+    let _ = client.shutdown().await;
+    assert!(fixture.matched("rebind.test", "/cases/loopback"));
+    assert!(!reached_loopback(), "loopback was reached past the guard");
 
     let mut options = LightpandaOptions::new(path);
     options.net_guard = Some(fixture.guard());

@@ -425,9 +425,16 @@ impl BrowserLadder {
         let secondary = self
             .ask_secondary(url, headed, detected_waf, deadline)
             .await;
+        let improved = match (&primary, &secondary) {
+            (Ok(primary), Ok(page)) => {
+                ladder_page_improves((page.status, &page.body), (primary.status, &primary.body))
+            }
+            (_, secondary) => secondary.is_ok(),
+        };
         // Only a page the secondary did render proves that the primary is the
         // one missing something; a page that is short everywhere proves nothing.
         if self.light_primary
+            && improved
             && detected_waf.is_none()
             && reason != FallbackReason::Unavailable
             && matches!(&secondary, Ok(page) if render_gap(page).is_none()
@@ -440,10 +447,6 @@ impl BrowserLadder {
             // Both answered: keep the fallback when it is usable or simply
             // carries more of the document than the challenged page did.
             (Ok(primary), Ok(mut page)) => {
-                let improved = ladder_page_improves(
-                    (page.status, &page.body),
-                    (primary.status, &primary.body),
-                );
                 if !improved {
                     return Ok(primary);
                 }

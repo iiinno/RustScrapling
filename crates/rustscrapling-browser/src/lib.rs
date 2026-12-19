@@ -1124,10 +1124,10 @@ impl BrowserClient {
         ])
         .env("LIGHTPANDA_DISABLE_TELEMETRY", "true")
         .kill_on_drop(true);
-        // A proxy exception inherited from the environment would let requests
-        // leave without the guard.
-        for name in ["NO_PROXY", "no_proxy"] {
-            cmd.env_remove(name);
+        // A proxy or proxy exception inherited from the environment would let
+        // requests leave without the guard.
+        for name in ["NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            cmd.env_remove(name).env_remove(name.to_ascii_lowercase());
         }
         if let Some(guard) = &net_guard {
             cmd.arg("--http-proxy").arg(guard.endpoint());
@@ -4271,7 +4271,7 @@ async fn read_lightpanda_endpoint(child: &mut Child) -> Result<String, BrowserEr
     Ok(endpoint)
 }
 
-const LIGHTPANDA_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const LIGHTPANDA_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn parse_lightpanda_ready(line: &str) -> Option<String> {
     if !line.contains("server running") {

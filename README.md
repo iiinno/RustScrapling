@@ -146,7 +146,8 @@ The browser is chosen in this order:
    timeout, or a page that comes back nearly empty, and serves that host
    directly for the next hour (24 hours after a challenge). Lightpanda is
    AGPL-3.0: RustScrapling drives it over CDP and never bundles or downloads it.
-   A one-shot command without a daemon does not use it.
+   It is meant for the daemon: a one-shot `auto` uses the installed Chrome or
+   Obscura instead.
 3. Otherwise Obscura, taken from the first of `RUSTSCRAPLING_OBSCURA_PATH`,
    the installation made by `rustscrapling install obscura`, and `PATH`.
 4. Chrome, taken from the first of `RUSTSCRAPLING_CHROME_PATH`, the

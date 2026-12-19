@@ -351,15 +351,18 @@ async fn a_light_primary_keeps_pages_the_secondary_cannot_improve() {
         assert_eq!((page.status, page.body), (status, body));
         assert_eq!(*chrome.calls.lock().await, 0);
     }
-    // A page that is short in both engines does not send the host to Chrome.
-    let light = Scripted::new(Ok((200, thin_render())));
-    let chrome = Scripted::new(Ok((200, thin_render())));
-    let ladder =
-        BrowserLadder::with_light_primary(light.clone(), "lightpanda", chrome.clone(), "chrome");
-    for _ in 0..2 {
-        ladder.fetch("https://example.com/", false).await.unwrap();
+    // A page that Chrome shows no more of does not send the host to Chrome.
+    for no_better in [thin_render(), b"<html><body></body></html>".to_vec()] {
+        let light = Scripted::new(Ok((200, thin_render())));
+        let chrome = Scripted::new(Ok((200, no_better)));
+        let ladder =
+            BrowserLadder::with_light_primary(light.clone(), "lightpanda", chrome, "chrome");
+        for _ in 0..2 {
+            let page = ladder.fetch("https://example.com/", false).await.unwrap();
+            assert_eq!(page.body, thin_render());
+        }
+        assert_eq!(*light.calls.lock().await, 2);
     }
-    assert_eq!(*light.calls.lock().await, 2);
     // A policy refusal is final: no engine may retry it.
     let light = Scripted::new(Err(failure(FetchErrorKind::InvalidRequest)));
     let chrome = Scripted::new(Ok((200, article())));

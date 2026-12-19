@@ -914,5 +914,5 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - 先頭のエンジンに使わせる時間は残りの半分まで。控えが成功したホストは 1 時間だけ控えに直行する。WAF は従来どおり 24 時間。
   - Obscura と Chrome の組では、渡す条件も待ち時間も変えない。
   - User-Agent は Lightpanda の名前のままにする。
-- 公開アドレス限定: D-027 の guard を `--http-proxy` に渡す。`net_guard_browser_e2e` の `lightpanda_sends_every_request_through_the_guard` で、リダイレクト・`fetch`・`location`・WebSocket から内部へ 1 本も出ないことを実物で確かめた。CI は Lightpanda を取得しないので、この試験は CI では動かない。
+- 公開アドレス限定: D-027 の guard を `--http-proxy` に渡す。`net_guard_browser_e2e` の `lightpanda_sends_every_request_through_the_guard` で、リダイレクト・`fetch`・`location`・WebSocket から内部へ 1 本も出ないことを実物で確かめた。`127.0.0.1` と `localhost` への要求も、proxy の例外にならず guard が止める。CI は Lightpanda を取得しないので、この試験は CI では動かない。
 - 戻し方: `RUSTSCRAPLING_LIGHTPANDA_PATH` を外して daemon を再起動する。
