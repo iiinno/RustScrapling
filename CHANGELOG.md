@@ -20,6 +20,7 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 ### Changed
 - On Linux a headed Chrome no longer opens a window on the desktop. Set
   `RUSTSCRAPLING_SHOW_BROWSER=1` to see it.
+- With Lightpanda, a page whose text is ready no longer waits as long for slow images or scripts that hold back its `load` event.
 
 ### Fixed
 - A thin page with a cross-site iframe (an ad, a video, a Turnstile widget) no
