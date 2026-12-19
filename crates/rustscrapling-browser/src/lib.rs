@@ -538,13 +538,45 @@ impl OriginTracker {
     }
 }
 
+/// Budget of the DOM read behind `last_observed_document`.
+const LAST_SOURCE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Bounds the navigation of [`BrowserPage::park`]. Only the next fetch on the
+/// same tab waits for it.
+const PARK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The default tab, held for one fetch. However the fetch ends (a cancelled
+/// future included), dropping the lease parks the tab on a background task
+/// that keeps the tab's lock: the caller gets its result at once, and the next
+/// fetch starts after the tab has settled on `about:blank` (D-066).
+struct DefaultPageLease {
+    page: Option<tokio::sync::OwnedMutexGuard<Option<BrowserPage>>>,
+    failed: bool,
+}
+
+impl Drop for DefaultPageLease {
+    fn drop(&mut self) {
+        let Some(page) = self.page.take().filter(|page| page.is_some()) else {
+            return;
+        };
+        let failed = self.failed;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Some(tab) = page.as_ref() {
+                    tab.park(failed).await;
+                }
+            });
+        }
+    }
+}
+
 /// An independent browser connection with a single reusable default tab.
 /// Use `open_page` to create additional tabs in the same browser context.
 pub struct BrowserClient {
     connection: Arc<Connection>,
     endpoint: String,
     backend: BrowserBackend,
-    default_page: Mutex<Option<BrowserPage>>,
+    default_page: Arc<Mutex<Option<BrowserPage>>>,
     owned_child: Option<Child>,
     owned_profile: Option<PathBuf>,
     /// D-027 egress guard, when this client was launched with one. Dropping it
@@ -1010,7 +1042,7 @@ impl BrowserClient {
             connection,
             endpoint,
             backend: BrowserBackend::Chrome,
-            default_page: Mutex::new(None),
+            default_page: Arc::new(Mutex::new(None)),
             owned_child: Some(child),
             owned_profile: profile_guard.take(),
             net_guard,
@@ -1107,7 +1139,7 @@ impl BrowserClient {
             connection,
             endpoint,
             backend: BrowserBackend::Obscura,
-            default_page: Mutex::new(None),
+            default_page: Arc::new(Mutex::new(None)),
             owned_child: Some(child),
             owned_profile: Some(profile),
             net_guard,
@@ -1174,7 +1206,7 @@ impl BrowserClient {
             connection,
             endpoint,
             backend: BrowserBackend::Lightpanda,
-            default_page: Mutex::new(None),
+            default_page: Arc::new(Mutex::new(None)),
             owned_child: Some(child),
             owned_profile: None,
             net_guard,
@@ -1214,7 +1246,7 @@ impl BrowserClient {
             connection,
             endpoint: ws_endpoint.to_owned(),
             backend,
-            default_page: Mutex::new(None),
+            default_page: Arc::new(Mutex::new(None)),
             owned_child: None,
             owned_profile: None,
             net_guard: None,
@@ -1446,15 +1478,19 @@ impl BrowserClient {
     /// Last top-level document response observed on the default page for `url`,
     /// including status/headers captured before a mid-response CDP disconnect or
     /// EOF (#149). When the connection is still open and no body was captured,
-    /// attempts a short best-effort DOM read.
+    /// attempts a short best-effort DOM read, or uses the one made before a
+    /// failed fetch's tab was parked (D-066).
     pub async fn last_observed_document(&self, url: &str) -> Option<ObservedDocument> {
         let page = self.default_page.lock().await;
         let tab = page.as_ref()?;
         let mut observed = tab.last_observed_document(url).await;
         if !self.is_disconnected() && observed.as_ref().is_none_or(|doc| doc.body.is_none()) {
-            if let Ok(Ok(html)) =
-                tokio::time::timeout(Duration::from_millis(250), tab.source()).await
-            {
+            let parked = tab.network.lock().await.parked.clone();
+            let html = match parked {
+                Some(parked) => parked.source,
+                None => tab.source_within(LAST_SOURCE_TIMEOUT).await,
+            };
+            if let Some(html) = html {
                 if !html.is_empty() {
                     match observed.as_mut() {
                         Some(doc) => doc.body = Some(html),
@@ -1475,7 +1511,7 @@ impl BrowserClient {
     }
     async fn ensure_default_page<'a>(
         &self,
-        page: &'a mut tokio::sync::MutexGuard<'_, Option<BrowserPage>>,
+        page: &'a mut Option<BrowserPage>,
         capture_network: bool,
         settings: Option<&PageSettings>,
     ) -> Result<&'a BrowserPage, BrowserError> {
@@ -1484,7 +1520,7 @@ impl BrowserClient {
             if let Some(settings) = settings {
                 created.apply_settings(settings).await?;
             }
-            **page = Some(created);
+            *page = Some(created);
         }
         Ok(page.as_ref().expect("initialized above"))
     }
@@ -1509,13 +1545,35 @@ impl BrowserClient {
         options: BrowserGetOptions,
         solve_waf: Option<(WafChallengeVendor, WafSolveStrategy, f64)>,
     ) -> Result<BrowserResponse, BrowserError> {
-        let mut page = self.default_page.lock().await;
+        let mut page = Arc::clone(&self.default_page).lock_owned().await;
+        // An attached browser is the user's own: its tab keeps the page, which
+        // they may be looking at or solving by hand.
+        if self.owned_child.is_none() {
+            return self
+                .fetch_on_default_page(&mut page, url, options, solve_waf)
+                .await;
+        }
+        let mut lease = DefaultPageLease {
+            page: Some(page),
+            failed: true,
+        };
+        let page = lease.page.as_mut().expect("taken only on drop");
+        let result = self
+            .fetch_on_default_page(page, url, options, solve_waf)
+            .await;
+        lease.failed = result.is_err();
+        result
+    }
+
+    async fn fetch_on_default_page(
+        &self,
+        page: &mut Option<BrowserPage>,
+        url: &str,
+        options: BrowserGetOptions,
+        solve_waf: Option<(WafChallengeVendor, WafSolveStrategy, f64)>,
+    ) -> Result<BrowserResponse, BrowserError> {
         let tab = self
-            .ensure_default_page(
-                &mut page,
-                options.capture_network,
-                options.settings.as_ref(),
-            )
+            .ensure_default_page(page, options.capture_network, options.settings.as_ref())
             .await?;
         if options.capture_network && !tab.network_enabled {
             tab.raw("Network.enable", json!({})).await?;
@@ -1957,7 +2015,6 @@ impl BrowserClient {
     }
 
     pub async fn shutdown(mut self) -> Result<(), BrowserError> {
-        self.default_page.lock().await.take();
         // The kill and the profile removal are independent: a client that
         // connected to an external endpoint owns no child process but can still
         // own a throwaway profile, and nesting the removal under the child check
@@ -1983,6 +2040,9 @@ impl BrowserClient {
                 let _ = child.kill().await;
             }
         }
+        // After the kill: a tab still being parked then fails at once, while
+        // an attached browser's tab is simply released.
+        self.default_page.lock().await.take();
         if let Some(profile) = self.owned_profile.take() {
             discard_profile(&profile).await;
         }
@@ -2917,6 +2977,50 @@ impl BrowserPage {
             }
         }
         Ok(())
+    }
+
+    /// Leave a fetched page for `about:blank`, so its scripts, timers and
+    /// requests stop while the tab waits for the next fetch (D-066). Best
+    /// effort. Returns once the monitor has seen the blank document load, so
+    /// none of its events are left for the next navigation.
+    async fn park(&self, failed: bool) {
+        // `last_observed_document` reads the DOM after a failed fetch, and the
+        // blank page would replace it.
+        let source = if failed {
+            self.source_within(LAST_SOURCE_TIMEOUT).await
+        } else {
+            None
+        };
+        self.wait_network_caught_up(Duration::from_millis(50)).await;
+        self.network.lock().await.parked = Some(network::ParkedPage { source });
+        let settled = async {
+            let navigated = self
+                .raw("Page.navigate", json!({"url": "about:blank"}))
+                .await
+                .ok()?;
+            let loader = navigated.get("loaderId")?.as_str()?.to_owned();
+            loop {
+                let changed = self.monitor_notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let state = self.monitor.lock();
+                    if state.loader_id.as_ref() == Some(&loader) && state.lifecycle.contains("load")
+                    {
+                        return Some(());
+                    }
+                }
+                changed.await;
+            }
+        };
+        let _ = tokio::time::timeout(PARK_TIMEOUT, settled).await;
+    }
+
+    async fn source_within(&self, timeout: Duration) -> Option<String> {
+        tokio::time::timeout(timeout, self.source())
+            .await
+            .ok()?
+            .ok()
     }
 
     /// HTML source via DOM.getDocument/getOuterHTML, including open Shadow
