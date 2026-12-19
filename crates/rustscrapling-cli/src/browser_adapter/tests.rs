@@ -846,3 +846,28 @@ fn bench_browser_adapter_400kb_response_conversion() {
     assert_eq!(total_bytes, iters * template_html.len());
     assert_eq!(err_hits, err_iters);
 }
+
+#[tokio::test]
+async fn a_headed_window_is_reaped_before_the_headless_browser() {
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let endpoint = mock_cdp_ws_server(Arc::clone(&connections)).await;
+    let backend = CdpBackend::with_pool(
+        BrowserSource::Endpoint(endpoint),
+        None,
+        None,
+        PageWait::default(),
+        None,
+        false,
+        1,
+    );
+    drop(backend.lease(false).await.expect("headless lease"));
+    drop(backend.lease(true).await.expect("headed lease"));
+    backend
+        .headed_idle_timeout_ms
+        .store(20, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert_eq!(backend.reap_idle().await, 1);
+    assert!(backend.headed.lock().await.client.is_none());
+    assert!(backend.headless[0].lock().await.client.is_some());
+    backend.shutdown().await;
+}

@@ -20,6 +20,9 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 ### Changed
 - On Linux a headed Chrome no longer opens a window on the desktop. Set
   `RUSTSCRAPLING_SHOW_BROWSER=1` to see it.
+- The daemon's browsers leave a page as soon as its fetch is over, so its scripts and requests no longer use CPU between fetches. The caller does not wait for it. A browser attached with `--cdp-url` keeps its page (D-066).
+- An unused headed Chrome is closed after 15 seconds instead of 60. `RUSTSCRAPLING_CHROME_IDLE_SECS` and `RUSTSCRAPLING_BROWSER_IDLE_SECS` still set the time for both headless and headed (D-066).
+- With Lightpanda, a page whose text is ready no longer waits as long for slow images or scripts that hold back its `load` event.
 
 ### Fixed
 - A thin page with a cross-site iframe (an ad, a video, a Turnstile widget) no

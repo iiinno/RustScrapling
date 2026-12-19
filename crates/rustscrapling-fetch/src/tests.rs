@@ -355,13 +355,26 @@ async fn a_light_primary_keeps_pages_the_secondary_cannot_improve() {
     for no_better in [thin_render(), b"<html><body></body></html>".to_vec()] {
         let light = Scripted::new(Ok((200, thin_render())));
         let chrome = Scripted::new(Ok((200, no_better)));
-        let ladder =
-            BrowserLadder::with_light_primary(light.clone(), "lightpanda", chrome, "chrome");
-        for _ in 0..2 {
-            let page = ladder.fetch("https://example.com/", false).await.unwrap();
+        let ladder = BrowserLadder::with_light_primary(
+            light.clone(),
+            "lightpanda",
+            chrome.clone(),
+            "chrome",
+        );
+        // Chrome is asked once per address; an app may route by the fragment.
+        for (url, chrome_calls) in [
+            ("https://example.com/", 1),
+            ("https://example.com/", 1),
+            ("https://example.com/#/other", 2),
+            ("https://example.com/other", 3),
+            ("https://example.com/other?page=2", 4),
+        ] {
+            let page = ladder.fetch(url, false).await.unwrap();
             assert_eq!(page.body, thin_render());
+            assert_eq!(fallback_note(&page), None);
+            assert_eq!(*chrome.calls.lock().await, chrome_calls, "{url}");
         }
-        assert_eq!(*light.calls.lock().await, 2);
+        assert_eq!(*light.calls.lock().await, 5);
     }
     // A policy refusal is final: no engine may retry it.
     let light = Scripted::new(Err(failure(FetchErrorKind::InvalidRequest)));
@@ -373,6 +386,80 @@ async fn a_light_primary_keeps_pages_the_secondary_cannot_improve() {
         .unwrap_err();
     assert_eq!(error.kind, FetchErrorKind::InvalidRequest);
     assert_eq!(*chrome.calls.lock().await, 0);
+}
+
+#[tokio::test]
+async fn a_light_primary_asks_again_when_the_secondary_gave_no_verdict() {
+    let refusal = b"<html><body>Forbidden</body></html>".to_vec();
+    for no_verdict in [
+        Err(failure(FetchErrorKind::Timeout)),
+        Err(failure(FetchErrorKind::Transport)),
+        Err(failure(FetchErrorKind::BrowserUnavailable)),
+        Ok((503, refusal.clone())),
+        Ok((403, refusal.clone())),
+        Ok((429, refusal)),
+        Ok((200, challenge())),
+    ] {
+        let light = Scripted::new(Ok((200, thin_render())));
+        let chrome = Scripted::new(no_verdict.clone());
+        let ladder =
+            BrowserLadder::with_light_primary(light, "lightpanda", chrome.clone(), "chrome");
+        for _ in 0..2 {
+            let page = ladder.fetch("https://example.com/", false).await.unwrap();
+            assert_eq!(page.body, thin_render());
+        }
+        assert_eq!(*chrome.calls.lock().await, 2, "{no_verdict:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_light_primary_never_changes_the_answer_by_skipping_the_secondary() {
+    let empty = b"<html><body></body></html>".to_vec();
+    let loading = |text: &str| {
+        format!(
+            "<html><body><div id=app>{text}</div><script>{}</script></body></html>",
+            "render();".repeat(40)
+        )
+        .into_bytes()
+    };
+    let kind = |page: &FetchResponse| {
+        content_defect(
+            page.status,
+            &page.headers,
+            &page.body,
+            page.tier,
+            &page.final_url,
+        )
+        .map(|error| error.kind)
+    };
+    for (light, chrome, defect, chrome_calls) in [
+        // Both fail the content check the same way: Chrome is not asked again.
+        (
+            loading("Loading..."),
+            loading("Loading, please wait..."),
+            Some(FetchErrorKind::ThinContent),
+            1,
+        ),
+        // Chrome's page is short but usable, or fails in another way: skipping
+        // it would change what the caller gets.
+        (empty.clone(), thin_render(), None, 2),
+        (
+            empty,
+            loading("Loading..."),
+            Some(FetchErrorKind::ThinContent),
+            2,
+        ),
+    ] {
+        let light = Scripted::new(Ok((200, light)));
+        let chrome = Scripted::new(Ok((200, chrome)));
+        let ladder =
+            BrowserLadder::with_light_primary(light, "lightpanda", chrome.clone(), "chrome");
+        for _ in 0..2 {
+            let page = ladder.fetch("https://example.com/", false).await.unwrap();
+            assert_eq!(kind(&page), defect);
+        }
+        assert_eq!(*chrome.calls.lock().await, chrome_calls, "{defect:?}");
+    }
 }
 
 #[tokio::test]

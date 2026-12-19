@@ -26,6 +26,9 @@ pub const MAX_SSR_TEXT_BLOCKS: usize = 256;
 pub const MAX_SSR_CAPTURED_JSON_BYTES: usize = 512 * 1024;
 /// Weighted length a list entry's title needs to be kept as a heading.
 const MIN_ENTRY_TITLE_SCORE: usize = 12;
+/// Entry titles without text kept per page, so that a long list cannot use up
+/// [`MAX_SSR_TEXT_BLOCKS`] before the article.
+const MAX_BARE_TITLES: usize = MAX_SSR_TEXT_BLOCKS / 2;
 /// Maximum number of `self.__next_f.push([1, "..."])` calls accumulated per page.
 pub const MAX_RSC_PUSH_CALLS: usize = 512;
 /// Maximum total unescaped bytes accumulated across RSC flight payloads (2 MiB).
@@ -1628,6 +1631,9 @@ fn walk_rsc_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut Extr
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockKind {
     Heading(u8),
+    /// The title of a list entry that has no text of its own: an article in a
+    /// feed or an item of a menu. Kept, but no evidence that the page was read.
+    BareTitle,
     Paragraph,
 }
 
@@ -1667,7 +1673,7 @@ impl ExtractedBlocks {
 
     /// Walk a list entry and keep its title as a heading above its text. Without
     /// it a feed keeps the summaries of its entries and loses what they are
-    /// about (note.com). An entry without text is a menu item, not content.
+    /// about (note.com).
     fn walk_entry(&mut self, entry: &Value, walk: impl FnOnce(&mut Self)) {
         let start = self.blocks.len();
         self.push_entry_title(entry);
@@ -1679,8 +1685,12 @@ impl ExtractedBlocks {
                 .any(|block| block.kind == BlockKind::Paragraph)
         };
         if titled && !has_text() {
-            let title = self.blocks.remove(start);
-            self.seen_hashes.remove(&fnv1a_64(title.text.as_bytes()));
+            let bare = |block: &&ExtractedBlock| block.kind == BlockKind::BareTitle;
+            if self.blocks.iter().filter(bare).count() < MAX_BARE_TITLES {
+                self.blocks[start].kind = BlockKind::BareTitle;
+            } else {
+                self.blocks.remove(start);
+            }
         }
     }
 
@@ -2521,6 +2531,9 @@ fn build_json_ld_hydration_result(
             BlockKind::Heading(level) => {
                 let _ = write!(html, "<h{level}>{}</h{level}>", escape_html(&block.text));
             }
+            BlockKind::BareTitle => {
+                let _ = write!(html, "<h3>{}</h3>", escape_html(&block.text));
+            }
             BlockKind::Paragraph => {
                 let _ = write!(html, "<p>{}</p>", escape_html(&block.text));
             }
@@ -3163,18 +3176,21 @@ fn finalize_hydration_result(
     raw_json: &str,
     page_url: &str,
 ) -> Option<SsrHydrationResult> {
-    if acc.blocks.is_empty() {
-        return None;
-    }
-
     let mut combined_text = String::new();
     if let Some(title) = &acc.title {
         combined_text.push_str(title);
         combined_text.push('\n');
     }
+    let mut read_text = false;
     for block in &acc.blocks {
-        combined_text.push_str(&block.text);
-        combined_text.push('\n');
+        if block.kind != BlockKind::BareTitle {
+            read_text = true;
+            combined_text.push_str(&block.text);
+            combined_text.push('\n');
+        }
+    }
+    if !read_text {
+        return None;
     }
 
     let text_score = effective_text_score(&combined_text);
@@ -3207,6 +3223,9 @@ fn finalize_hydration_result(
         match block.kind {
             BlockKind::Heading(level) => {
                 let _ = write!(html, "<h{level}>{}</h{level}>", escape_html(&block.text));
+            }
+            BlockKind::BareTitle => {
+                let _ = write!(html, "<h3>{}</h3>", escape_html(&block.text));
             }
             BlockKind::Paragraph => {
                 let _ = write!(html, "<p>{}</p>", escape_html(&block.text));
@@ -4133,12 +4152,17 @@ mod tests {
                 "name":"Next.MetadataOutlet","heading":{{"title":"今日の注目記事"}},
                 "menu":[{{"title":"Login"}}],
                 "meta":[{{"name":"twitter:app:name:iphone","content":"x"}}],
+                "ranking":[{{"name":"説明のない記事でも題名は残る","url":"/n/1"}}],
                 "notes":[{{"name":"家のごはんが増える話","description":"{summary}その一"}},{{"name":"京都で過ごした特別な時間","description":"{summary}その二"}}]
             }}}}}}</script></body></html>"#
         );
         let hydrated = extract_ssr_hydration(&html, "https://example.jp/").unwrap();
         assert_eq!(hydrated.title.as_deref(), Some("今日の注目記事"));
-        for title in ["家のごはんが増える話", "京都で過ごした特別な時間"] {
+        for title in [
+            "説明のない記事でも題名は残る",
+            "家のごはんが増える話",
+            "京都で過ごした特別な時間",
+        ] {
             assert!(
                 hydrated.html.contains(&format!("<h3>{title}</h3>")),
                 "{title}"
