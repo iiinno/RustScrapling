@@ -12,11 +12,11 @@ use std::time::Duration;
 
 use crate::content_wait::{ACTIVE_EXTENSION_GRACE, MAX_ACTIVE_CONTENT_WAIT_MS};
 use crate::nav_ready::{
-    PendingNavTiming, EARLY_STOP_LOADING_TIMEOUT, PENDING_NAV_PROBE_GRACE,
-    PENDING_NAV_PROBE_INTERVAL, PENDING_NAV_PROBE_TIMEOUT, STABLE_LOADING_PROBES,
-    UNRESPONSIVE_PROBE_LIMIT,
+    PendingNavTiming, CHROME_READY_LOAD_GRACE, CHROME_READY_POLL_INTERVAL,
+    EARLY_STOP_LOADING_TIMEOUT, PENDING_NAV_PROBE_GRACE, PENDING_NAV_PROBE_INTERVAL,
+    PENDING_NAV_PROBE_TIMEOUT, STABLE_LOADING_PROBES, UNRESPONSIVE_PROBE_LIMIT,
 };
-use crate::{CONTENT_WAIT_MS, READY_LOAD_GRACE};
+use crate::{CONTENT_WAIT_MS, READY_LOAD_GRACE, READY_POLL_INTERVAL};
 
 /// Quiet window (no in-flight data/script/stylesheet requests, no DOM/text
 /// mutations, no main-frame navigation) after which a direct Chrome session can
@@ -289,6 +289,10 @@ pub struct BackendCapabilities {
     /// anonymous isolated world (`Page.createIsolatedWorld` + `contextId`) to
     /// avoid touching main-world globals or triggering page JS traps.
     pub supports_isolated_world: bool,
+    /// Whether the post-commit wait uses the short probe cadence and the
+    /// rich-stable exit. Needs a server that replies to `Page.navigate` at the
+    /// commit and reports its requests as they happen.
+    pub fast_post_commit_readiness: bool,
     /// Whether `Browser.getWindowForTarget` / `Browser.setWindowBounds` are
     /// supported for aligning `window.outerWidth`/`outerHeight` with viewport.
     pub supports_window_bounds: bool,
@@ -309,6 +313,7 @@ impl BackendCapabilities {
         unresponsive_probe_limit: CHROME_UNRESPONSIVE_PROBE_LIMIT,
         requires_timezone_verification: false,
         supports_isolated_world: true,
+        fast_post_commit_readiness: true,
         supports_window_bounds: true,
         supports_child_frame_auto_attach: true,
         supports_proxy_auth_fetch: true,
@@ -324,6 +329,7 @@ impl BackendCapabilities {
         unresponsive_probe_limit: UNRESPONSIVE_PROBE_LIMIT,
         requires_timezone_verification: true,
         supports_isolated_world: false,
+        fast_post_commit_readiness: false,
         supports_window_bounds: false,
         supports_child_frame_auto_attach: false,
         supports_proxy_auth_fetch: false,
@@ -341,6 +347,7 @@ impl BackendCapabilities {
         unresponsive_probe_limit: LIGHTPANDA_UNRESPONSIVE_PROBE_LIMIT,
         requires_timezone_verification: true,
         supports_isolated_world: false,
+        fast_post_commit_readiness: true,
         supports_window_bounds: false,
         supports_child_frame_auto_attach: false,
         supports_proxy_auth_fetch: false,
@@ -356,10 +363,22 @@ impl BackendCapabilities {
         unresponsive_probe_limit: UNRESPONSIVE_PROBE_LIMIT,
         requires_timezone_verification: true,
         supports_isolated_world: false,
+        fast_post_commit_readiness: false,
         supports_window_bounds: true,
         supports_child_frame_auto_attach: true,
         supports_proxy_auth_fetch: true,
     };
+
+    /// Grace before the first post-commit readiness probe, and the interval
+    /// between probes.
+    #[inline]
+    pub(crate) const fn post_commit_probe_timing(self) -> (Duration, Duration) {
+        if self.fast_post_commit_readiness {
+            (CHROME_READY_LOAD_GRACE, CHROME_READY_POLL_INTERVAL)
+        } else {
+            (READY_LOAD_GRACE, READY_POLL_INTERVAL)
+        }
+    }
 
     /// Build the backend-tuned [`PendingNavTiming`] for `Page.navigate`.
     #[inline]
@@ -602,6 +621,30 @@ mod tests {
         assert!(!obscura.supports_window_bounds);
         assert!(!obscura.supports_child_frame_auto_attach);
         assert!(!obscura.supports_proxy_auth_fetch);
+    }
+
+    #[test]
+    fn fast_post_commit_readiness_covers_chrome_and_lightpanda_only() {
+        let fast = (CHROME_READY_LOAD_GRACE, CHROME_READY_POLL_INTERVAL);
+        let slow = (READY_LOAD_GRACE, READY_POLL_INTERVAL);
+        for (backend, enabled, timing) in [
+            (BrowserBackend::Chrome, true, fast),
+            (BrowserBackend::Lightpanda, true, fast),
+            (BrowserBackend::Obscura, false, slow),
+            (BrowserBackend::External, false, slow),
+            (BrowserBackend::Custom("servo-cdp"), false, slow),
+        ] {
+            let capabilities = backend.capabilities();
+            assert_eq!(
+                capabilities.fast_post_commit_readiness, enabled,
+                "{backend:?}"
+            );
+            assert_eq!(
+                capabilities.post_commit_probe_timing(),
+                timing,
+                "{backend:?}"
+            );
+        }
     }
 
     #[test]

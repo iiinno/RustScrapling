@@ -2751,17 +2751,9 @@ impl BrowserPage {
             // in "loading" still times out at the caller's deadline.
             let mut ready_poll: Option<tokio::time::Instant> = None;
             let mut tracker = nav_ready::NavReadinessTracker::default();
-            let chrome_fast_exit = self.capabilities().supports_isolated_world;
-            let ready_load_grace = if chrome_fast_exit {
-                nav_ready::CHROME_READY_LOAD_GRACE
-            } else {
-                READY_LOAD_GRACE
-            };
-            let ready_poll_interval = if chrome_fast_exit {
-                nav_ready::CHROME_READY_POLL_INTERVAL
-            } else {
-                READY_POLL_INTERVAL
-            };
+            let capabilities = self.capabilities();
+            let chrome_fast_exit = capabilities.fast_post_commit_readiness;
+            let (ready_load_grace, ready_poll_interval) = capabilities.post_commit_probe_timing();
             loop {
                 let received = {
                     let recv = receiver.recv();
