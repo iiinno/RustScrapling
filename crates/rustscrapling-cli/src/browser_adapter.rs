@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustscrapling_browser::{
-    BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions, PageWait,
-    PreExtractOptions, WafChallengeVendor, WafSolveStrategy,
+    BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, LightpandaOptions, ObscuraOptions,
+    PageWait, PreExtractOptions, WafChallengeVendor, WafSolveStrategy,
 };
 use rustscrapling_fetch::{classify_waf, clearance::is_clearance_cookie, Clearance, WafVendor};
 use rustscrapling_fetch::{
@@ -24,6 +24,8 @@ enum BrowserSource {
     Endpoint(String),
     /// `obscura serve`, launched and stopped by this process.
     Obscura(PathBuf),
+    /// A user-installed `lightpanda serve`, launched and stopped by this process.
+    Lightpanda(PathBuf),
     /// Chrome/Chromium with a private temporary profile.
     Chrome(PathBuf),
 }
@@ -34,6 +36,7 @@ impl BrowserSource {
         match self {
             Self::Endpoint(_) => "cdp",
             Self::Obscura(_) => "obscura",
+            Self::Lightpanda(_) => "lightpanda",
             Self::Chrome(_) => "chrome",
         }
     }
@@ -50,7 +53,9 @@ struct Lane {
 
 /// Explicit choices win in the order `--cdp-url`, `--obscura-path`,
 /// `--chrome-path`, and are used alone: a caller who names an engine gets that
-/// engine. Without one, Obscura (`RUSTSCRAPLING_OBSCURA_PATH`, the installed
+/// engine. Without one, a Lightpanda the deployment opted into
+/// (`RUSTSCRAPLING_LIGHTPANDA_PATH`) comes first, with Chrome behind it.
+/// Otherwise Obscura (`RUSTSCRAPLING_OBSCURA_PATH`, the installed
 /// one or `PATH`) is preferred over a discovered Chrome/Chromium, which stays
 /// as the fallback
 /// browser behind [`BrowserLadder`] so a refused or unstartable Obscura page
@@ -64,6 +69,7 @@ fn lane_sources(
         chrome_path,
         obscura_path,
         endpoint,
+        rustscrapling_browser::installed::discover_lightpanda_binary(None, false),
         rustscrapling_browser::installed::obscura_executable(),
         chrome_executable(),
     )
@@ -75,6 +81,7 @@ fn lane_for(
     chrome_path: Option<PathBuf>,
     obscura_path: Option<PathBuf>,
     endpoint: Option<String>,
+    lightpanda: Option<PathBuf>,
     obscura: Option<PathBuf>,
     chrome: Option<PathBuf>,
 ) -> Option<Lane> {
@@ -94,6 +101,12 @@ fn lane_for(
         return Some(Lane {
             primary: BrowserSource::Chrome(path),
             fallback: None,
+        });
+    }
+    if let Some(path) = lightpanda {
+        return Some(Lane {
+            primary: BrowserSource::Lightpanda(path),
+            fallback: chrome.map(BrowserSource::Chrome),
         });
     }
     match (obscura, chrome) {
@@ -237,12 +250,11 @@ impl BrowserLane {
             Some(source) => {
                 let fallback = CdpBackend::with_options(source.clone(), pool_size(), backend_opts);
                 launched.push(Arc::clone(&fallback));
-                BrowserLadder::with_fallback(
-                    primary,
-                    lane.primary.label(),
-                    fallback,
-                    source.label(),
-                )
+                let ladder = match lane.primary {
+                    BrowserSource::Lightpanda(_) => BrowserLadder::with_light_primary,
+                    _ => BrowserLadder::with_fallback,
+                };
+                ladder(primary, lane.primary.label(), fallback, source.label())
             }
             None => primary,
         };
@@ -738,6 +750,19 @@ impl CdpBackend {
                     }
                     BrowserClient::launch_obscura(launch).await
                 }
+                BrowserSource::Lightpanda(path) => {
+                    if headed {
+                        return Err(failed("Lightpanda has no headed mode")
+                            .with_kind(FetchErrorKind::BrowserUnavailable));
+                    }
+                    let mut launch = LightpandaOptions::new(path);
+                    launch.proxy = self.proxy.clone();
+                    launch.init_script = self.init_script.clone();
+                    if self.public_only {
+                        launch.net_guard = Some(public_net_guard());
+                    }
+                    BrowserClient::launch_lightpanda(launch).await
+                }
                 BrowserSource::Chrome(path) => {
                     let mut launch = LaunchOptions::new(path);
                     launch.headless = !headed;
@@ -798,6 +823,7 @@ fn idle_timeout_ms_for(source: &BrowserSource) -> u64 {
     let specific_key = match source {
         BrowserSource::Chrome(_) => Some("RUSTSCRAPLING_CHROME_IDLE_SECS"),
         BrowserSource::Obscura(_) => Some("RUSTSCRAPLING_OBSCURA_IDLE_SECS"),
+        BrowserSource::Lightpanda(_) => Some("RUSTSCRAPLING_LIGHTPANDA_IDLE_SECS"),
         BrowserSource::Endpoint(_) => None,
     };
     let specific = specific_key.and_then(|k| {
@@ -957,7 +983,9 @@ impl CdpBackend {
                     ..Default::default()
                 })
             }
-            BrowserSource::Chrome(_) => {
+            // Same page settings as Chrome, except the headless agent rename:
+            // Lightpanda keeps its own name in the User-Agent.
+            BrowserSource::Chrome(_) | BrowserSource::Lightpanda(_) => {
                 let (locale, accept_language, timezone_id) = match &self.fingerprint {
                     Some(fp) => (
                         Some(fp.locale.clone()),
@@ -967,7 +995,7 @@ impl CdpBackend {
                     None => (None, None, None),
                 };
                 Some(rustscrapling_browser::PageSettings {
-                    headless: !headed,
+                    headless: !headed && !matches!(self.source, BrowserSource::Lightpanda(_)),
                     viewport: Some((1920, 1080)),
                     locale,
                     timezone_id,
@@ -1028,9 +1056,11 @@ impl CdpBackend {
         let options = self.get_options_for_url(Some(url), headed, timeout);
         let solve_budget_ms = (timeout.as_secs_f64() * 1000.0).max(1.0);
         let fetched = match self.source {
-            // Obscura cannot clear WAF challenges; its page goes back as it is,
-            // and the ladder routes WAF challenges to Chrome.
-            BrowserSource::Obscura(_) => client.get(url, options).await,
+            // Obscura and Lightpanda cannot clear WAF challenges; the page goes
+            // back as it is, and the ladder routes WAF challenges to Chrome.
+            BrowserSource::Obscura(_) | BrowserSource::Lightpanda(_) => {
+                client.get(url, options).await
+            }
             // Chrome runs the per-vendor WAF strategy on the same navigation
             // (D-041, D-061).
             BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => match waf_vendor {
@@ -1055,7 +1085,9 @@ impl CdpBackend {
                 if let Some(retry_url) = canonical_redirect_retry_url(url) {
                     let retry_options = self.get_options_for_url(Some(&retry_url), headed, timeout);
                     match self.source {
-                        BrowserSource::Obscura(_) => client.get(&retry_url, retry_options).await,
+                        BrowserSource::Obscura(_) | BrowserSource::Lightpanda(_) => {
+                            client.get(&retry_url, retry_options).await
+                        }
                         BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => match waf_vendor {
                             Some(vendor) => {
                                 let (browser_vendor, strategy) = browser_waf_config(vendor);
@@ -1114,7 +1146,7 @@ impl CdpBackend {
         // is the user's own: nothing is taken from it.
         let clearance = if matches!(
             self.source,
-            BrowserSource::Chrome(_) | BrowserSource::Obscura(_)
+            BrowserSource::Chrome(_) | BrowserSource::Obscura(_) | BrowserSource::Lightpanda(_)
         ) && response.blocked.is_none()
             && (200..300).contains(&status)
         {
