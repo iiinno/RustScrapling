@@ -226,6 +226,43 @@ mod core_tests {
     }
 
     #[test]
+    fn a_frame_that_changes_process_is_no_longer_in_flight() {
+        let mut capture = NetworkCapture::default();
+        let mut observe = |method: &str, params: Value| {
+            capture.observe(&CdpEvent {
+                method: method.into(),
+                session_id: Some("session-a".into()),
+                params,
+            });
+            let mut ids: Vec<_> = capture.in_flight.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        observe(
+            "Network.requestWillBeSent",
+            json!({"requestId":"embed","type":"Document","frameId":"child"}),
+        );
+        observe(
+            "Network.requestWillBeSent",
+            json!({"requestId":"data","type":"Fetch","frameId":"main"}),
+        );
+        assert_eq!(
+            observe(
+                "Page.frameDetached",
+                json!({"frameId":"other","reason":"swap"})
+            ),
+            ["data", "embed"]
+        );
+        assert_eq!(
+            observe(
+                "Page.frameDetached",
+                json!({"frameId":"child","reason":"swap"})
+            ),
+            ["data"]
+        );
+    }
+
+    #[test]
     fn aggregate_body_size_and_single_body_size_remain_bounded() {
         let mut capture = NetworkCapture::default();
         for number in 0..24 {
@@ -683,6 +720,16 @@ mod solved_page_wait_tests {
                             "<html><body><main>You passed the check.</main></body></html>"
                                 .to_owned(),
                         ),
+                        // `localhost` is another site than the page's
+                        // `127.0.0.1`, so the frame gets its own process.
+                        "/embed" => (
+                            "text/html",
+                            "<html><body><main>A short page.</main><script>\
+                             const f=document.createElement('iframe');\
+                             f.src=`http://localhost:${location.port}/still`;\
+                             document.body.append(f);</script></body></html>"
+                                .to_owned(),
+                        ),
                         "/slow" => (
                             "text/html",
                             "<html><body><main id=root>Loading</main><script>\
@@ -755,6 +802,29 @@ mod solved_page_wait_tests {
         assert!(
             without_solve >= crate::backend::EMPTY_PAGE_QUIET,
             "without a solve a nearly empty page gets the longer wait, took {without_solve:?}"
+        );
+    }
+
+    /// The frame's `Network.loadingFinished` goes to its own target's session.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
+    async fn a_cross_site_iframe_does_not_hold_the_content_wait() {
+        let base = serve().await;
+        let (client, page) = chrome_page(&format!("{base}/embed")).await;
+        let started = tokio::time::Instant::now();
+        wait_after_load(
+            &page,
+            &PageWait::default(),
+            false,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let waited = started.elapsed();
+        client.shutdown().await.unwrap();
+        assert!(
+            waited < Duration::from_secs(5),
+            "a still page with a cross-site iframe waited {waited:?}"
         );
     }
 
