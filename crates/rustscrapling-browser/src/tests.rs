@@ -753,8 +753,8 @@ mod solved_page_wait_tests {
             "a still page waited {after_solve:?} after a solve"
         );
         assert!(
-            without_solve >= Duration::from_millis(CONTENT_WAIT_MS),
-            "without a solve the full wait applies, took {without_solve:?}"
+            without_solve >= crate::backend::EMPTY_PAGE_QUIET,
+            "without a solve a nearly empty page gets the longer wait, took {without_solve:?}"
         );
     }
 
