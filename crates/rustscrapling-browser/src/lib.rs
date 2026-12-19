@@ -156,6 +156,19 @@ impl LaunchOptions {
     }
 }
 
+/// Set to `1` to see the window of a headed browser on the desktop.
+pub const SHOW_BROWSER_ENV: &str = "RUSTSCRAPLING_SHOW_BROWSER";
+
+/// Whether a launch keeps its window off the desktop. The headed tier exists
+/// for sites that turn headless Chrome away, not for someone to watch: agents
+/// start it on their own, and a window that takes the focus interrupts the
+/// person at the machine. Chrome without `--headless` on the headless Ozone
+/// platform is the same headed browser drawing to no display, so it also runs
+/// where there is none. Linux only: other systems have no such platform.
+fn offscreen(headless: bool, show: Option<&std::ffi::OsStr>) -> bool {
+    cfg!(target_os = "linux") && !headless && show.is_none_or(|value| value != "1")
+}
+
 /// Chromium background-subsystem diet switches applied by default to cut
 /// cold-launch latency and Peak RSS while preserving 100% stealth parity
 /// (never adding bot-flagged switches such as `--disable-web-security` or
@@ -894,6 +907,15 @@ impl BrowserClient {
             .any(|arg| settings::is_plain_password_store_flag(arg));
         for arg in launch_args {
             cmd.arg(arg);
+        }
+        if offscreen(
+            options.headless,
+            std::env::var_os(SHOW_BROWSER_ENV).as_deref(),
+        ) {
+            cmd.arg("--ozone-platform=headless");
+            for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] {
+                cmd.env_remove(name);
+            }
         }
         if let Some(guard) = &net_guard {
             // D-027: the guard's loopback proxy is the browser's only egress.

@@ -13,6 +13,10 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
+### Changed
+- On Linux a headed Chrome no longer opens a window on the desktop. Set
+  `RUSTSCRAPLING_SHOW_BROWSER=1` to see it.
+
 ## [0.3.0] - 2026-12-15
 
 Full technical analysis and measured benchmarks: [`docs/TECHNICAL_REPORT_v0.3.0.md`](docs/TECHNICAL_REPORT_v0.3.0.md).

@@ -777,6 +777,44 @@ mod solved_page_wait_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod offscreen_launch_tests {
+    use super::*;
+
+    #[test]
+    fn a_headed_browser_stays_off_the_desktop_unless_asked_for() {
+        let show = |value: &str| offscreen(false, Some(std::ffi::OsStr::new(value)));
+        assert!(offscreen(false, None));
+        assert!(show("0"));
+        assert!(!show("1"));
+        assert!(!offscreen(true, None));
+    }
+
+    /// The headed browser must not depend on a display, and must not announce
+    /// itself as headless.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
+    async fn a_headed_browser_runs_without_a_window() {
+        let chrome = std::env::var_os("RUSTSCRAPLING_CHROME_FOR_TESTING")
+            .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING to an existing Chrome binary");
+        let mut options = LaunchOptions::new(chrome);
+        options.headless = false;
+        let client = BrowserClient::launch(options).await.unwrap();
+        let pid = client.process_id().unwrap();
+        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let page = client.open_page(false).await.unwrap();
+        let agent = page.evaluate("navigator.userAgent").await.unwrap();
+        client.shutdown().await.unwrap();
+        // Chrome rewrites its argument list into one space-separated string.
+        let has = |text: &[u8], needle: &str| String::from_utf8_lossy(text).contains(needle);
+        assert!(!has(&environment, "\0DISPLAY=") && !has(&environment, "WAYLAND_DISPLAY="));
+        assert!(has(&command, "--ozone-platform=headless"));
+        assert!(!has(&command, "--headless"));
+        assert!(!agent.as_str().unwrap().contains("Headless"), "{agent}");
+    }
+}
+
 #[cfg(test)]
 mod sandbox_launch_tests {
     use super::{

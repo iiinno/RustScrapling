@@ -66,6 +66,7 @@ Plan 7.1節の表が正本。実装が進んだコマンドからここへ実装
 ### MCPブラウザ取得オプション（後継セッション）
 
 - 実装済み：`locale`（Emulation＋Accept-Language）、`timezone_id`、`useragent`（未指定のheadlessは`HeadlessChrome`→`Chrome`）、`cookies`（Playwright形式）、`extra_headers`（Refererはnavigation referrerへ移す）、`google_search`（既定で`https://www.google.com/`、`referrerPolicy=unsafeUrl`）、`blocked_domains`（サブドメイン含む）、`disable_resources`（Font/Image/Media/Ping/TextTrack/WebSocket/CSPViolationReport/Stylesheet）、`block_webrtc`/`allow_webgl`/`hide_canvas`（本家と同じChromeフラグ）、`pierce_shadow`（本家`SHADOW_SNAPSHOT_JS`）、`proxy`辞書の`server`、`network_idle`/`wait_selector`（one-shotも）、viewport 1920×1080。
+- `headless=False`（CLI と daemon の `headed` 段を含む）は、Linux では窓をデスクトップに出さない（本家にない差分、D-065）。`--headless` を付けない Chrome を表示先のない Ozone で動かすので、User-Agent などは画面付きのまま。窓を見たいときは `RUSTSCRAPLING_SHOW_BROWSER=1` を指定する。
 - 未対応（typed error）：認証付きブラウザproxy（username/password）、空でない`additional_args`、`solve_cloudflare=true`。`real_chrome`は値に関わらずシステムChrome（`executable_path`/`SCRAPLING_EXECUTABLE_PATH`/既定パス）を使う。`load_dom=false`でもloadイベントまで待つ（より厳しい待機）。本家の常時広告ブロック（`block_ads=True`）とHTTPSエラー無視は未実装。
 
 ### MCP HTTP取得（`make_request` / `session_make_request`）
