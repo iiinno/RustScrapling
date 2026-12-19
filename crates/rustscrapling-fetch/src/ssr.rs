@@ -24,6 +24,8 @@ pub const MAX_SSR_JSON_DEPTH: usize = 32;
 pub const MAX_SSR_TEXT_BLOCKS: usize = 256;
 /// Maximum raw JSON bytes retained in `FetchResponse::captured_json`.
 pub const MAX_SSR_CAPTURED_JSON_BYTES: usize = 512 * 1024;
+/// Weighted length a list entry's title needs to be kept as a heading.
+const MIN_ENTRY_TITLE_SCORE: usize = 12;
 /// Maximum number of `self.__next_f.push([1, "..."])` calls accumulated per page.
 pub const MAX_RSC_PUSH_CALLS: usize = 512;
 /// Maximum total unescaped bytes accumulated across RSC flight payloads (2 MiB).
@@ -191,6 +193,17 @@ pub struct SsrHydrationResult {
     pub blocks: usize,
 }
 
+impl SsrHydrationResult {
+    /// Every paragraph is one of `summaries` (sorted, without duplicates).
+    fn only_repeats(&self, summaries: &[String]) -> bool {
+        let repeated = summaries
+            .iter()
+            .filter(|text| self.html.contains(&format!("<p>{}</p>", escape_html(text))))
+            .count();
+        repeated > 0 && repeated >= self.html.matches("<p>").count()
+    }
+}
+
 /// Fast zero-allocation single-pass SIMD pre-filter checking whether `bytes`
 /// contains any known SSR hydration marker (`__NEXT_DATA__`, `__next_f`,
 /// `__NUXT*`, `__remixContext`, `__sveltekit_`, `data-sveltekit-fetched`,
@@ -292,6 +305,7 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
         return None;
     }
 
+    let head_summary = head_summary_texts(html);
     let mut best: Option<SsrHydrationResult> = None;
     let mut json_ld_values: Vec<(Value, &str)> = Vec::new();
     let mut sveltekit_fetched_values: Vec<(Value, String)> = Vec::new();
@@ -475,7 +489,34 @@ pub fn extract_ssr_hydration(html: &str, page_url: &str) -> Option<SsrHydrationR
         }
     }
 
-    best
+    // A payload that only repeats the `<head>` description says what the site
+    // is, not what the page shows (nhk.or.jp: a `WebSite` node over an empty
+    // `<div id="app">`). The page still has to be rendered.
+    best.filter(|result| !result.only_repeats(&head_summary))
+}
+
+/// `<meta>` descriptions of the page, normalized like extracted blocks.
+fn head_summary_texts(html: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut rest = html;
+    while let Some(start) = find_ascii_ci(rest.as_bytes(), b"<meta") {
+        rest = &rest[start + 5..];
+        let Some(end) = find_tag_close(rest.as_bytes()) else {
+            break;
+        };
+        let (name, content) = parse_meta_attrs(&rest[..end]);
+        let is_description = name.is_some_and(|name| {
+            let name = name.rsplit(':').next().unwrap_or(name);
+            name.trim().eq_ignore_ascii_case("description")
+        });
+        if let (true, Some(content)) = (is_description, content) {
+            texts.push(normalize_prose(&decode_html_entities_basic(content)));
+        }
+        rest = &rest[end..];
+    }
+    texts.sort();
+    texts.dedup();
+    texts
 }
 
 fn maybe_replace_best(best: &mut Option<SsrHydrationResult>, candidate: SsrHydrationResult) {
@@ -1554,7 +1595,7 @@ fn walk_rsc_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut Extr
                 return;
             }
             for item in items {
-                walk_rsc_value(item, key, depth + 1, acc);
+                acc.walk_entry(item, |acc| walk_rsc_value(item, key, depth + 1, acc));
                 if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
                     break;
                 }
@@ -1616,8 +1657,52 @@ impl ExtractedBlocks {
         }
         let cleaned = normalize_prose(raw);
         let len = cleaned.chars().count();
-        if (3..=240).contains(&len) && looks_like_human_text(&cleaned) {
+        if (3..=240).contains(&len)
+            && looks_like_human_text(&cleaned)
+            && !looks_like_component_name(&cleaned)
+        {
             self.title = Some(cleaned);
+        }
+    }
+
+    /// Walk a list entry and keep its title as a heading above its text. Without
+    /// it a feed keeps the summaries of its entries and loses what they are
+    /// about (note.com). An entry without text is a menu item, not content.
+    fn walk_entry(&mut self, entry: &Value, walk: impl FnOnce(&mut Self)) {
+        let start = self.blocks.len();
+        self.push_entry_title(entry);
+        let titled = self.blocks.len() > start;
+        walk(self);
+        let has_text = || {
+            self.blocks[start..]
+                .iter()
+                .any(|block| block.kind == BlockKind::Paragraph)
+        };
+        if titled && !has_text() {
+            let title = self.blocks.remove(start);
+            self.seen_hashes.remove(&fnv1a_64(title.text.as_bytes()));
+        }
+    }
+
+    /// Short labels (tags) stay out.
+    fn push_entry_title(&mut self, entry: &Value) {
+        let Value::Object(map) = entry else {
+            return;
+        };
+        if self.title.is_none() {
+            return;
+        }
+        let title = map.iter().find_map(|(key, value)| {
+            // `{"name": "viewport", "content": ...}` is a `<meta>` tag.
+            let is_title = is_title_key(key) && !(key == "name" && map.contains_key("content"));
+            is_title.then(|| value.as_str()).flatten()
+        });
+        if let Some(title) = title {
+            if effective_text_score(title) >= MIN_ENTRY_TITLE_SCORE
+                && !looks_like_component_name(title)
+            {
+                self.push_heading(title, 3);
+            }
         }
     }
 
@@ -3620,7 +3705,7 @@ fn walk_value(value: &Value, key: Option<&str>, depth: usize, acc: &mut Extracte
         }
         Value::Array(items) => {
             for item in items {
-                walk_value(item, key, depth + 1, acc);
+                acc.walk_entry(item, |acc| walk_value(item, key, depth + 1, acc));
                 if acc.blocks.len() >= MAX_SSR_TEXT_BLOCKS {
                     break;
                 }
@@ -3900,6 +3985,22 @@ fn looks_like_human_text(text: &str) -> bool {
     true
 }
 
+/// `Next.MetadataOutlet`, `MobileSearchBoxContainer`: a name from the
+/// framework's component tree. `GitHub`, `JavaScript` and `Node.js` are not.
+fn looks_like_component_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+        && bytes
+            .windows(2)
+            .filter(|pair| {
+                pair[1].is_ascii_uppercase() && (pair[0].is_ascii_lowercase() || pair[0] == b'.')
+            })
+            .count()
+            >= 2
+}
+
 #[inline]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -3987,6 +4088,68 @@ mod tests {
 
         let empty_next = r#"<html><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}},"buildId":"123"}</script></body></html>"#;
         assert!(extract_ssr_hydration(empty_next, "https://example.test/").is_none());
+    }
+
+    #[test]
+    fn a_payload_that_only_repeats_the_head_description_is_not_the_page() {
+        // nhk.or.jp: a `WebSite` node above an empty application root.
+        let description = "公式ホームページ。ニュースのご紹介をはじめ、朝ドラ・大河ドラマ・紅白歌合戦など多彩な番組、イベント情報、受信契約や経営情報、オンラインサービスもご案内します。";
+        let page = |body: &str| {
+            format!(
+                r#"<html><head><meta name="description" content="{description}">
+                <meta property="og:description" content="{description}">
+                <script type="application/ld+json">{{"@type":"Website","name":"日本放送協会","description":"{description}"{body}}}</script>
+                </head><body><div id="app"></div></body></html>"#
+            )
+        };
+        assert!(extract_ssr_hydration(&page(""), "https://example.jp/").is_none());
+        // The names of other nodes are headings, not content.
+        let publisher = r#","publisher":[{"@type":"Organization","name":"NHK放送センターの案内"}]"#;
+        assert!(extract_ssr_hydration(&page(publisher), "https://example.jp/").is_none());
+        let with_body = format!(r#","text":"{}""#, "本文はここに続きます。".repeat(10));
+        let hydrated = extract_ssr_hydration(&page(&with_body), "https://example.jp/")
+            .expect("text beyond the description is content");
+        assert!(hydrated.html.contains("本文はここに続きます"));
+    }
+
+    #[test]
+    fn a_menu_is_not_content() {
+        let menu = (1..=20)
+            .map(|n| format!(r#"{{"title":"会社概要とアクセスの案内{n}","url":"/{n}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let html = format!(
+            r#"<html><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{{"title":"株式会社サンプル","menu":[{menu}]}}}}}}</script></body></html>"#
+        );
+        assert!(extract_ssr_hydration(&html, "https://example.jp/").is_none());
+    }
+
+    #[test]
+    fn a_feed_keeps_the_titles_of_its_entries() {
+        let summary =
+            "毎日の暮らしの中で見つけた小さな工夫を、写真と一緒に丁寧に紹介している記事です。";
+        let html = format!(
+            r#"<html><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{{
+                "name":"Next.MetadataOutlet","heading":{{"title":"今日の注目記事"}},
+                "menu":[{{"title":"Login"}}],
+                "meta":[{{"name":"twitter:app:name:iphone","content":"x"}}],
+                "notes":[{{"name":"家のごはんが増える話","description":"{summary}その一"}},{{"name":"京都で過ごした特別な時間","description":"{summary}その二"}}]
+            }}}}}}</script></body></html>"#
+        );
+        let hydrated = extract_ssr_hydration(&html, "https://example.jp/").unwrap();
+        assert_eq!(hydrated.title.as_deref(), Some("今日の注目記事"));
+        for title in ["家のごはんが増える話", "京都で過ごした特別な時間"] {
+            assert!(
+                hydrated.html.contains(&format!("<h3>{title}</h3>")),
+                "{title}"
+            );
+        }
+        for noise in ["MetadataOutlet", "Login", "twitter:app"] {
+            assert!(!hydrated.html.contains(noise), "{noise}");
+        }
+        for real in ["GitHub", "JavaScript", "Node.js", "Claude Code"] {
+            assert!(!looks_like_component_name(real), "{real}");
+        }
     }
 
     #[test]
