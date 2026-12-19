@@ -89,8 +89,9 @@ pub use waf::{
 };
 
 pub(crate) use network::{
-    classify_request_type, is_empty_response, redact_network_url, sanitized_api_body,
-    sanitized_request_body, InFlightResource, NetworkCapture, MAX_NETWORK_BODY_BYTES,
+    classify_request, forget_detached_document, is_empty_response, redact_network_url,
+    sanitized_api_body, sanitized_request_body, InFlightResource, NetworkCapture,
+    MAX_NETWORK_BODY_BYTES,
 };
 
 use chromiumoxide_cdp::cdp::browser_protocol::{dom, target};
@@ -756,10 +757,9 @@ impl<'a> Stillness<'a> {
             match self.events.try_recv() {
                 Ok(event) if event.session_id.as_deref() == Some(self.session_id) => {
                     let id = event.params.get("requestId").and_then(Value::as_str);
-                    let kind = event.params.get("type").and_then(Value::as_str);
                     match (event.method.as_str(), id) {
                         ("Network.requestWillBeSent", Some(id)) => {
-                            if let Some(resource) = classify_request_type(kind) {
+                            if let Some(resource) = classify_request(&event.params) {
                                 self.in_flight.insert(id.to_owned(), resource);
                             }
                         }
@@ -767,12 +767,12 @@ impl<'a> Stillness<'a> {
                             let empty = is_empty_response(&event.params);
                             if let Some(slot) = self.in_flight.get_mut(id) {
                                 match slot {
-                                    InFlightResource::Data { empty: flag }
+                                    InFlightResource::Data { empty: flag, .. }
                                     | InFlightResource::Script { empty: flag, .. } => *flag = empty,
                                     InFlightResource::Stylesheet => {}
                                 }
                             } else if matches!(
-                                classify_request_type(kind),
+                                classify_request(&event.params),
                                 Some(InFlightResource::Data { .. })
                             ) && !empty
                             {
@@ -786,7 +786,7 @@ impl<'a> Stillness<'a> {
                                     .get("encodedDataLength")
                                     .and_then(Value::as_f64);
                                 match resource {
-                                    InFlightResource::Data { empty } => {
+                                    InFlightResource::Data { empty, .. } => {
                                         if !empty && encoded != Some(0.0) {
                                             moved = true;
                                         }
@@ -802,6 +802,9 @@ impl<'a> Stillness<'a> {
                         }
                         ("Network.loadingFailed", Some(id)) => {
                             self.in_flight.remove(id);
+                        }
+                        ("Page.frameDetached", _) => {
+                            forget_detached_document(&mut self.in_flight, &event.params);
                         }
                         ("Page.frameStartedNavigating" | "Page.frameNavigated", _) => {
                             moved = true;
