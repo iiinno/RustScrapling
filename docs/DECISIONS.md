@@ -925,3 +925,15 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 対象外: 利用者が自分でログインする `auth login` は、この経路を通らないので窓が出る。Linux 以外は変えない。
 - 試験: `offscreen_launch_tests`。実物の Chrome で、表示先の環境変数がないこと、`--headless` がないこと、User-Agent が `Headless` を名乗らないことを確かめる。
 - 戻し方: `BrowserClient::launch` の `offscreen` の分岐を削除する。
+
+## D-066 取得が終わったタブを `about:blank` に戻し、headed の Chrome を15秒で閉じる（2026-12-19、`perf/park-idle-page`）
+
+- 問題: 再利用タブは、次の取得まで前のページを開いたままだった。広告などの JS が動き続け、daemon の CPU 時間の約40%が取得の外で使われていた。headed の Chrome は、使い終わったあとも60秒残ってメモリの最大値を上げていた。
+- 決定:
+  1. `BrowserClient::get*` の取得が終わったら（成功、失敗、呼び出し側の中断のどれでも）、裏のタスクでタブを `about:blank` に移す。結果は待たせずに返す。タスクはタブのロックを持ち続け、次の取得は `about:blank` の `load` を見届けてから（上限は移動の開始から500ミリ秒）始まる。
+  2. 失敗した取得では、移す前に DOM を控える。`last_observed_document` はその控えを返す。移動中の通信の記録は無視する。
+  3. rustscrapling が起動したブラウザだけで行う。`--cdp-url` でつないだ利用者のブラウザでは、利用者が見ている、または手で認証を通しているページを消さないように、開いたまま残す。`open_page`（MCP）のタブにも触らない。
+  4. headed の待機時間の既定を15秒にする。`RUSTSCRAPLING_CHROME_IDLE_SECS` と `RUSTSCRAPLING_BROWSER_IDLE_SECS` の指定は、これまでどおり headless と headed の両方に効く。
+- 採らなかった案: タブを閉じて開き直す方法は、User-Agent などの設定をやり直すので次の取得が遅くなる。`Page.stopLoading` は、読み込みを止めるだけでタイマーを止めない。
+- 試験: `crates/rustscrapling-browser/tests/park_idle_page_chrome_e2e.rs`（実物の Chrome）、`a_headed_window_is_reaped_before_the_headless_browser`。
+- 戻し方: `get_on_default_page` から `DefaultPageLease` を外し、`DEFAULT_HEADED_IDLE_TIMEOUT_SECS` を60にする。

@@ -213,6 +213,16 @@ pub(crate) struct NetworkCapture {
     /// Uncaught JS exceptions observed via `Runtime.exceptionThrown` during
     /// this navigation (passively captured without sending `Runtime.enable`).
     pub(crate) js_exceptions: Vec<String>,
+    /// Set while the tab is parked on `about:blank` (D-066). Events are then
+    /// ignored, so the record stays that of the fetched page until the next
+    /// navigation clears it.
+    pub(crate) parked: Option<ParkedPage>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ParkedPage {
+    /// DOM of a failed fetch, read before the tab left the page.
+    pub(crate) source: Option<String>,
 }
 
 /// Request-side data from `Network.requestWillBeSent`.
@@ -246,6 +256,7 @@ impl Default for NetworkCapture {
             ready_set: HashSet::new(),
             in_flight: HashMap::new(),
             js_exceptions: Vec::new(),
+            parked: None,
         }
     }
 }
@@ -350,9 +361,13 @@ impl NetworkCapture {
         self.ready_set.clear();
         self.in_flight.clear();
         self.js_exceptions.clear();
+        self.parked = None;
     }
 
     pub(crate) fn observe(&mut self, event: &CdpEvent) {
+        if self.parked.is_some() {
+            return;
+        }
         if event.method == "Runtime.exceptionThrown" {
             if self.js_exceptions.len() < MAX_JS_EXCEPTIONS {
                 if let Some(snippet) = extract_js_exception(&event.params) {

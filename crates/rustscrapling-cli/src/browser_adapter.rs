@@ -385,6 +385,8 @@ pub struct CdpBackend {
     recycle_bytes: std::sync::atomic::AtomicU64,
     /// Idle duration (ms) after which an unused browser is closed (#109); 0 disables.
     idle_timeout_ms: std::sync::atomic::AtomicU64,
+    /// [`Self::idle_timeout_ms`] for the headed window (D-066).
+    headed_idle_timeout_ms: std::sync::atomic::AtomicU64,
     idle_closed: std::sync::atomic::AtomicU64,
     idle_relaunched: std::sync::atomic::AtomicU64,
     headed: Mutex<BrowserSlot>,
@@ -477,7 +479,8 @@ impl CdpBackend {
     }
 
     fn with_options(source: BrowserSource, size: usize, options: CdpBackendOptions) -> Arc<Self> {
-        let idle_ms = idle_timeout_ms_for(&source);
+        let idle_ms = idle_timeout_ms_for(&source, DEFAULT_IDLE_TIMEOUT_SECS);
+        let headed_idle_ms = idle_timeout_ms_for(&source, DEFAULT_HEADED_IDLE_TIMEOUT_SECS);
         Arc::new(Self {
             source,
             public_only: crate::policy::public_only(),
@@ -497,6 +500,7 @@ impl CdpBackend {
             warmup_task: std::sync::Mutex::new(None),
             recycle_bytes: std::sync::atomic::AtomicU64::new(recycle_threshold()),
             idle_timeout_ms: std::sync::atomic::AtomicU64::new(idle_ms),
+            headed_idle_timeout_ms: std::sync::atomic::AtomicU64::new(headed_idle_ms),
             idle_closed: std::sync::atomic::AtomicU64::new(0),
             idle_relaunched: std::sync::atomic::AtomicU64::new(0),
             headed: Mutex::new(BrowserSlot::empty()),
@@ -573,11 +577,12 @@ impl CdpBackend {
         }
     }
 
+    /// The shortest idle timeout in force, which sets the reaper's period.
     fn idle_timeout(&self) -> Option<std::time::Duration> {
-        let ms = self
-            .idle_timeout_ms
-            .load(std::sync::atomic::Ordering::Relaxed);
-        (ms > 0).then(|| std::time::Duration::from_millis(ms))
+        [&self.idle_timeout_ms, &self.headed_idle_timeout_ms]
+            .into_iter()
+            .filter_map(idle_duration)
+            .min()
     }
 
     pub fn idle_stats(&self) -> (u64, u64) {
@@ -591,11 +596,15 @@ impl CdpBackend {
     /// Close any browser slot that has been idle longer than `idle_timeout` (#109).
     /// Uses `try_lock` so active requests are never blocked.
     pub async fn reap_idle(&self) -> usize {
-        let Some(timeout) = self.idle_timeout() else {
-            return 0;
-        };
         let mut to_shutdown = Vec::new();
-        for slot in self.headless.iter().chain([&self.headed]) {
+        let headless = self
+            .headless
+            .iter()
+            .map(|slot| (slot, &self.idle_timeout_ms));
+        for (slot, timeout) in headless.chain([(&self.headed, &self.headed_idle_timeout_ms)]) {
+            let Some(timeout) = idle_duration(timeout) else {
+                continue;
+            };
             if let Ok(mut guard) = slot.try_lock() {
                 if guard.client.is_some() && guard.last_used.elapsed() >= timeout {
                     if let Some(client) = guard.client.take() {
@@ -815,11 +824,20 @@ fn recycle_threshold() -> u64 {
 
 const DEFAULT_RECYCLE_MB: u64 = 768;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
+/// A headed window is the last resort of one fetch and holds 350-450 MiB, so
+/// it is kept only for a follow-up on the same site (D-066).
+const DEFAULT_HEADED_IDLE_TIMEOUT_SECS: u64 = 15;
+
+fn idle_duration(ms: &std::sync::atomic::AtomicU64) -> Option<std::time::Duration> {
+    let ms = ms.load(std::sync::atomic::Ordering::Relaxed);
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
 
 /// Per-engine idle timeout (ms) before closing an unused browser (#109).
 /// Supports `RUSTSCRAPLING_CHROME_IDLE_SECS` / `RUSTSCRAPLING_OBSCURA_IDLE_SECS`
-/// falling back to `RUSTSCRAPLING_BROWSER_IDLE_SECS` (0 disables idle reaping).
-fn idle_timeout_ms_for(source: &BrowserSource) -> u64 {
+/// falling back to `RUSTSCRAPLING_BROWSER_IDLE_SECS` (0 disables idle reaping),
+/// then to `default_secs`.
+fn idle_timeout_ms_for(source: &BrowserSource, default_secs: u64) -> u64 {
     let specific_key = match source {
         BrowserSource::Chrome(_) => Some("RUSTSCRAPLING_CHROME_IDLE_SECS"),
         BrowserSource::Obscura(_) => Some("RUSTSCRAPLING_OBSCURA_IDLE_SECS"),
@@ -836,7 +854,7 @@ fn idle_timeout_ms_for(source: &BrowserSource) -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok());
     specific
         .or(general)
-        .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
+        .unwrap_or(default_secs)
         .saturating_mul(1000)
 }
 
